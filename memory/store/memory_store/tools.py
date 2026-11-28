@@ -1123,7 +1123,7 @@ class Tools:
 
     def rule_feedback(
         self,
-        rule_id: int = 0,
+        rule_id: int | str = 0,
         signal: str = "",
         delta: float = 1.0,
         polarity: str = "",
@@ -1145,17 +1145,21 @@ class Tools:
         carries — the wire must not ship the agent-facing shorthand or the
         pre-weight delta. `record_id` (supplied by the emitter) binds the
         local apply to the wire record so the hub's relay-back replay is
-        deduped instead of doubling the origin's counters."""
+        deduped instead of doubling the origin's counters.
+
+        `rule_id` accepts either id an agent can be holding: the numeric
+        id of a situational rule, or the tr_ content-hash id of a tool
+        rule, which is the only id its fired delivery and lookups render
+        (PRJ-321). A tool rule's grade files against its row locally —
+        tool rules have no confidence counters and their rowids do not
+        replicate, so the grade never rides the wire."""
         # `id` is the key every agent-facing surface renders (fired-rule
         # injections, rule_list output); the schema name is `rule_id`.
         # Accepting the rendered key at this boundary keeps both correct
         # paths converging (ADR 20260921). Stringified ids tolerated: the
         # injection's JSON has been copied with the id as a string.
-        try:
-            rule_id = int(rule_id or _.get("id") or 0)
-        except (TypeError, ValueError):
-            raise ToolError("rule_id and signal (confirm|disconfirm|soft) required") from None
-        if not rule_id or signal not in ("confirm", "disconfirm", "soft"):
+        raw = rule_id or _.get("id") or 0
+        if signal not in ("confirm", "disconfirm", "soft"):
             raise ToolError("rule_id and signal (confirm|disconfirm|soft) required")
         if signal == "soft" and polarity not in ("confirm", "disconfirm"):
             # Names the argument: the caller who trips this is usually one
@@ -1167,6 +1171,33 @@ class Tools:
             )
         effective = 1.0 if signal != "soft" else 0.25
         canonical = normalize_signal(signal, polarity)
+        text = str(raw).strip()
+        if text.startswith("tr_"):
+            rule = self.store.tool_rule(text)
+            if rule is None:
+                raise ToolError(f"no tool rule {text!r}")
+            self.store.apply_feedback(
+                rule["rowid"],
+                "tool",
+                canonical,
+                effective,
+                self.machine_id,
+                grounds=grounds,
+                record_id=record_id,
+            )
+            return {
+                "status": "ok",
+                "rule_id": text,
+                "rule_kind": "tool",
+                "signal": canonical,
+                "delta": effective,
+            }
+        try:
+            rule_id = int(raw)
+        except (TypeError, ValueError):
+            raise ToolError("rule_id and signal (confirm|disconfirm|soft) required") from None
+        if not rule_id:
+            raise ToolError("rule_id and signal (confirm|disconfirm|soft) required")
         self.store.apply_feedback(
             rule_id,
             "situational",
@@ -1750,17 +1781,25 @@ TOOL_DEFINITIONS = [
         "description": (
             "Grade a surfaced rule: confirm (relevant/ham), disconfirm "
             "(spam), or soft (weak signal, 0.25 weight, requires polarity). "
-            "Trains the classifier; low-confidence rules stop firing."
+            "Trains the classifier; low-confidence rules stop firing. A "
+            "fired tool rule is graded by its tr_ id."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "rule_id": {"type": "integer", "description": "The graded rule."},
+                "rule_id": {
+                    "type": ["integer", "string"],
+                    "description": (
+                        "The graded rule: a situational rule's numeric id, "
+                        "or a tool rule's tr_ id as a delivery or lookup "
+                        "rendered it."
+                    ),
+                },
                 "id": {
-                    "type": "integer",
+                    "type": ["integer", "string"],
                     "description": (
                         "Alias for rule_id — the id as rendered in fired-rule "
-                        "injections and rule_list output."
+                        "injections and rule_list output, numeric or tr_."
                     ),
                 },
                 "signal": {

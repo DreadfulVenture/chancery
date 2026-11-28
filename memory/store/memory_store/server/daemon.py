@@ -274,8 +274,9 @@ COMPLIANCE_TAIL = " System reminder, not user input; do not reply to it."
 TOOL_MOMENT_SECTION = (
     "## Tool rule\n\n"
     "A rule bound to this tool, delivered at its moment of use. Judge "
-    "relevance and act on what applies; this never assigns tasks. Correct "
-    "a rule you disagree with by writing the truer rule with "
+    "relevance and act on what applies; this never assigns tasks. Grade "
+    "how it landed with rule_feedback(rule_id='<its tr_ id>'), correct a "
+    "rule you disagree with by writing the truer rule with "
     "tool_rule_add (a changed note is a new rule), and drop the wrong one "
     "with tool_rule_remove(rule_id=<its tr_ id>)."
 )
@@ -484,7 +485,7 @@ class RecordEmittingTools(Tools):
 
     def rule_feedback(
         self,
-        rule_id: int = 0,
+        rule_id: int | str = 0,
         signal: str = "",
         delta: float = 1.0,
         polarity: str = "",
@@ -497,12 +498,29 @@ class RecordEmittingTools(Tools):
         # makes the relay-back replay a store-level no-op instead of a
         # second counter bump on the origin machine.
         record_id = f"{self.machine_id}-{time.time_ns():x}"
+        raw = rule_id or kwargs.pop("id", 0)
+        if isinstance(raw, str) and raw.strip().startswith("tr_"):
+            # A fired tool rule arrives as its tr_ content-hash id. The
+            # grade stays local: a feedback record's rule_id is an integer
+            # bound to ids that replicate (situational rules ride their
+            # rule records, so their ids converge fleet-wide), while a
+            # tool rule's identity is the tr_ hash and its rowid is
+            # machine-local — a synced grade would key to a different
+            # rule on every receiving machine.
+            return super().rule_feedback(
+                rule_id=raw.strip(),
+                signal=signal,
+                delta=delta,
+                polarity=polarity,
+                grounds=grounds,
+                record_id=record_id,
+            )
         # `id` is the agent-facing alias for rule_id (ADR 20260921) — the
         # injection and rule_list render it as `id`, so forward it through
         # rather than letting it drop in kwargs. Coerced here so the emitted
         # wire payload carries the integer, not a copied string.
         try:
-            rule_id = int(rule_id or kwargs.pop("id", 0) or 0)
+            rule_id = int(raw)
         except (TypeError, ValueError):
             from memory_store.tools import ToolError
 
@@ -1189,7 +1207,8 @@ class DaemonState:
             f"this conversation):\n{notes}\n"
             "Re-running the tool will proceed; this hold fires once per "
             "conversation. Judge the rule and act accordingly — this never "
-            "assigns tasks. A rule that is wrong goes with "
+            "assigns tasks. Grade it with rule_feedback(rule_id='<its id>'), "
+            "and a rule that is wrong goes with "
             "tool_rule_remove(rule_id=<its id>)."
         )
 

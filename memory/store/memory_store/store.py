@@ -2286,12 +2286,15 @@ class Store:
     def tool_rule(self, rule_id: str) -> dict | None:
         """One enrollment joined by binding id, or None. The promote/copy
         commands' source fetch: the joined tool row rides along because
-        re-emitting the pair (never the rule alone) is the wire's shape."""
+        re-emitting the pair (never the rule alone) is the wire's shape.
+        `rowid` is selected for the feedback path — rule_feedback resolves
+        a tr_ id to the row the feedback log's integer rule_id references
+        (a machine-local key: tool rule grades stay local, never synced)."""
         row = self.conn.execute(
             """SELECT t.id AS tool_id, t.kind, t.key, t.created_by AS tool_created_by,
                       t.created_at AS tool_created_at,
-                      r.id AS rule_id, r.guidance_id, r.note, r.scope, r.project,
-                      r.conversation_id, r.created_by, r.created_at
+                      r.id AS rule_id, r.rowid AS rowid, r.guidance_id, r.note,
+                      r.scope, r.project, r.conversation_id, r.created_by, r.created_at
                  FROM tool_rules r JOIN tools t ON t.id = r.tool_id
                 WHERE r.id = ?""",
             (rule_id,),

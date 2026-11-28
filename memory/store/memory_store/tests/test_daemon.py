@@ -1576,6 +1576,70 @@ class ToolMomentTests(DaemonStateTest):
             with self.subTest(raw=raw):
                 self.assertFalse(daemon._holds_enabled(raw))
 
+    def _enroll_via_add(self, note="Run make test before pushing."):
+        result = self.state.call_tool(
+            "tool_rule_add",
+            {"kind": "command", "key": "git push", "note": note, "cwd": "/tmp/example"},
+            app="opencode",
+        )
+        return result["rule_id"]
+
+    def test_a_fired_rule_grades_by_its_tr_id(self):
+        """PRJ-321: the fired delivery carries the tr_ content-hash id and
+        nothing else, so a grade filed in the same turn has to take that
+        id. The numeric path (situational rules) is untouched."""
+        rule_id = self._enroll_via_add()
+        delivery = self._moment("git push", "c1")["deliveries"][0]
+        self.assertEqual(delivery["rule_id"], rule_id)
+        result = self.state.call_tool(
+            "rule_feedback",
+            {"rule_id": delivery["rule_id"], "signal": "confirm"},
+            app="opencode",
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["rule_kind"], "tool")
+        (row,) = self.store.conn.execute(
+            """SELECT f.signal FROM feedback_log f
+                 JOIN tool_rules r ON r.rowid = f.rule_id
+                WHERE f.rule_kind = 'tool' AND r.id = ?""",
+            (rule_id,),
+        ).fetchall()
+        self.assertEqual(row["signal"], "confirm")
+
+    def test_a_tool_rule_grade_stays_local(self):
+        """A tool rule's identity is the tr_ hash and its rowid is
+        machine-local, so the grade never ships as a feedback record — on
+        another machine the same integer keys a different row."""
+        rule_id = self._enroll_via_add()
+        self._moment("git push", "c1")
+        self.state.call_tool(
+            "rule_feedback", {"rule_id": rule_id, "signal": "confirm"}, app="opencode"
+        )
+        path = Path(self.queue_dir) / "outbound.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([r["kind"] for r in records], ["tool_rule"])
+
+    def test_an_unknown_tr_id_is_refused(self):
+        from memory_store.tools import ToolError
+
+        with self.assertRaisesRegex(ToolError, "no tool rule"):
+            self.state.call_tool(
+                "rule_feedback",
+                {"rule_id": "tr_" + "0" * 20, "signal": "confirm"},
+                app="opencode",
+            )
+
+    def test_the_delivery_names_the_grade_path(self):
+        """Both delivery surfaces teach grading, not only correction and
+        removal: the informational section and the hold rejection name
+        rule_feedback and the id it takes."""
+        self._bind()
+        section = self._moment("git push", "c1")["deliveries"][0]["section"]
+        self.assertIn("rule_feedback(rule_id='<its tr_ id>')", section)
+        daemon.TOOL_HOLDS = True
+        held = self._moment("git push", "c2")
+        self.assertIn("rule_feedback(rule_id='<its id>')", held["error"])
+
 
 class SessionFactsGateTests(DaemonStateTest):
     """The first-tool hold for deferred session-start facts: one refusal
