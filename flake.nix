@@ -157,46 +157,6 @@
             '';
           };
 
-          forbidBinaryScript = pkgs.writeShellApplication {
-            name = "forbid-binary";
-            text = ''
-              status=0
-              for file in "$@"; do
-                echo "Binary file detected: $file" >&2
-                status=1
-              done
-              exit "$status"
-            '';
-          };
-
-          scriptMustHaveExtensionScript = pkgs.writeShellApplication {
-            name = "script-must-have-extension";
-            text = ''
-              status=0
-              for file in "$@"; do
-                if [[ "$file" != *.sh ]]; then
-                  echo "Non-executable shell script must have .sh extension: $file" >&2
-                  status=1
-                fi
-              done
-              exit "$status"
-            '';
-          };
-
-          scriptMustNotHaveExtensionScript = pkgs.writeShellApplication {
-            name = "script-must-not-have-extension";
-            text = ''
-              status=0
-              for file in "$@"; do
-                if [[ "$file" == *.sh ]]; then
-                  echo "Executable shell script should not have .sh extension: $file" >&2
-                  status=1
-                fi
-              done
-              exit "$status"
-            '';
-          };
-
           rev = if self ? rev then "rev:${self.rev}" else "dirty:${self.dirtyShortRev or "unknown"}";
         in
         {
@@ -284,7 +244,7 @@
 
             forbid-binary = {
               enable = true;
-              entry = "${forbidBinaryScript}/bin/forbid-binary";
+              entry = "${config.packages.forbid-binary}/bin/forbid-binary";
               types = [ "binary" ];
               # The house marks live in assets/: logos are images on purpose.
               excludes = [ "^assets/" ];
@@ -292,7 +252,7 @@
             };
             script-must-have-extension = {
               enable = true;
-              entry = "${scriptMustHaveExtensionScript}/bin/script-must-have-extension";
+              entry = "${config.packages.script-must-have-extension}/bin/script-must-have-extension";
               types = [ "shell" ];
               exclude_types = [ "executable" ];
               excludes = [ "\\.envrc" ];
@@ -300,7 +260,7 @@
             };
             script-must-not-have-extension = {
               enable = true;
-              entry = "${scriptMustNotHaveExtensionScript}/bin/script-must-not-have-extension";
+              entry = "${config.packages.script-must-not-have-extension}/bin/script-must-not-have-extension";
               types = [
                 "shell"
                 "executable"
@@ -358,6 +318,15 @@
             discovery-reminder = pkgs.callPackage ./writs/discovery-reminder/package.nix { };
             oc-wake = pkgs.callPackage ./wake/oc-wake/package.nix { };
             agenix-secrets-helper = pkgs.callPackage ./tool/agenix-secrets/package.nix { };
+
+            # The custom hook checks (PRJ-583): the pre-commit entries
+            # above reference these packages' bins, so the definitions
+            # live once in nix/pre-commit-hooks.nix and export here.
+            inherit (pkgs.callPackages ./nix/pre-commit-hooks.nix { })
+              forbid-binary
+              script-must-have-extension
+              script-must-not-have-extension
+              ;
           };
 
           # The status UI runs as its own app, separate from the bot: it
