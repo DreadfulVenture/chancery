@@ -8,7 +8,7 @@
       inputs.nixpkgs-lib.follows = "nixpkgs";
     };
     git-hooks-nix = {
-      url = "github:cachix/git-hooks.nix/204b6977e00caac19e2313015a598543ca7be150";
+      url = "github:cachix/git-hooks.nix/26f3f17f0d64137a569aa30ad953a59ab6662be2";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-compat.follows = "";
     };
