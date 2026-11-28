@@ -374,6 +374,11 @@ interface HostContext {
     transform(
       callback: (editor: { add: (tool: ToolDefinition) => void }) => unknown,
     ): Promise<{ dispose?: () => unknown } | undefined>;
+    // PRJ-581: the registry read the dispatch's auto-watch probes — the
+    // same surface the branch gate (PRJ-576) probes to reach the
+    // daemon-hosted tools through the registry. Absent: the watch
+    // degrades, no watcher family to find.
+    list?: () => Promise<ToolDefinition[]>;
   };
   // The promise adapter's event surface (packages/plugin/src/promise/
   // adapter.ts:331-335 at v2.3.0): an AsyncIterable over the host's event
@@ -462,7 +467,7 @@ export function mailEnvelope(lines: string[]): string {
 // re-parses these files (the plugin hands it the parsed values), so this
 // parser is the single decoding step and every field it accepts is
 // deliberate. Exported for the tests and the package load check.
-type FrontmatterValue = string | number | Record<string, FrontmatterValue>;
+type FrontmatterValue = string | number | { [key: string]: FrontmatterValue };
 
 export class FrontmatterError extends Error {}
 
@@ -2146,7 +2151,7 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
 
   const dispatchTool: ToolDefinition = {
     name: "director_dispatch",
-    description: `Dispatch a worker session: create a new session in \`directory\` running \`agent\` (default "build"), stamp this session as its coordinator, deliver \`brief\` as a waking prompt, pinning \`model\` ("provider/model") to the session first when given, and return immediately with the session id. The worker also gets an unattended permission policy at creation (every action allowed for that session) so its tool calls never wait on a permission ask no headless session could answer; config-level deny rules are overridden for the worker too. Never spawns a subprocess and never streams stdout; each turn end files a report for this session and wakes it with a fixed notice naming the worker session and the unread count — call report_read to read the bodies. Worker text never rides the notice; a long body is cut to its head — to its tail when the text carries no STATUS line — with its last STATUS line, any BLOCKED paragraph, and a pointer to the full text kept. One stored report and at most one notice per turn end (none if the send fails): overlapping plugin activations that see the same turn end are deduped by its event id — in-process by the delivery claim, across restarts by the stored report row, so a replayed terminal event delivers nothing new. A subagent's turns are part of its parent's and never report on their own. A turn interrupted with no recorded reason (a host shutdown) files an interrupted report and wakes you the same way: the host may resume that turn after a restart, and if resumed it reports when it ends. A turn whose final step ended with no text and no tool call — a provider cut mid-execution — files as a truncated report with the same wake. A worker that stays busy across a restart may never report, so check its session (director_worker_status) before re-dispatching or steering it. When \`base\` is given, the target worktree is validated before anything is created: a directory that is not a readable git worktree, a detached HEAD, or a HEAD not exactly at that commit refuses the dispatch at the call with the mismatch named, and the result carries the worktree it validated (path, branch, head, base).`,
+    description: `Dispatch a worker session: create a new session in \`directory\` running \`agent\` (default "build"), stamp this session as its coordinator, deliver \`brief\` as a waking prompt, pinning \`model\` ("provider/model") to the session first when given, and return immediately with the session id. The worker also gets an unattended permission policy at creation (every action allowed for that session) so its tool calls never wait on a permission ask no headless session could answer; config-level deny rules are overridden for the worker too. Never spawns a subprocess and never streams stdout; each turn end files a report for this session and wakes it with a fixed notice naming the worker session and the unread count — call report_read to read the bodies. Worker text never rides the notice; a long body is cut to its head — to its tail when the text carries no STATUS line — with its last STATUS line, any BLOCKED paragraph, and a pointer to the full text kept. One stored report and at most one notice per turn end (none if the send fails): overlapping plugin activations that see the same turn end are deduped by its event id — in-process by the delivery claim, across restarts by the stored report row, so a replayed terminal event delivers nothing new. A subagent's turns are part of its parent's and never report on their own. A turn interrupted with no recorded reason (a host shutdown) files an interrupted report and wakes you the same way: the host may resume that turn after a restart, and if resumed it reports when it ends. A turn whose final step ended with no text and no tool call — a provider cut mid-execution — files as a truncated report with the same wake. A worker that stays busy across a restart may never report, so check its session (director_worker_status) before re-dispatching or steering it. When \`base\` is given, the target worktree is validated before anything is created: a directory that is not a readable git worktree, a detached HEAD, or a HEAD not exactly at that commit refuses the dispatch at the call with the mismatch named, and the result carries the worktree it validated (path, branch, head, base). The dispatch also registers the mail-watcher's branch watch for the worktree's branch when the watcher family is reachable in this host's registry: every CI run of that branch's head then mails this session unasked, and the reply's \`watch\` field carries the registration (watch id, kind, repo, branch — forget it with watcher_forget when the slice closes; a watch another session already owns carries \`claimed: true, claimedBy\` — its verdict rides mail to that session, not here — and a self-owned re-register carries \`existing: true\`) or, where the watcher family is absent or the registration fails, a named \`{registered: false, reason}\` degrade that never fails the dispatch.`,
     input: dispatchSchema,
     output: REPLY_OUTPUT,
     execute: async (raw, context) => {
@@ -2280,6 +2285,27 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
           }
         }
         debug("dispatch", { session: sessionID, director, directory, agent });
+        // PRJ-581: the auto-watch leg — the watcher family registers the
+        // worktree branch's watch, so the head's CI verdicts mail this
+        // session unasked. A named degrade never fails the dispatch; the
+        // degrade is the deployment-side residual (the watcher family may
+        // not be enrolled on every host's daemon).
+        const watch = await autoWatchBranch(
+          ctx,
+          sessionID,
+          directory,
+          validated?.branch,
+          context,
+          debug,
+        );
+        if (watch.registered)
+          steps.push(
+            `${sessionID} watched: ${watch.kind} ${watch.repo}@${watch.branch} (watch ${watch.id}${watch.claimed ? `, claimed by ${watch.claimedBy}` : watch.existing ? ", self-owned" : ""})`,
+          );
+        else
+          console.error(
+            `[director] dispatch auto-watch degraded for ${sessionID}: ${watch.reason}`,
+          );
         const reply = {
           ok: true,
           sessionID,
@@ -2298,6 +2324,7 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
               }
             : {}),
           ...(modelPin ? { model: modelPin.text } : {}),
+          watch,
           delivery:
             "waking prompt queued; the turn end files a report and wakes this session — call report_read",
         };
@@ -3919,6 +3946,245 @@ function deriveTitle(brief: string): string {
   const line = brief.split("\n").find((candidate) => candidate.trim());
   const title = line ? line.trim().slice(0, 48) : "";
   return title || "director worker";
+}
+
+// PRJ-581: the dispatch's auto-watch. The worktree's branch watch (the
+// mail-watcher's register shape the orchestrate flow uses while a pull
+// request does not exist yet: kind "branch", repo as owner/name, ref the
+// branch name) is registered by the dispatch itself, so a pushed head's
+// CI verdict mails the coordinator unasked instead of sitting unwatched
+// (PRJ-580's class). The watcher tools are reached the way the ticket
+// gate reaches Linear's: through the host's tool registry, looked up per
+// call (MCP tools register lazily as their servers connect), then called
+// directly — the mail-watcher's own tools.ts defines the surface.
+// The reply's registered shapes stay apart the way the watcher family's
+// own register replies do (watch/mail-watcher's tools.ts): a fresh watch
+// and a self-owned re-register carry `existing`; a watch another session
+// already owns carries `claimed` and that session's id — its verdict
+// rides mail to the claimer, not to the dispatching director, so the
+// two never collapse into one shape.
+type WatchReply =
+  | {
+      registered: true;
+      id: string;
+      kind: string;
+      repo: string;
+      branch: string;
+      claimed: true;
+      claimedBy: string;
+    }
+  | {
+      registered: true;
+      id: string;
+      kind: string;
+      repo: string;
+      branch: string;
+      claimed: false;
+      existing: boolean;
+    }
+  | { registered: false; reason: string };
+
+// The registry spelling of the watcher family's register tool: the
+// mail-watcher registers it under its plain name, and a namespaced
+// spelling (an MCP server key prefix) survives the suffix match, the way
+// the ticket gate's Linear lookup matches.
+const WATCHER_REGISTER = /(^|_)watcher_register$/i;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+// What the registry read returned. The unresolved shapes are kept apart
+// so each reports itself as what it is, never as a deployment choice —
+// the same shapes the branch gate (PRJ-576) keeps apart: `absent` is the
+// genuine no-watcher-family case, `no-list` a host without a registry
+// read at all, `list-failed` a throwing read, `malformed-list` a read
+// that came back non-array.
+type RegistryRead =
+  | { state: "resolved"; tool: ToolDefinition }
+  | { state: "absent" }
+  | { state: "no-list" }
+  | { state: "list-failed"; reason: string }
+  | { state: "malformed-list" };
+
+async function watcherToolOf(
+  ctx: HostContext,
+  pattern: RegExp,
+): Promise<RegistryRead> {
+  if (typeof (ctx.tool as { list?: unknown } | undefined)?.list !== "function")
+    return { state: "no-list" };
+  let list: ToolDefinition[];
+  try {
+    list = await (ctx.tool as { list: () => Promise<ToolDefinition[]> }).list();
+  } catch (error) {
+    return {
+      state: "list-failed",
+      reason: String((error as Error)?.message ?? error),
+    };
+  }
+  if (!Array.isArray(list)) return { state: "malformed-list" };
+  const tool = list.find((tool) => pattern.test(String(tool?.name ?? "")));
+  return tool ? { state: "resolved", tool } : { state: "absent" };
+}
+
+// The structured half of a registry tool's reply: the declared output
+// when the tool carries one, else the JSON its content text holds.
+function replyObjectOf(
+  result: { output?: unknown; content?: unknown } | undefined | null,
+): Record<string, unknown> | undefined {
+  if (isRecord(result?.output)) return result.output;
+  const text = typeof result?.content === "string" ? result.content : "";
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// The owner/name a remote URL names, or undefined when the URL is not a
+// remote URL at all (a local path names no forge repo). Handled: the
+// scp-like spelling (git@host:owner/name) and any scheme
+// (https://host/owner/name), with a trailing .git. The host is dropped —
+// the watcher keys its watches by owner/name against its own configured
+// forge, so a mirror remote riding origin is the named degrade's edge
+// case, not something this parser can rule on.
+function repoSlugOf(url: string): string | undefined {
+  const text = url
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "");
+  const scp = /^[^@/]+@[^:/]+:(.+)$/.exec(text);
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/i.exec(text);
+  // A local path names no forge repo: a file:// origin's tail is a
+  // filesystem path, and a slug derived from it would register a watch
+  // no forge can key — so file:// returns nothing and the watch
+  // degrades, exactly as a remote-less directory does.
+  if (scheme && /^file$/i.test(scheme[1])) return undefined;
+  const tail = scp ? scp[1] : scheme ? scheme[2] : undefined;
+  if (tail === undefined) return undefined;
+  const segments = tail.split("/").filter(Boolean);
+  if (segments.length < 2) return undefined;
+  const [owner, name] = segments.slice(-2);
+  return owner && name ? `${owner}/${name}` : undefined;
+}
+
+// The auto-watch leg itself. Every gap degrades named — the watcher
+// family is not enrolled on every host's daemon — and the leg never
+// throws: the watch rides mail, the dispatch's work does not. Exported
+// for the tests: the branchHint short-circuit (a hint rides verbatim,
+// without consulting HEAD) is a direct call's assertion.
+export async function autoWatchBranch(
+  ctx: HostContext,
+  sessionID: string,
+  directory: string,
+  branchHint: string | undefined,
+  context: ToolContext | undefined,
+  debug: (op: string, attrs: Record<string, unknown>) => void,
+): Promise<WatchReply> {
+  try {
+    const read = await watcherToolOf(ctx, WATCHER_REGISTER);
+    if (read.state !== "resolved")
+      return {
+        registered: false,
+        reason:
+          read.state === "absent"
+            ? "no watcher_register tool on this host (looked for a tool named *watcher_register) — the mail-watcher family is not enrolled on this deployment"
+            : read.state === "no-list"
+              ? "the host exposes no tool registry list, so no watcher tool can be looked up"
+              : read.state === "list-failed"
+                ? `the tool registry read failed: ${read.reason}`
+                : "the tool registry read returned no list of tools",
+      };
+    const registerTool = read.tool;
+    let branch: string | null = branchHint ?? null;
+    if (!branch) {
+      let ref: string;
+      try {
+        ref = await gitRun(directory, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      } catch (error) {
+        return {
+          registered: false,
+          reason: `the worktree's branch is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      branch = ref === "HEAD" ? null : ref;
+      if (!branch)
+        return {
+          registered: false,
+          reason: `worktree ${directory} has a detached HEAD — no branch to watch`,
+        };
+    }
+    let repo: string | undefined;
+    try {
+      repo = repoSlugOf(
+        await gitRun(directory, ["remote", "get-url", "origin"]),
+      );
+    } catch (error) {
+      return {
+        registered: false,
+        reason: `the worktree's origin remote is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!repo)
+      return {
+        registered: false,
+        reason:
+          "the worktree's origin remote does not name an owner/name repo the watcher can key",
+      };
+    let result: { output?: unknown; content?: unknown };
+    try {
+      result = await registerTool.execute(
+        {
+          kind: "branch",
+          repo,
+          ref: branch,
+          note: `auto: dispatch ${sessionID}`.slice(0, 200),
+        },
+        context,
+      );
+    } catch (error) {
+      return {
+        registered: false,
+        reason: `watcher_register failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const reply = replyObjectOf(result);
+    const id = typeof reply?.id === "string" ? reply.id : undefined;
+    if (!id)
+      return {
+        registered: false,
+        reason: `watcher_register returned no watch id: ${JSON.stringify(result ?? null).slice(0, 200)}`,
+      };
+    debug("watch.registered", { session: sessionID, watch: id, repo, branch });
+    const claimedBy =
+      typeof reply?.claimedBy === "string" && reply.claimedBy
+        ? reply.claimedBy
+        : undefined;
+    if (claimedBy)
+      return {
+        registered: true,
+        id,
+        kind: "branch",
+        repo,
+        branch,
+        claimed: true,
+        claimedBy,
+      };
+    return {
+      registered: true,
+      id,
+      kind: "branch",
+      repo,
+      branch,
+      claimed: false,
+      existing: reply?.existing === true,
+    };
+  } catch (error) {
+    return {
+      registered: false,
+      reason: `the auto-watch leg failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 }
 
 // PRJ-444 helpers: the module runs `git worktree` itself (node:child_process

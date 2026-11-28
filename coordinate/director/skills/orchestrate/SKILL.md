@@ -50,10 +50,12 @@ restart it.
    proposal, judged the design, and surfaced any judgment conflicts (or recorded why none applied). The same step arms
    the lane's CI wait: register the slice's watch with the mail-watcher's watcher_register — a `branch` watch on the
    worktree branch while the pull request does not exist yet, then a `pr` watch in its place once it opens (forget the
-   branch watch, so the lane carries one watch per branch). The watcher mails this session when a run of the watched
-   head reaches a terminal state — the outcome, the job states, and the failing job's log tail — so the event arrives as
-   mail and this session never waits on CI in a shell. A `pr` watch dissolves itself when the pull request closes; a
-   `branch` watch is forgotten when the slice closes.
+   branch watch, so the lane carries one watch per branch). director_dispatch arms the branch watch itself (PRJ-581); a
+   manual re-register claims the existing watch instead of adding a second owner, and the dispatch reply's `watch` field
+   carries the watch id to forget. The watcher mails this session when a run of the watched head reaches a terminal
+   state — the outcome, the job states, and the failing job's log tail — so the event arrives as mail and this session
+   never waits on CI in a shell. A `pr` watch dissolves itself when the pull request closes; a `branch` watch is
+   forgotten when the slice closes.
 5. **Steer** with steer-worker: probe, unblock, or close out. When a slice closes (merged, abandoned, or superseded),
    verify the work and dispose its worktree as steer-worker describes; keep a worktree with an open PR until its pull
    request is ready to merge, per the ready-to-merge definition the repo-root AGENTS.md carries. If the slice's ticket

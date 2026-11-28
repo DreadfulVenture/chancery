@@ -31,7 +31,7 @@ import plugin from "../director.ts";
 // unwired registration fails the suite instead of silently going
 // live-dead.
 
-type ContentPart = { type: string; text?: string };
+type ContentPart = { type: string; text?: string; [key: string]: unknown };
 type TranscriptMessage = {
   id?: string;
   role: string;

@@ -24,6 +24,10 @@ watch/mail-watcher/node_modules/
 # time; the nix package ships the plugin file alone).
 coordinate/linear-adapter/node_modules/
 
+# The director package's installed dependencies (npm ci at check time;
+# the nix package ships the plugin folder alone).
+coordinate/director/node_modules/
+
 # Local tooling caches
 .pytest_cache/
 .ruff_cache/

@@ -11,6 +11,15 @@ The coordination plugin for OpenCode: one folder that gives a director session i
 The module (`director.ts`) is the server part and has no npm dependencies — node builtins only. It is also the mail leg
 the mail-watcher imports; one envelope definition for the family, never a fork. The files it reads at load time resolve
 beside itself, so the packaged layout mirrors the source layout: `agent/`, `skills/`, `commands/` at the artifact root.
+
+`director_dispatch` also registers the mail-watcher's branch watch for the dispatched worktree's branch (PRJ-581), when
+the watcher family is reachable in the host's tool registry: every CI run of that branch's head then mails the
+coordinator unasked. The reply's `watch` field carries the registration — the watch id to forget with `watcher_forget`
+when the slice closes; a watch another session already owns carries `claimed: true, claimedBy` (its verdict rides mail
+to that session, not here), a self-owned one `existing: true` — or a named `{registered: false, reason}` degrade; the
+watcher family is not enrolled on every host's daemon, and the degrade is that gap's record. The dispatch never fails on
+the watch.
+
 The entry's setup also registers the per-turn delegation reminder (PRJ-519), inline in the entry so the folder ships no
 second module file. The mechanism is the built-in plan plugin's: the reminder is stored as a host synthetic with
 `resume: false` the moment a session is created as the director or switched onto it, so the transcript carries it into
@@ -78,7 +87,8 @@ counterpart allow here strips a tool from the director agent.
 
 ## Checks
 
-- `make test-director` runs the tests, including the shipped-file parse and the registration assertions.
+- `make test-director` runs the tests, including the shipped-file parse and the registration assertions;
+  `make check-director` adds the package's own strict tsc gate (`npm run typecheck` in `coordinate/director`).
 - The package build refuses skills that still carry a client-split marker.
 - The root flake's `director-loads` check imports the packaged entry and parses the packaged agent definition, so a
   layout slip or a malformed file is a build failure instead of a plugin OpenCode silently skips.
