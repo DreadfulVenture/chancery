@@ -20,6 +20,10 @@ review/zenigata-ui/dist/
 # time; the nix package builds its own from the lockfile).
 watch/mail-watcher/node_modules/
 
+# The linear-adapter package's installed dependencies (npm ci at test
+# time; the nix package ships the plugin file alone).
+coordinate/linear-adapter/node_modules/
+
 # Local tooling caches
 .pytest_cache/
 .ruff_cache/

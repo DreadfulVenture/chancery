@@ -111,6 +111,18 @@
                 "~/.local/services/chancery/rules/review.md"
                 "~/.local/services/memory/data/memory-floor.md"
               ];
+              # The Linear ticket resolver (coordinate/linear-adapter) rides
+              # the director's dispatch and worktree gates, and those calls
+              # evaluate permissions in the calling session: the resolver
+              # tool, and the host's Linear issue lookup it wraps, are
+              # unlisted actions otherwise, and an unlisted action asks — a
+              # headless session has nobody to answer. Both are read-only
+              # lookups, so the allows are safe to carry for every agent;
+              # they are inert on a host that links neither tool.
+              permission = {
+                ticket_resolve."*" = "allow";
+                "*_Linear-get_issue"."*" = "allow";
+              };
             };
       };
 
@@ -341,6 +353,7 @@
             forgejo-adapter = pkgs.callPackage ./review/forgejo-adapter/package.nix { };
             mail-watcher = pkgs.callPackage ./watch/mail-watcher/package.nix { };
             director = pkgs.callPackage ./coordinate/director/package.nix { };
+            linear-adapter = pkgs.callPackage ./coordinate/linear-adapter/package.nix { };
             plan-reminder = pkgs.callPackage ./writs/plan-reminder/package.nix { };
             discovery-reminder = pkgs.callPackage ./writs/discovery-reminder/package.nix { };
             oc-wake = pkgs.callPackage ./wake/oc-wake/package.nix { };
@@ -638,6 +651,20 @@
               " && touch "$out"
             '';
 
+            # The adapter's own load: the packaged flat plugin must be a
+            # plugin OpenCode can activate (id, setup) — the same layout-slip
+            # guard the director-loads check runs, for a file the host loads
+            # silently.
+            linear-adapter-loads = pkgs.runCommand "linear-adapter-loads-check" { } ''
+              ${pkgs.nodejs_24}/bin/node --input-type=module -e "
+                const plugin = (await import('${config.packages.linear-adapter}/share/opencode/plugins/linear-adapter.ts')).default;
+                if (plugin?.id !== 'linear-adapter' || typeof plugin.setup !== 'function') {
+                  console.error('the packaged linear-adapter entry loaded, but exports no plugin with id linear-adapter and a setup function');
+                  process.exit(1);
+                }
+              " && touch "$out"
+            '';
+
             # The watcher loads from its configured plugins entry; a copy in the
             # scanned plugins dir would load it a second time: two pollers over
             # the same stamped watches. director.ts names the watcher
@@ -738,12 +765,14 @@
                     { config, lib, ... }:
                     let
                       link = config.home.file.".config/opencode/plugins/director" or null;
+                      resolverLink = config.home.file.".config/opencode/plugins/linear-adapter.ts" or null;
                       floor = config.services.director.permissionRules;
                       problems =
                         (lib.optional (link == null) "the director module wrote no plugins-dir link")
                         ++ (lib.optional (
                           (lib.length floor) != 7
-                        ) "the director module's permissionRules default is not the seven-rule floor");
+                        ) "the director module's permissionRules default is not the seven-rule floor")
+                        ++ (lib.optional (resolverLink == null) "the director module wrote no ticket-resolver link");
                     in
                     {
                       home.file."director-module-eval-check".text =

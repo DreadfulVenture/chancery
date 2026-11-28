@@ -145,6 +145,36 @@ in
         that owns that config; nothing here writes it.
       '';
     };
+
+    # The ticket resolver the dispatch and worktree gates consult for a
+    # prj-### branch name's ticket id (PRJ-577): the Linear adapter product
+    # (coordinate/linear-adapter), the Linear implementation of the
+    # ticket_resolve contract. Without an injected resolver those gates
+    # degrade to a named log and invented ids sail through, so the
+    # injection is on with the plugin; a host without the Linear surface
+    # the adapter rides keeps the tool, and the lookups throw — which the
+    # gates read as unavailable and degrade the same named way.
+    ticketResolver = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Link the Linear ticket resolver's plugin file beside the plugin,
+          into the same scanned plugins directory. The resolver is a flat
+          scanned-file plugin (the reminder plugins' shape); the host's
+          own OpenCode config must also carry the Linear MCP surface the
+          adapter wraps — the llm-proxy gateway here — for the lookups to
+          answer.
+        '';
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.linear-adapter;
+        defaultText = "self.packages.<system>.linear-adapter";
+        description = "The Linear adapter package whose flat plugin file is linked.";
+      };
+    };
   };
 
   config = mkIf cfg.enable {
@@ -173,6 +203,12 @@ in
     # anything per file. Settings ride an object-form `plugins` entry
     # naming this exact path, spelled as it sits on disk; the package
     # README beside this module carries the rule and why.
-    home.file."${lib.removePrefix "${home}/" cfg.pluginDir}/director".source = cfg.package;
+    home.file = {
+      "${lib.removePrefix "${home}/" cfg.pluginDir}/director".source = cfg.package;
+    }
+    // lib.optionalAttrs cfg.ticketResolver.enable {
+      "${lib.removePrefix "${home}/" cfg.pluginDir}/linear-adapter.ts".source =
+        "${cfg.ticketResolver.package}/share/opencode/plugins/linear-adapter.ts";
+    };
   };
 }

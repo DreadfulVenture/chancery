@@ -3,7 +3,7 @@ SHELL := bash
 MAKEFLAGS += --warn-undefined-variables --no-builtin-rules
 
 .PHONY: test
-test: test-memory test-plugin test-watcher test-director test-reminders test-oc-wake test-zenigata test-zenigata-ui ## Run all tests
+test: test-memory test-plugin test-watcher test-director test-linear-adapter test-reminders test-oc-wake test-zenigata test-zenigata-ui ## Run all tests
 
 .PHONY: test-memory
 test-memory: ## Run hermetic memory-store tests
@@ -21,6 +21,11 @@ test-watcher: ## Run the mail-watcher tests
 .PHONY: test-director
 test-director: ## Run the director package tests
 	@node --test coordinate/director/tests/*.test.ts
+
+.PHONY: test-linear-adapter
+test-linear-adapter: ## Run the Linear ticket-resolver adapter tests
+	@npm ci --prefix coordinate/linear-adapter --no-audit --prefer-offline
+	@node --test coordinate/linear-adapter/tests/*.test.ts
 
 .PHONY: test-reminders
 test-reminders: ## Run the writs reminder plugin tests
