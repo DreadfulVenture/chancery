@@ -232,12 +232,12 @@ opencode server the daemon delivers mail through. Without the daemon running, th
 
 The other non-memory plugins load the same two ways. The reminders ride the scanned plugins directory like the memory
 plugin — `plan-reminder` and `discovery-reminder` ship as flat files the module links out of their packages. The
-director is its own product with its own module: `homeManagerModules.director` exposes `services.director.enable` (and
-`package`, `pluginDir`, and the `permissionRules` floor), installs with no memory dependency at all, and links the built
-plugin folder whole into the scanned plugins directory — the plugin registers its agent, skills, and commands at load,
-so no per-file links ride the deployment; settings ride an object-form `plugins` entry naming that linked directory,
-spelled exactly as it sits on disk (the directory's own README carries the rule and why). The floor's permission rules
-render from `services.director.permissionRules`.
+director and its Linear ticket resolver are folder packages a deployment wires itself: put the package's store path into
+your opencode config's `plugins` list — the plain path, or the object form when options are needed — and the plugin
+loads from there, registering its agent, skills, and commands at load, so nothing else rides the install. The ticket
+gate goes live the same way, with the `linear-adapter` package's path beside the director's in the same list; the
+read-only permission allows for the resolver and the deny-by-default floor for the director tooling are in the flake's
+`opencodeConfig` export for the deployment to overlay. The directory's own READMEs carry the exact shape.
 
 ### Running the daemon as a system service (hosts without home-manager)
 

@@ -36,7 +36,8 @@ test("setup registers exactly the director tool family", async () => {
 });
 
 // The config floor the real deployment ships: the write-half actions and
-// question, each a wildcard-resource deny (module.nix permissionRules).
+// question, each a wildcard-resource deny (the flake's opencodeConfig
+// permission map).
 const CONFIG_FLOOR: Array<{
   action: string;
   resource: string;

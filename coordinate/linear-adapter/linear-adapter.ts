@@ -168,7 +168,11 @@ function ticketResolveTool(ctx: HostContext): ToolDefinition {
 // calls the tool directly (the host's argument validation sits on the
 // model-call path, not on a registry execute), then the id ruled on
 // through the host's Linear lookup.
-async function resolveTicket(ctx: HostContext, raw: unknown, context: unknown) {
+async function resolveTicket(
+  ctx: HostContext,
+  raw: unknown,
+  context: ToolContext | undefined,
+) {
   const id =
     typeof (raw as { id?: unknown })?.id === "string"
       ? (raw as { id: string }).id

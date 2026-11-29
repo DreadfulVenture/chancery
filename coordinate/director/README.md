@@ -30,41 +30,46 @@ treats any copy as carried, the same unguarded shape the plan reminder ships wit
 
 ## Install
 
-`nix build .#director` from the chancery flake produces the plugin folder. Link it into the scanned plugins directory:
+`nix build .#director` from the chancery flake produces the plugin folder. Add the built folder's path to your opencode
+config's `plugins` list — the plain path when you need no options, the object form when you do:
 
+```json
+{
+  "plugins": ["/nix/store/<hash>-director"]
+}
 ```
-~/.config/opencode/plugins/director -> <the built folder>
-```
 
-The home-manager wiring does exactly that: import the flake's `homeManagerModules.director` and set
-`services.director.enable = true;` (the `pluginDir` option relocates the link; `permissionRules` carries the
-deny-by-default floor for deployments that render their own opencode config). The module installs independently of the
-memory stack.
+OpenCode resolves the entry through the folder's package.json exports, loads the module at the root, and the plugin
+registers its agent, skills, and commands in setup, so nothing else rides the install — no scanned-directory link, no
+per-file wiring. A running session keeps the version it loaded; a rebuilt deploy names the new build's store path in the
+same entry, and new sessions pick up the new build. The entry's path changes with every rebuild, and how a deployment
+keeps it stable is the deployment's own call.
 
-OpenCode discovers package directories there, so every session gets the surface; the directory is a watched config root,
-so a rebuild is picked up the way the other scanned plugins are. A running session keeps the version it loaded; new
-sessions pick up the new build.
+The linear-adapter goes into the same list the same way when you want the ticket gate live (its README carries the
+shape). The read-only permission allows for the resolver and the deny-by-default floor for the director tooling ride the
+flake's `opencodeConfig` export for the deployment to overlay. Don't also link the folder into the scanned plugins
+directory: the scan and the entry then load the same folder twice, the second instance is discarded as a duplicate, and
+the only trace is a `failed` row in `opencode plugin list` (upstream issue anomalyco/opencode#48706, still open).
 
 ## Configure
 
-No settings by default. To attach settings, add one object-form entry to `opencode.json` naming the **same directory**,
-spelled exactly as it sits on disk — absolute path, no `~`, no trailing slash:
+No settings by default. The entry that loads the plugin is also where settings attach: replace the plain path with the
+object form naming the same path, spelled exactly as it sits on disk — absolute store path, no `~`, no trailing slash:
 
 ```json
 {
   "plugins": [
     {
-      "package": "/home/<user>/.config/opencode/plugins/director",
+      "package": "/nix/store/<hash>-director",
       "options": { "logLevel": "debug" }
     }
   ]
 }
 ```
 
-Because the entry names the directory the scan already found, it attaches to that one load; there is still exactly one
-instance. The spelling is load-bearing: a differently spelled path to the same directory registers a second instance
-under the same plugin id, the entry is discarded as a duplicate, and its options vanish silently (the only trace is a
-`failed` row in `opencode plugin list`; upstream issue anomalyco/opencode#48706, still open).
+The spelling is load-bearing: a differently spelled path to the same directory registers a second instance under the
+same plugin id, the entry is discarded as a duplicate, and its options vanish silently (the only trace is a `failed` row
+in `opencode plugin list`).
 
 The one option today is `logLevel`: set it to `debug` to make the module emit point observations on stderr (dispatches,
 steering, registrations, wake notices). The environment is not read — a client runs with whatever its editor was

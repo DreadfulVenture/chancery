@@ -1,13 +1,31 @@
 # The Linear adapter package (PRJ-577): the Linear implementation of the
-# director plugin's ticket_resolve contract, shipped as a flat scanned-file
-# plugin the deployment's OpenCode loads from its scanned plugins directory
-# (the reminder plugins' artifact shape). The director's home-manager module
-# links this file beside the director folder when its ticketResolver option
-# is on, so the injection rides the director's own install.
+# director plugin's ticket_resolve contract. The artifact is the plugin
+# folder itself — the module at the root as the entry, resolved through the
+# package.json exports the way the director package is — so a deployment
+# adds the folder's store path to its opencode config's plugins list (the
+# flake's opencodeConfig export carries the shape), and the host's Linear
+# MCP surface the adapter wraps answers the lookups.
 {
   lib,
   runCommand,
+  writeText,
 }:
+
+let
+  packageJson = writeText "linear-adapter-package.json" (
+    builtins.toJSON {
+      name = "opencode-linear-adapter";
+      private = true;
+      type = "module";
+      engines = {
+        node = ">=24";
+      };
+      exports = {
+        "." = "./index.ts";
+      };
+    }
+  );
+in
 
 runCommand "linear-adapter"
   {
@@ -16,7 +34,9 @@ runCommand "linear-adapter"
       platforms = lib.platforms.all;
     };
   }
+
   ''
-    mkdir -p "$out/share/opencode/plugins"
-    install -m 0644 ${./linear-adapter.ts} "$out/share/opencode/plugins/linear-adapter.ts"
+    mkdir -p "$out"
+    install -m 0644 ${./linear-adapter.ts} "$out/index.ts"
+    cat ${packageJson} > "$out/package.json"
   ''

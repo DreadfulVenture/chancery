@@ -16,11 +16,11 @@ This plugin is that adapter for Linear, the tracker this deployment uses.
 
 ## How it resolves
 
-The adapter registers one OpenCode tool, `ticket_resolve`, through the plugin tool domain — a flat scanned-file plugin,
-the reminder plugins' shape. Its execute looks the host's Linear issue-lookup tool up in the tool registry per call (MCP
-tools register lazily as their servers connect) and calls it there, so Linear access rides whatever the host's Linear
-MCP surface already provides — the llm-proxy gateway in this deployment. The adapter names no endpoint and mints no
-credential; a host without a Linear surface keeps the tool, and the lookups throw.
+The adapter registers one OpenCode tool, `ticket_resolve`, through the plugin tool domain — a folder plugin like the
+director's. Its execute looks the host's Linear issue-lookup tool up in the tool registry per call (MCP tools register
+lazily as their servers connect) and calls it there, so Linear access rides whatever the host's Linear MCP surface
+already provides — the llm-proxy gateway in this deployment. The adapter names no endpoint and mints no credential; a
+host without a Linear surface keeps the tool, and the lookups throw.
 
 The registry spelling it looks for is a tool named `*_Linear-get_issue` (an MCP tool namespaced under its configured
 server key). The lookup asks for the `title` field only, so every resolution is a small reply.
@@ -34,14 +34,21 @@ on an outage would refuse real tickets.
 
 ## Install
 
-The resolver rides the director's install: the director's home-manager module links this package's plugin file into
-OpenCode's scanned plugins directory when `services.director.ticketResolver.enable` is on (the default), with
-`services.director.ticketResolver.package` to override the source. The host needs a Linear MCP surface in its OpenCode
-config (the llm-proxy gateway's here) for the lookups to answer.
+`nix build .#linear-adapter` from the chancery flake produces the plugin folder. Add its path to your opencode config's
+`plugins` list, beside the director's entry when you want the ticket gate live:
 
-Permission entries in the composed OpenCode config (exported from the flake's `opencodeConfig`): `ticket_resolve` and
-the `*_Linear-get_issue` lookup are allowed to every session, because the gate's calls evaluate permissions in the
-calling session and an unlisted action asks — a headless session has nobody to answer.
+```json
+{
+  "plugins": ["/nix/store/<hash>-director", "/nix/store/<hash>-linear-adapter"]
+}
+```
+
+The host needs a Linear MCP surface in its OpenCode config (the llm-proxy gateway's here) for the lookups to answer; a
+host without one keeps the tool, and the lookups throw.
+
+Permission entries in the flake's `opencodeConfig` export, for the deployment to overlay: `ticket_resolve` and the
+`*_Linear-get_issue` lookup are allowed to every session, because the gate's calls evaluate permissions in the calling
+session and an unlisted action asks — a headless session has nobody to answer.
 
 ## Checks
 

@@ -42,11 +42,6 @@
         # reimplementing the wiring against this repo's layout.
         homeManagerModules.default = import ./nix/hm-module.nix { inherit self; };
 
-        # The director is its own product with its own module. The plugin
-        # doesn't use the daemon, so a host imports it independently, and
-        # the two deployments stay decoupled.
-        homeManagerModules.director = import ./coordinate/director/module.nix { inherit self; };
-
         # The Zenigata review bot's NixOS module, its forge adapter, and
         # the watcher daemon (PRJ-540): the standalone watcher that holds
         # the forge and source tokens and serves the credential-free
@@ -58,10 +53,14 @@
         };
 
         # The config contribution other repos overlay onto their own OpenCode
-        # configuration: plan-mode permissions and the watched instruction files
-        # (the contract materialized by the hm-module, the floor rendered by the
-        # daemon). Eval fails here if a rule is malformed — at the source, not a
-        # consumer's host build.
+        # configuration: plan-mode permissions, the watched instruction files
+        # (the contract materialized by the hm-module, the floor rendered by
+        # the daemon), the director tooling's deny floor with the ticket
+        # resolver's read-only allows, and the plugin entries naming the
+        # director and linear-adapter packages' store paths. Keyed by system,
+        # because the plugin entries are per-system store paths: a deployment
+        # overlays its own system's fragment. Eval fails here if a rule is
+        # malformed — at the source, not a consumer's host build.
         opencodeConfig =
           let
             planPermissions = [
@@ -96,11 +95,7 @@
                 "deny"
               ]
             ) planPermissions;
-          in
-          if malformed != [ ] then
-            throw "opencodeConfig: malformed plan permission rules: ${builtins.toJSON malformed}"
-          else
-            {
+            fragment = system: {
               agents.plan.permissions = planPermissions;
               instructions = [
                 "~/.local/services/memory/contract.md"
@@ -111,18 +106,63 @@
                 "~/.local/services/chancery/rules/review.md"
                 "~/.local/services/memory/data/memory-floor.md"
               ];
-              # The Linear ticket resolver (coordinate/linear-adapter) rides
-              # the director's dispatch and worktree gates, and those calls
-              # evaluate permissions in the calling session: the resolver
-              # tool, and the host's Linear issue lookup it wraps, are
-              # unlisted actions otherwise, and an unlisted action asks — a
-              # headless session has nobody to answer. Both are read-only
-              # lookups, so the allows are safe to carry for every agent;
-              # they are inert on a host that links neither tool.
+              # The deny-by-default floor for the director tooling: the six
+              # mutating director tools and the question tool are denied to
+              # every agent, and the director agent's own definition
+              # re-allows the six its job needs. The allow does not win by
+              # composition order: a plugin-registered agent's own rules
+              # land before the config-level rules. It wins because the
+              # plugin registers a late agent transform from the
+              # session.prompt hook, whose appends replay after the config
+              # plugin's appends on every agent rebuild, so the definition's
+              # allows are the last matching rules. The floor and that
+              # re-allow live in this repo and move in lockstep: a rule here
+              # without its counterpart allow in
+              # coordinate/director/agent/director.md strips a tool from the
+              # director agent, so both halves of a pair ride the same
+              # change. (The host evaluates last-match-wins: the host's
+              # Permission.evaluate takes the last rule matching the action
+              # and resource, in the opencode tree.)
               permission = {
+                director_dispatch."*" = "deny";
+                director_steer."*" = "deny";
+                manifest_write."*" = "deny";
+                manifest_drop."*" = "deny";
+                worktree_add."*" = "deny";
+                worktree_remove."*" = "deny";
+                question."*" = "deny";
+                # The Linear ticket resolver (coordinate/linear-adapter)
+                # rides the director's dispatch and worktree gates, and those
+                # calls evaluate permissions in the calling session: the
+                # resolver tool, and the host's Linear issue lookup it wraps,
+                # are unlisted actions otherwise, and an unlisted action
+                # asks — a headless session has nobody to answer. Both are
+                # read-only lookups, so the allows are safe to carry for
+                # every agent; they are inert on a host that links neither
+                # tool.
                 ticket_resolve."*" = "allow";
                 "*_Linear-get_issue"."*" = "allow";
               };
+              # The director plugin and its Linear ticket resolver, loaded
+              # from the packages' store paths as configured plugins. A
+              # configured entry must name a directory — the runtime drops a
+              # file target with a warning — and both packages are folder
+              # artifacts the runtime resolves through their package.json.
+              # The entry's path changes with every rebuild; how a deployment
+              # keeps it stable is the deployment's own call.
+              plugins = [
+                "${self.packages.${system}.director}"
+                "${self.packages.${system}.linear-adapter}"
+              ];
+            };
+          in
+          if malformed != [ ] then
+            throw "opencodeConfig: malformed plan permission rules: ${builtins.toJSON malformed}"
+          else
+            {
+              aarch64-darwin = fragment "aarch64-darwin";
+              aarch64-linux = fragment "aarch64-linux";
+              x86_64-linux = fragment "x86_64-linux";
             };
       };
 
@@ -620,13 +660,13 @@
               " && touch "$out"
             '';
 
-            # The adapter's own load: the packaged flat plugin must be a
-            # plugin OpenCode can activate (id, setup) — the same layout-slip
-            # guard the director-loads check runs, for a file the host loads
+            # The adapter's own load: the packaged plugin must be a plugin
+            # OpenCode can activate (id, setup) — the same layout-slip guard
+            # the director-loads check runs, for a package the host loads
             # silently.
             linear-adapter-loads = pkgs.runCommand "linear-adapter-loads-check" { } ''
               ${pkgs.nodejs_24}/bin/node --input-type=module -e "
-                const plugin = (await import('${config.packages.linear-adapter}/share/opencode/plugins/linear-adapter.ts')).default;
+                const plugin = (await import('${config.packages.linear-adapter}/index.ts')).default;
                 if (plugin?.id !== 'linear-adapter' || typeof plugin.setup !== 'function') {
                   console.error('the packaged linear-adapter entry loaded, but exports no plugin with id linear-adapter and a setup function');
                   process.exit(1);
@@ -683,10 +723,6 @@
                 # that perSystem is still producing, and the evaluation loops.
                 modules = [
                   (import ./nix/hm-module.nix { inherit self; })
-                  # The director module rides the same evaluation (enabled),
-                  # so the pair-import path gets covered and the memory
-                  # module's migration warning stays out of the log.
-                  (import ./coordinate/director/module.nix { inherit self; })
                   {
                     home = {
                       username = "ci";
@@ -702,55 +738,7 @@
                       cursor.enable = true;
                       opencode.enable = true;
                     };
-                    services.director = {
-                      enable = true;
-                      package = config.packages.director;
-                    };
                   }
-                ];
-              }).activationPackage;
-
-            # The director module's own eval check: nothing else exercises
-            # its wiring, so this generation fails here when the link or
-            # the floor's default drifts from what the tests assume.
-            director-module =
-              (inputs.home-manager.lib.homeManagerConfiguration {
-                inherit pkgs;
-                modules = [
-                  (import ./coordinate/director/module.nix { inherit self; })
-                  {
-                    home = {
-                      username = "ci";
-                      homeDirectory = "/home/ci";
-                      stateVersion = "25.05";
-                      enableNixpkgsReleaseCheck = false;
-                    };
-                    services.director = {
-                      enable = true;
-                      package = config.packages.director;
-                    };
-                  }
-                  (
-                    { config, lib, ... }:
-                    let
-                      link = config.home.file.".config/opencode/plugins/director" or null;
-                      resolverLink = config.home.file.".config/opencode/plugins/linear-adapter.ts" or null;
-                      floor = config.services.director.permissionRules;
-                      problems =
-                        (lib.optional (link == null) "the director module wrote no plugins-dir link")
-                        ++ (lib.optional (
-                          (lib.length floor) != 7
-                        ) "the director module's permissionRules default is not the seven-rule floor")
-                        ++ (lib.optional (resolverLink == null) "the director module wrote no ticket-resolver link");
-                    in
-                    {
-                      home.file."director-module-eval-check".text =
-                        if problems == [ ] then
-                          "The director module's defaults are intact."
-                        else
-                          builtins.throw (lib.concatStringsSep "; " problems);
-                    }
-                  )
                 ];
               }).activationPackage;
           };

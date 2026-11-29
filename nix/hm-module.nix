@@ -42,8 +42,10 @@ let
   pluginPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.memory-store-plugin;
   assetsPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.memory-store-opencode;
   # The writs' reminder plugins ship as flat scanned-plugin files, one
-  # package each. The director is its own product with its own module
-  # (coordinate/director/module.nix) and links nothing from here.
+  # package each. The director and its Linear ticket resolver are folder
+  # plugins a deployment wires through its own opencode config's plugins
+  # list (the flake's opencodeConfig export carries the shape), so this
+  # module links nothing for them.
   planReminderPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.plan-reminder;
   discoveryReminderPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.discovery-reminder;
   # The wake CLI is its own product surface (PRJ-383 review 189), not the
@@ -749,24 +751,6 @@ in
   # value from it is not.
   config = mkIf cfg.enable (
     lib.mkMerge [
-      # The director plugin stopped installing with the OpenCode client: it
-      # has its own module now (homeManagerModules.director, the
-      # services.director option tree). A host that pulls this flake
-      # without importing the new module loses the director agent, the
-      # skills, and the commands in new sessions, and nothing else says
-      # why, so the warning names the switch at the next rebuild. A host
-      # that imports the module deliberately turns the warning off with
-      # the option itself.
-      (mkIf (cfg.opencode.enable && (config.services.director or null) == null) {
-        warnings = [
-          ''
-            The director plugin installs through services.director now
-            (homeManagerModules.director). Import that module and set
-            services.director.enable = true, or new OpenCode sessions
-            lose the director agent, skills, and commands.
-          ''
-        ];
-      })
       (mkIf isDarwin {
         # The plist is recorded in the generation so that whoever installs the
         # module can see, by diffing one generation against the next, that the
