@@ -165,7 +165,10 @@ function parseCandidate(
  * only be declared after the reply had a fair look.
  */
 export function extractJsonDetailed(text: string): ExtractResult {
-  // Route 1: the last fenced ```json block.
+  // Route 1: the last fenced ```json block. A code fence inside a JSON
+  // string value truncates the fenced match, so the captured slice can
+  // fail to parse even when the model's full reply is valid — the
+  // refusal is kept in case the scan cannot produce a candidate either.
   const fenced = /```json\s*\n([\s\S]*?)```/g;
   let lastFenced: string | undefined;
   for (let m = fenced.exec(text); m !== null; m = fenced.exec(text)) {
@@ -177,32 +180,12 @@ export function extractJsonDetailed(text: string): ExtractResult {
     if (attempt.ok) {
       return attempt;
     }
-    // A code fence inside a JSON string value truncates the fenced
-    // match, so the captured slice can fail to parse even when the
-    // model's full reply is valid; fall through to the balanced-brace
-    // scan, which still sees the whole object in the surrounding text.
-    // The refusal is kept in case the scan cannot produce a candidate
-    // either: a fenced candidate that refused to parse is still the
-    // reply's parse outcome, not "no JSON found".
     fencedRefusal = attempt;
   }
 
-  // Route 2: the balanced-brace scan.
-  const span = lastBalancedSpan(text);
-  if (span !== undefined) {
-    const attempt = parseCandidate(span, "brace-scan");
-    if (attempt.ok) {
-      return attempt;
-    }
-    const repaired = repairTransposedEscapes(span);
-    if (repaired.changed) {
-      const retry = parseCandidate(repaired.text, "brace-scan");
-      if (retry.ok) {
-        return { ...retry, repaired: true };
-      }
-    }
-    return { ...attempt, repaired: repaired.changed };
-  }
+  // Route 2: the balanced-brace scan over the whole reply.
+  const scanned = scanCandidate(text);
+  if (scanned !== undefined) return scanned;
 
   // No span at all: the scan's string state is deranged by the same
   // transposition that breaks the parse, so repair the full reply and
@@ -222,4 +205,23 @@ export function extractJsonDetailed(text: string): ExtractResult {
     }
   }
   return fencedRefusal ?? { ok: false, kind: "no-json" };
+}
+
+// The balanced-brace scan's candidate: parsed, and on a parse refusal
+// retried once over the transposed-escape repair of the same span.
+function scanCandidate(text: string): ExtractResult | undefined {
+  const span = lastBalancedSpan(text);
+  if (span === undefined) return undefined;
+  const attempt = parseCandidate(span, "brace-scan");
+  if (attempt.ok) {
+    return attempt;
+  }
+  const repaired = repairTransposedEscapes(span);
+  if (repaired.changed) {
+    const retry = parseCandidate(repaired.text, "brace-scan");
+    if (retry.ok) {
+      return { ...retry, repaired: true };
+    }
+  }
+  return { ...attempt, repaired: repaired.changed };
 }

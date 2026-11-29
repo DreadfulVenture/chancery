@@ -23,12 +23,12 @@
 # a missing import, and the loads check caught it).
 #
 # The mail-envelope boundary: the entry imports mailEnvelope from the
-# director package (coordinate/director/director.ts) across the deployed
-# layout. One mail-leg definition for the family, never a fork — the
-# derivation materializes that module verbatim at the relative spot the
-# import resolves to ($out/coordinate/director/director.ts), rebuilt from
-# the director package's source on every build, so there is exactly one
-# source of truth and no hand-maintained copy (see NOTICE.md).
+# director package (coordinate/director's module family) across the
+# deployed layout. One mail-leg definition for the family, never a fork —
+# the derivation materializes that package's modules verbatim at the
+# relative spot the import resolves to ($out/coordinate/director/),
+# rebuilt from the director package's source on every build, so there is
+# exactly one source of truth and no hand-maintained copy (see NOTICE.md).
 #
 # The entry's projection imports drizzle-orm and zod, resolved from
 # lib/node_modules: the same two pins the package.json carries
@@ -68,6 +68,16 @@ let
       file: file.hasExt "ts" || file.hasExt "js"
     ) ./.) ./tests;
   };
+  # The director module family (PRJ-582): the entry imports its sibling
+  # modules beside it, so the whole set rides where the single module
+  # used to — one source of truth, no hand-maintained copy (see
+  # NOTICE.md).
+  directorModules = lib.fileset.toSource {
+    root = ../../coordinate/director;
+    fileset = lib.fileset.difference (lib.fileset.fileFilter (
+      file: file.hasExt "ts"
+    ) ../../coordinate/director) (../../coordinate/director + "/tests");
+  };
 in
 
 runCommand "mail-watcher"
@@ -80,7 +90,7 @@ runCommand "mail-watcher"
   ''
     mkdir -p "$out/lib/mail-watcher" "$out/coordinate/director" "$out/bin"
     cp -r ${watcherRuntime}/. "$out/lib/mail-watcher/"
-    cp ${../../coordinate/director/director.ts} "$out/coordinate/director/director.ts"
+    cp -r ${directorModules}/. "$out/coordinate/director/"
     # buildNodeModules lands the tree at <out>/node_modules.
     cp -r ${nodeModules}/node_modules "$out/lib/node_modules"
     # The daemon's bin, wrapped with the pinned nodejs: ExecStart needs

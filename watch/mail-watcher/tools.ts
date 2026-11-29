@@ -70,108 +70,112 @@ const stateSchema = {
   additionalProperties: false,
 };
 
-export const createTools = ({ route }) => {
-  const registerTool = {
-    name: "watcher_register",
-    description: `Watch a Forgejo run, PR, branch, or a PR's reviews and report into this session as chat mail. Watches ride this session's metadata, survive plugin reloads and host restarts, and live until watcher_forget — no expiry. A pr watch ends itself at the pull request's close: one terminal mail (merged, or closed unmerged) and the watch dissolves, no forget needed. A pr-reviews watch delivers one wake per new review on the pull request — every reviewer's, this session's own included; the reviews the PR already carries at register are the spent backlog, and an unsubmitted draft never wakes. A slack-channel watch delivers one wake per new message on the Slack channel — the message's content, sender, and timestamp in the wake; bot messages included, the subscriber filters, and the channel's history at register is the spent backlog. A github-pr or github-issue watch follows one GitHub pull request or issue: one wake per new review, comment, or state change — the reviews and comments it already carries at register are the spent backlog — and a github-pr watch ends itself at the PR's close with one terminal mail (merged, or closed unmerged). Re-registering the same pr or branch returns the existing claimed watch instead of a second owner; a github-pr watch claims the same way, a github-issue watch does not.`,
-    input: registerSchema,
-    execute: async (raw, context) => {
-      const input = raw || {};
-      const caller = context?.sessionID;
-      if (!caller)
-        throw new Error("watcher_register: tool context carried no session id");
-      const parsed = await route.register(input, caller);
-      if (parsed.outcome === "claimed") {
-        return {
-          content: JSON.stringify({
-            ok: true,
-            existing: true,
-            id: parsed.id,
-            claimedBy: parsed.claimedBy,
-            delivery: `the watch is claimed: its verdict rides mail to ${parsed.claimedBy}`,
-          }),
-        };
-      }
-      if (parsed.outcome === "existing") {
-        return {
-          content: JSON.stringify({
-            ok: true,
-            existing: true,
-            id: parsed.id,
-            delivery: "already watching (this session owns the watch)",
-          }),
-        };
-      }
+export const createTools = ({ route }) => ({
+  registerTool: registerToolOf(route),
+  listTool: listToolOf(route),
+  forgetTool: forgetToolOf(route),
+  stateTool: stateToolOf(route),
+});
+
+const registerToolOf = (route) => ({
+  name: "watcher_register",
+  description: `Watch a Forgejo run, PR, branch, or a PR's reviews and report into this session as chat mail. Watches ride this session's metadata, survive plugin reloads and host restarts, and live until watcher_forget — no expiry. A pr watch ends itself at the pull request's close: one terminal mail (merged, or closed unmerged) and the watch dissolves, no forget needed. A pr-reviews watch delivers one wake per new review on the pull request — every reviewer's, this session's own included; the reviews the PR already carries at register are the spent backlog, and an unsubmitted draft never wakes. A slack-channel watch delivers one wake per new message on the Slack channel — the message's content, sender, and timestamp in the wake; bot messages included, the subscriber filters, and the channel's history at register is the spent backlog. A github-pr or github-issue watch follows one GitHub pull request or issue: one wake per new review, comment, or state change — the reviews and comments it already carries at register are the spent backlog — and a github-pr watch ends itself at the PR's close with one terminal mail (merged, or closed unmerged). Re-registering the same pr or branch returns the existing claimed watch instead of a second owner; a github-pr watch claims the same way, a github-issue watch does not.`,
+  input: registerSchema,
+  execute: async (raw, context) => {
+    const input = raw || {};
+    const caller = context?.sessionID;
+    if (!caller)
+      throw new Error("watcher_register: tool context carried no session id");
+    const parsed = await route.register(input, caller);
+    if (parsed.outcome === "claimed") {
       return {
         content: JSON.stringify({
           ok: true,
-          existing: false,
+          existing: true,
           id: parsed.id,
-          delivery: `watching ${parsed.kind} ${parsed.ref} on ${parsed.repo}; the verdict rides mail`,
+          claimedBy: parsed.claimedBy,
+          delivery: `the watch is claimed: its verdict rides mail to ${parsed.claimedBy}`,
         }),
       };
-    },
-  };
-
-  const listTool = {
-    name: "watcher_list",
-    description:
-      "List this session's Forgejo watches, with their delivered verdicts.",
-    input: listSchema,
-    execute: async (_raw, context) => {
-      const caller = context?.sessionID;
-      if (!caller)
-        throw new Error("watcher_list: tool context carried no session id");
-      const answer = await route.list(caller);
-      const rows = Array.isArray(answer.rows) ? answer.rows : [];
+    }
+    if (parsed.outcome === "existing") {
       return {
         content: JSON.stringify({
           ok: true,
-          watches: rows.map((row) => ({
-            id: row?.id,
-            kind: row?.kind,
-            repo: row?.repo,
-            ref: row?.ref,
-            note: row?.note ?? null,
-            delivered: Object.keys(row?.delivered ?? {}),
-          })),
+          existing: true,
+          id: parsed.id,
+          delivery: "already watching (this session owns the watch)",
         }),
       };
-    },
-  };
+    }
+    return {
+      content: JSON.stringify({
+        ok: true,
+        existing: false,
+        id: parsed.id,
+        delivery: `watching ${parsed.kind} ${parsed.ref} on ${parsed.repo}; the verdict rides mail`,
+      }),
+    };
+  },
+});
 
-  const forgetTool = {
-    name: "watcher_forget",
-    description:
-      "Forget a Forgejo watch registered by this session. A watch another session claimed is its owner's to forget.",
-    input: forgetSchema,
-    execute: async (raw, context) => {
-      const input = raw || {};
-      const caller = context?.sessionID;
-      if (!caller)
-        throw new Error("watcher_forget: tool context carried no session id");
-      const id = String(input.id || "").trim();
-      if (!id) throw new Error("watcher_forget: id is required");
-      await route.forget(id, caller);
-      return { content: JSON.stringify({ ok: true, id }) };
-    },
-  };
+const listToolOf = (route) => ({
+  name: "watcher_list",
+  description:
+    "List this session's Forgejo watches, with their delivered verdicts.",
+  input: listSchema,
+  execute: async (_raw, context) => {
+    const caller = context?.sessionID;
+    if (!caller)
+      throw new Error("watcher_list: tool context carried no session id");
+    const answer = await route.list(caller);
+    const rows = Array.isArray(answer.rows) ? answer.rows : [];
+    return {
+      content: JSON.stringify({
+        ok: true,
+        watches: rows.map((row) => ({
+          id: row?.id,
+          kind: row?.kind,
+          repo: row?.repo,
+          ref: row?.ref,
+          note: row?.note ?? null,
+          delivered: Object.keys(row?.delivered ?? {}),
+        })),
+      }),
+    };
+  },
+});
 
-  // The projection's agent surface (PRJ-406): the whole board in one
-  // call, rows exactly as the poll pass mapped them, staleness carried
-  // by each row's syncedAt and said plainly in the description. The
-  // board lives behind the daemon's route now; the answer's shape is
-  // today's.
-  const stateTool = {
-    name: "forge_state",
-    description:
-      "The forgejo watcher's PR-state projection: for each watched repo, every open pull request, its reviews, and its head's CI statuses, as the last poll pass read them — the whole board in one call instead of a scour of forge reads. This is a mirror, not the forge: every row is exactly as stale as its syncedAt says, and a decision that needs point-truth takes a live forge read, not this projection.",
-    input: stateSchema,
-    execute: async (raw) => {
-      const repo = String(raw?.repo ?? "").trim();
-      const answer = await route.state(repo || null);
-      return { content: JSON.stringify(answer) };
-    },
-  };
-  return { registerTool, listTool, forgetTool, stateTool };
-};
+const forgetToolOf = (route) => ({
+  name: "watcher_forget",
+  description:
+    "Forget a Forgejo watch registered by this session. A watch another session claimed is its owner's to forget.",
+  input: forgetSchema,
+  execute: async (raw, context) => {
+    const input = raw || {};
+    const caller = context?.sessionID;
+    if (!caller)
+      throw new Error("watcher_forget: tool context carried no session id");
+    const id = String(input.id || "").trim();
+    if (!id) throw new Error("watcher_forget: id is required");
+    await route.forget(id, caller);
+    return { content: JSON.stringify({ ok: true, id }) };
+  },
+});
+
+// The projection's agent surface (PRJ-406): the whole board in one
+// call, rows exactly as the poll pass mapped them, staleness carried
+// by each row's syncedAt and said plainly in the description. The
+// board lives behind the daemon's route now; the answer's shape is
+// today's.
+const stateToolOf = (route) => ({
+  name: "forge_state",
+  description:
+    "The forgejo watcher's PR-state projection: for each watched repo, every open pull request, its reviews, and its head's CI statuses, as the last poll pass read them — the whole board in one call instead of a scour of forge reads. This is a mirror, not the forge: every row is exactly as stale as its syncedAt says, and a decision that needs point-truth takes a live forge read, not this projection.",
+  input: stateSchema,
+  execute: async (raw) => {
+    const repo = String(raw?.repo ?? "").trim();
+    const answer = await route.state(repo || null);
+    return { content: JSON.stringify(answer) };
+  },
+});

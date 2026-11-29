@@ -162,205 +162,251 @@ export const hostContext = (
   if (host.password) {
     headers.Authorization = `Basic ${Buffer.from(`opencode:${host.password}`).toString("base64")}`;
   }
-
-  const call = async (
-    method: string,
-    path: string,
-    init: { body?: unknown; query?: Record<string, string | undefined> } = {},
-  ) => {
-    const route = new URL(`${base}${path}`);
-    for (const [key, value] of Object.entries(init.query ?? {})) {
-      if (value !== undefined) route.searchParams.set(key, value);
-    }
-    let response: Response;
-    try {
-      response = await fetch(route, {
-        method,
-        headers: {
-          ...headers,
-          ...(init.body !== undefined
-            ? { "Content-Type": "application/json" }
-            : {}),
-        },
-        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      });
-    } catch (error) {
-      throw new Error(`${method} ${path} → ${error?.message ?? error}`);
-    }
-    const text = await response.text().catch(() => "");
-    if (!response.ok) {
-      throw new Error(
-        `${method} ${path} → HTTP ${response.status} ${response.statusText || "request failed"}`,
-      );
-    }
-    if (text === "") return undefined;
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error(`${method} ${path} → an unparseable JSON answer`);
-    }
-  };
-
-  const unwrap = (answered: unknown) =>
-    isRecord(answered) && "data" in answered ? answered.data : answered;
-
-  // One stream: the connection, the reader, and the yield loop. A
-  // transport failure or a clean end throws/returns to the reconnect
-  // loop above; the reader is released either way.
-  const oneStream = async function* (signal: AbortSignal) {
-    let response: Response;
-    try {
-      response = await fetch(`${base}/event`, {
-        headers,
-        signal,
-      });
-    } catch (error) {
-      throw new Error(`GET /event → ${error?.message ?? error}`);
-    }
-    if (!response.ok || !response.body) {
-      throw new Error(
-        `GET /event → HTTP ${response.status} ${response.statusText || "request failed"}`,
-      );
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    try {
-      for (;;) {
-        const next = await reader.read();
-        // A clean end answers value: undefined, and decode(undefined,
-        // {stream: false}) is the legal final flush — a stand-in object
-        // here would throw before the done handling below runs, so a
-        // graceful close would be misreported as a failure and any
-        // trailing unterminated block would be dropped.
-        buffer += decoder.decode(next.value, { stream: !next.done });
-        if (next.done && buffer === "") return;
-        if (next.done) buffer += "\n\n";
-        let boundary = buffer.indexOf("\n\n");
-        while (boundary >= 0) {
-          const block = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          const data = block
-            .split("\n")
-            .flatMap((line) =>
-              line.startsWith("data:") ? [line.slice(5).trimStart()] : [],
-            )
-            .join("\n");
-          if (data !== "") {
-            try {
-              yield JSON.parse(data) as { type: string; data?: unknown };
-            } catch {
-              // A malformed SSE block is skipped, not fatal: the
-              // stream carries events the kernel filters by type.
-            }
-          }
-          boundary = buffer.indexOf("\n\n");
-        }
-        if (next.done) return;
-      }
-    } finally {
-      try {
-        await reader.cancel();
-      } catch {
-        // The stream is already ending.
-      }
-      reader.releaseLock();
-    }
-  };
-
-  // The backoff's wait, abort-aware: false when the signal fired during
-  // the wait (the caller stops), true when the wait ran out.
-  const sleepUntil = (ms: number, signal: AbortSignal) =>
-    new Promise<boolean>((resolve) => {
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve(false);
-      };
-      const timer = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(true);
-      }, ms);
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-
   return {
-    session: {
-      get: async (input: { sessionID: string }) =>
-        unwrap(
-          await call("GET", `/session/${encodeURIComponent(input.sessionID)}`),
-        ),
-      list: async (input?: { cursor?: unknown }) =>
-        call("GET", "/session", {
-          query: {
-            cursor:
-              input?.cursor === undefined ? undefined : String(input.cursor),
-          },
-        }),
-      update: async (input: {
-        sessionID: string;
-        metadata: Record<string, unknown>;
-      }) =>
-        call("PATCH", `/session/${encodeURIComponent(input.sessionID)}`, {
-          body: { metadata: input.metadata },
-        }),
-      synthetic: async (input: { sessionID: string; text: string }) =>
-        unwrap(
-          await call(
-            "POST",
-            `/session/${encodeURIComponent(input.sessionID)}/synthetic`,
-            {
-              body: { text: input.text },
-            },
-          ),
-        ),
-    },
+    session: hostSession(base, headers),
     event: {
       // The server's event stream, parsed the client's way (the SSE
       // reader in the generated client): data lines, one JSON event per
-      // block, yielded as the kernel's {type, data?} records.
-      //
-      // The stream outlives the server: a host restart closes the SSE
-      // body, and without reconnect the generator would return and the
-      // kernel's for-await would exit silently — deleted-session
-      // cleanup and new-session adoption would stop with nothing looking
-      // broken from outside (zenigata review 700, comment 19377). So
-      // this generator reconnects itself: a stream that ends or fails
-      // retries after a backoff that doubles from the base and resets
-      // once a stream delivers again; the abort signal is the only way
-      // out. Each attempt is said on its own line, and the retry never
-      // carries credentials in the error text.
-      subscribe: async function* (input: { signal: AbortSignal }) {
-        const baseMs = opts?.reconnectBaseMs ?? 1_000;
-        const maxMs = opts?.reconnectMaxMs ?? 30_000;
-        let delay = baseMs;
-        while (!input.signal.aborted) {
-          let delivered = false;
-          try {
-            for await (const event of oneStream(input.signal)) {
-              delivered = true;
-              yield event;
-            }
-            if (input.signal.aborted) return;
-            console.error(
-              `[forgejo-watcher] the host's event stream ended; reconnecting in ${delay}ms`,
-            );
-          } catch (error) {
-            if (input.signal.aborted) return;
-            console.error(
-              `[forgejo-watcher] the host's event stream failed: ${
-                error instanceof Error ? error.message : error
-              }; reconnecting in ${delay}ms`,
-            );
-          }
-          // The sleep is abort-aware: a stop during the backoff ends the
-          // subscription promptly instead of after the delay.
-          if (!(await sleepUntil(delay, input.signal))) return;
-          delay = delivered ? baseMs : Math.min(delay * 2, maxMs);
-        }
-      },
+      // block, yielded as the kernel's {type, data?} records. The
+      // stream reconnects itself — the reconnect loop's own comment
+      // names the why (zenigata review 700, comment 19377).
+      subscribe: (input: { signal: AbortSignal }) =>
+        subscribeEvents(base, headers, opts, input.signal),
     },
   };
 };
+
+// The session surface the kernel's stamp machinery rides: the reads and
+// writes the metadata carries, over the server's session routes.
+const hostSession = (
+  base: string,
+  headers: Record<string, string>,
+): {
+  get: (input: { sessionID: string }) => Promise<unknown>;
+  list: (input?: { cursor?: unknown }) => Promise<unknown>;
+  update: (input: {
+    sessionID: string;
+    metadata: Record<string, unknown>;
+  }) => Promise<unknown>;
+  synthetic: (input: { sessionID: string; text: string }) => Promise<unknown>;
+} => {
+  const call = (method: string, path: string, init?: CallInit) =>
+    hostCall(base, headers, method, path, init);
+  return {
+    get: async (input: { sessionID: string }) =>
+      unwrap(
+        await call("GET", `/session/${encodeURIComponent(input.sessionID)}`),
+      ),
+    list: async (input?: { cursor?: unknown }) =>
+      call("GET", "/session", {
+        query: {
+          cursor:
+            input?.cursor === undefined ? undefined : String(input.cursor),
+        },
+      }),
+    update: async (input: {
+      sessionID: string;
+      metadata: Record<string, unknown>;
+    }) =>
+      call("PATCH", `/session/${encodeURIComponent(input.sessionID)}`, {
+        body: { metadata: input.metadata },
+      }),
+    synthetic: async (input: { sessionID: string; text: string }) =>
+      unwrap(
+        await call(
+          "POST",
+          `/session/${encodeURIComponent(input.sessionID)}/synthetic`,
+          {
+            body: { text: input.text },
+          },
+        ),
+      ),
+  };
+};
+
+type CallInit = {
+  body?: unknown;
+  query?: Record<string, string | undefined>;
+};
+
+const unwrap = (answered: unknown) =>
+  isRecord(answered) && "data" in answered ? answered.data : answered;
+
+// One HTTP call against the server's api: the route composed, the
+// JSON envelope the fetch carries, and the error discipline above.
+const hostCall = async (
+  base: string,
+  headers: Record<string, string>,
+  method: string,
+  path: string,
+  init: CallInit = {},
+): Promise<unknown> => {
+  const route = new URL(`${base}${path}`);
+  for (const [key, value] of Object.entries(init.query ?? {})) {
+    if (value !== undefined) route.searchParams.set(key, value);
+  }
+  let response: Response;
+  try {
+    response = await fetch(route, {
+      method,
+      headers: {
+        ...headers,
+        ...(init.body !== undefined
+          ? { "Content-Type": "application/json" }
+          : {}),
+      },
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`${method} ${path} → ${error?.message ?? error}`);
+  }
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    throw new Error(
+      `${method} ${path} → HTTP ${response.status} ${response.statusText || "request failed"}`,
+    );
+  }
+  if (text === "") return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${method} ${path} → an unparseable JSON answer`);
+  }
+};
+
+// One stream: the connection, the reader, and the yield loop. A
+// transport failure or a clean end throws/returns to the reconnect
+// loop above; the reader is released either way.
+const oneStream = async function* (
+  base: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+) {
+  let response: Response;
+  try {
+    response = await fetch(`${base}/event`, {
+      headers,
+      signal,
+    });
+  } catch (error) {
+    throw new Error(`GET /event → ${error?.message ?? error}`);
+  }
+  if (!response.ok || !response.body) {
+    throw new Error(
+      `GET /event → HTTP ${response.status} ${response.statusText || "request failed"}`,
+    );
+  }
+  const reader = response.body.getReader();
+  try {
+    yield* readSseBlocks(reader);
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // The stream is already ending.
+    }
+    reader.releaseLock();
+  }
+};
+
+// The SSE body's events: one JSON event per blank-line-separated block,
+// the `data:` lines joined. A clean end answers value: undefined, and
+// decode(undefined, {stream: false}) is the legal final flush — a
+// stand-in object here would throw before the done handling runs, so a
+// graceful close would be misreported as a failure and any trailing
+// unterminated block would be dropped.
+const readSseBlocks = async function* (
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const next = await reader.read();
+    buffer += decoder.decode(next.value, { stream: !next.done });
+    if (next.done && buffer === "") return;
+    if (next.done) buffer += "\n\n";
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary >= 0) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      const data = block
+        .split("\n")
+        .flatMap((line) =>
+          line.startsWith("data:") ? [line.slice(5).trimStart()] : [],
+        )
+        .join("\n");
+      if (data !== "") {
+        try {
+          yield JSON.parse(data) as { type: string; data?: unknown };
+        } catch {
+          // A malformed SSE block is skipped, not fatal: the
+          // stream carries events the kernel filters by type.
+        }
+      }
+      boundary = buffer.indexOf("\n\n");
+    }
+    if (next.done) return;
+  }
+};
+
+// The server's event stream, reconnecting itself: a stream that ends
+// or fails retries after a backoff that doubles from the base and
+// resets once a stream delivers again; the abort signal is the only
+// way out. Each attempt is said on its own line, and the retry never
+// carries credentials in the error text. (A host restart closes the
+// SSE body, and without reconnect the kernel's for-await would exit
+// silently — deleted-session cleanup and new-session adoption would
+// stop with nothing looking broken from outside — zenigata review 700,
+// comment 19377.)
+const subscribeEvents = async function* (
+  base: string,
+  headers: Record<string, string>,
+  opts: { reconnectBaseMs?: number; reconnectMaxMs?: number } | undefined,
+  signal: AbortSignal,
+) {
+  const baseMs = opts?.reconnectBaseMs ?? 1_000;
+  const maxMs = opts?.reconnectMaxMs ?? 30_000;
+  let delay = baseMs;
+  while (!signal.aborted) {
+    let delivered = false;
+    try {
+      for await (const event of oneStream(base, headers, signal)) {
+        delivered = true;
+        yield event;
+      }
+      if (signal.aborted) return;
+      console.error(
+        `[forgejo-watcher] the host's event stream ended; reconnecting in ${delay}ms`,
+      );
+    } catch (error) {
+      if (signal.aborted) return;
+      console.error(
+        `[forgejo-watcher] the host's event stream failed: ${
+          error instanceof Error ? error.message : error
+        }; reconnecting in ${delay}ms`,
+      );
+    }
+    // The sleep is abort-aware: a stop during the backoff ends the
+    // subscription promptly instead of after the delay.
+    if (!(await sleepUntil(delay, signal))) return;
+    delay = delivered ? baseMs : Math.min(delay * 2, maxMs);
+  }
+};
+
+// The backoff's wait, abort-aware: false when the signal fired during
+// the wait (the caller stops), true when the wait ran out.
+const sleepUntil = (ms: number, signal: AbortSignal) =>
+  new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 
 export { readRegistration, serviceFileDefault };

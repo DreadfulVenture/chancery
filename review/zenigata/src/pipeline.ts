@@ -47,6 +47,42 @@ const MAX_SETTLED_ENTRIES = 500;
  * Tiny counting semaphore: acquire waits in line once the limit is out,
  * release hands the slot to the next waiter. Queues, never rejects.
  */
+
+// The failed run's journal record: the dispatch-stage failure shape,
+// review or reply per the event kind.
+function failedRecord(
+  ctx: Ctx,
+  event: ReviewRequestedEvent | ReplyEvent,
+  message: string,
+): ReviewRecord | ReplyRecord {
+  const base = {
+    ts: new Date(ctx.clock.now()).toISOString(),
+    repo: event.repo,
+    pr: event.pr,
+    outcome: "failed" as const,
+    failure: { stage: "dispatch", message },
+  };
+  if (event.kind === "review_requested") {
+    return {
+      ...base,
+      type: "review",
+      reviewId: randomUUID(),
+      eventId: event.eventId,
+      commentId: event.commentId,
+      requester: event.requesterLogin,
+      phases: [],
+      inlineComments: 0,
+      humanizer: { changed: false },
+    };
+  }
+  return {
+    ...base,
+    type: "reply",
+    author: event.authorLogin,
+    inReplyTo: event.inReplyTo,
+  };
+}
+
 export class Semaphore {
   private active = 0;
   private readonly waiters: Array<() => void> = [];
@@ -260,73 +296,11 @@ export class EventPipeline {
       const message = redactSecrets(
         error instanceof Error ? error.message : String(error),
       );
-      const base = {
-        ts: new Date(this.ctx.clock.now()).toISOString(),
-        repo: event.repo,
-        pr: event.pr,
-        outcome: "failed" as const,
-        failure: { stage: "dispatch", message },
-      };
-      const record: ReviewRecord | ReplyRecord =
-        event.kind === "review_requested"
-          ? {
-              ...base,
-              type: "review",
-              reviewId: randomUUID(),
-              eventId: event.eventId,
-              commentId: event.commentId,
-              requester: event.requesterLogin,
-              phases: [],
-              inlineComments: 0,
-              humanizer: { changed: false },
-            }
-          : {
-              ...base,
-              type: "reply",
-              author: event.authorLogin,
-              inReplyTo: event.inReplyTo,
-            };
+      const record = failedRecord(this.ctx, event, message);
       this.logger.error(
         `${chain} run for ${event.repo}#${event.pr} failed before/at a pipeline phase: ${message}`,
       );
-      try {
-        if (event.kind === "review_requested") {
-          // Counts for the retry gate exactly like a settled failed run;
-          // replies participate in no gate.
-          this.ctx.index.recordRun({
-            repo: event.repo,
-            pr: event.pr,
-            eventId: event.eventId,
-            outcome: "failed",
-          });
-        }
-      } catch (countError) {
-        this.logger.error(
-          `counting the failed ${chain} run failed: ${
-            countError instanceof Error
-              ? countError.message
-              : String(countError)
-          }`,
-        );
-      }
-      try {
-        if (event.kind === "review_requested") {
-          this.ctx.metrics.inc("zenigata_reviews_total", {
-            repo: event.repo,
-            status: "failed",
-          });
-        } else {
-          this.ctx.metrics.inc("zenigata_replies_total", { repo: event.repo });
-        }
-      } catch (countError) {
-        this.logger.error(
-          `counting the failed ${chain} metric failed: ${
-            countError instanceof Error
-              ? countError.message
-              : String(countError)
-          }`,
-        );
-      }
+      this.countFailedRun(event, chain);
       try {
         await appendJournal(journalPath(this.ctx.config.stateDir), record);
       } catch (writeError) {
@@ -348,6 +322,47 @@ export class EventPipeline {
         )}`,
       );
     });
+  }
+
+  // The failure counts: the retry gate's run counter for reviews (it
+  // counts exactly like a settled failed run; replies participate in no
+  // gate), and the family metric. Each carries its own log-and-move-on.
+  private countFailedRun(
+    event: ReviewRequestedEvent | ReplyEvent,
+    chain: string,
+  ): void {
+    try {
+      if (event.kind === "review_requested") {
+        this.ctx.index.recordRun({
+          repo: event.repo,
+          pr: event.pr,
+          eventId: event.eventId,
+          outcome: "failed",
+        });
+      }
+    } catch (countError) {
+      this.logger.error(
+        `counting the failed ${chain} run failed: ${
+          countError instanceof Error ? countError.message : String(countError)
+        }`,
+      );
+    }
+    try {
+      if (event.kind === "review_requested") {
+        this.ctx.metrics.inc("zenigata_reviews_total", {
+          repo: event.repo,
+          status: "failed",
+        });
+      } else {
+        this.ctx.metrics.inc("zenigata_replies_total", { repo: event.repo });
+      }
+    } catch (countError) {
+      this.logger.error(
+        `counting the failed ${chain} metric failed: ${
+          countError instanceof Error ? countError.message : String(countError)
+        }`,
+      );
+    }
   }
 
   processReview(event: ReviewRequestedEvent): void {

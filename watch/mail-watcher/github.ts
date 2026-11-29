@@ -96,10 +96,6 @@
 // an unusable url — says so once on its named line while the other
 // sources carry on.
 
-import { mailEnvelope } from "../../coordinate/director/director.ts";
-
-import { z } from "zod";
-
 import {
   isRecord,
   type AdoptedWatch,
@@ -112,6 +108,25 @@ import {
   type WatchRowSeed,
 } from "./kernel.ts";
 import { WatchSource } from "./source.ts";
+
+import {
+  lastPageOf,
+  parseCommentRows,
+  parseRecord,
+  parseReviewRows,
+  type ParsedRecord,
+} from "./github-parse.ts";
+import {
+  changeEventOf,
+  closedEventOf,
+  commentEventOf,
+  commentMail,
+  changeMail,
+  closedMail,
+  eventValue,
+  reviewEventOf,
+  reviewMail,
+} from "./github-events.ts";
 
 const GH_DEFAULT_URL = "https://api.github.com";
 const GH_KIND_PR = "github-pr";
@@ -139,59 +154,79 @@ const GH_RATE_LIMIT_FALLBACK_MS = 60_000;
 type GitHubError = Error & { rateLimitUntil?: number };
 
 function githubClient(source: { token: string; url: string }) {
-  const request = async (
-    path: string,
-    params?: Record<string, string | number | undefined>,
-  ): Promise<{ status: number; headers: Headers; body: unknown }> => {
-    const query = new URLSearchParams();
-    for (const [key, value] of Object.entries(params ?? {})) {
-      if (value !== undefined) query.set(key, String(value));
-    }
-    const qs = query.toString();
-    let response: Response;
-    try {
-      response = await fetch(`${source.url}${path}${qs ? `?${qs}` : ""}`, {
-        headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${source.token}`,
-        },
-        signal: AbortSignal.timeout(GH_API_TIMEOUT_MS),
-      });
-    } catch (error) {
-      throw new Error(`GET ${path} → ${(error as Error)?.message ?? error}`);
-    }
-    const text = await response.text().catch(() => "");
-    if (!response.ok) {
-      const error = new Error(`GET ${path} → HTTP ${response.status}`);
-      if (response.status === 403 || response.status === 429) {
-        const remaining = response.headers.get("x-ratelimit-remaining");
-        // An absent header parses as NaN, not 0 — Number(null) is 0 and
-        // 0 is finite, so the flat-minute fallback below would never
-        // fire and a proxy stripping the header while forwarding
-        // remaining: 0 would leave no backoff at all.
-        const resetHeader = response.headers.get("x-ratelimit-reset");
-        const reset = resetHeader === null ? NaN : Number(resetHeader);
-        if (remaining === "0" && Number.isFinite(reset)) {
-          (error as GitHubError).rateLimitUntil = reset * 1000;
-        } else if (remaining === "0") {
-          (error as GitHubError).rateLimitUntil =
-            Date.now() + GH_RATE_LIMIT_FALLBACK_MS;
-        }
-      }
-      throw error;
-    }
-    try {
-      return {
-        status: response.status,
-        headers: response.headers,
-        body: JSON.parse(text),
-      };
-    } catch {
-      throw new Error(`GET ${path} → an unparseable JSON answer`);
-    }
+  return {
+    get: (path: string, params?: Record<string, string | number | undefined>) =>
+      githubRequest(source, path, params),
   };
-  return { get: request };
 }
+
+// One GET per read, the adapter's credential in the header (Bearer).
+// The error names the route and the status — never the url's tail
+// beyond the route and never the token; server-controlled text is kept
+// out of the error the way the other clients keep it. A rate-limited
+// answer marks its error with the api's own reset moment so the source
+// can hold its reads without parsing the status.
+const githubRequest = async (
+  source: { token: string; url: string },
+  path: string,
+  params?: Record<string, string | number | undefined>,
+): Promise<{ status: number; headers: Headers; body: unknown }> => {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  const qs = query.toString();
+  let response: Response;
+  try {
+    response = await fetch(`${source.url}${path}${qs ? `?${qs}` : ""}`, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${source.token}`,
+      },
+      signal: AbortSignal.timeout(GH_API_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`GET ${path} → ${(error as Error)?.message ?? error}`);
+  }
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    throw await githubRefusal(path, response);
+  }
+  try {
+    return {
+      status: response.status,
+      headers: response.headers,
+      body: JSON.parse(text),
+    };
+  } catch {
+    throw new Error(`GET ${path} → an unparseable JSON answer`);
+  }
+};
+
+// The refusal's error, marked with the rate-limit reset moment when the
+// api names one (an absent header parses as NaN, not 0 — Number(null)
+// is 0 and 0 is finite, so the flat-minute fallback below would never
+// fire and a proxy stripping the header while forwarding remaining: 0
+// would leave no backoff at all).
+const githubRefusal = async (
+  path: string,
+  response: Response,
+): Promise<GitHubError> => {
+  const error = new Error(
+    `GET ${path} → HTTP ${response.status}`,
+  ) as GitHubError;
+  if (response.status === 403 || response.status === 429) {
+    const remaining = response.headers.get("x-ratelimit-remaining");
+    const resetHeader = response.headers.get("x-ratelimit-reset");
+    const reset = resetHeader === null ? NaN : Number(resetHeader);
+    if (remaining === "0" && Number.isFinite(reset)) {
+      error.rateLimitUntil = reset * 1000;
+    } else if (remaining === "0") {
+      error.rateLimitUntil = Date.now() + GH_RATE_LIMIT_FALLBACK_MS;
+    }
+  }
+  return error;
+};
 
 // The config read, as the forge's readConfigOf: thrown messages are the
 // ready reasons, named once. A watcher block without a github block
@@ -245,331 +280,6 @@ const readConfigOf = (
   }
   const url = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
   return { token: rawToken.trim(), url };
-};
-
-// The record's boundary shape: the pull-request record (GET
-// /repos/{owner}/{repo}/pulls/{number}) and the issue record (GET
-// /repos/{owner}/{repo}/issues/{number}) carry the fields a wake needs.
-// A shape that drifts parses to null — the pass is skipped, the wake
-// never invented.
-const ZPullRecord = z.looseObject({
-  number: z.number(),
-  state: z.string(),
-  draft: z.boolean().nullish(),
-  merged: z.boolean().nullish(),
-  merged_at: z.string().nullish(),
-  closed_at: z.string().nullish(),
-  updated_at: z.string(),
-  html_url: z.string().nullish(),
-});
-
-const ZIssueRecord = z.looseObject({
-  number: z.number(),
-  state: z.string(),
-  closed_at: z.string().nullish(),
-  updated_at: z.string(),
-  html_url: z.string().nullish(),
-});
-
-// The review row's boundary shape (GET
-// /repos/{owner}/{repo}/pulls/{number}/reviews). A PENDING review is an
-// unsubmitted draft: dropped before anything reads it, so the draft
-// never wakes and its id is never spent — the verdict that submitting
-// turns it into still wakes.
-const ZReviewRow = z.looseObject({
-  id: z.number(),
-  state: z.string(),
-  submitted_at: z.string().nullish(),
-  user: z.looseObject({ login: z.string().nullish() }).nullish(),
-  html_url: z.string().nullish(),
-});
-
-// The issue-comment row's boundary shape (GET
-// /repos/{owner}/{repo}/issues/{number}/comments). The body rides the
-// wire and stops here — the parsed comment carries none of it.
-const ZCommentRow = z.looseObject({
-  id: z.number(),
-  created_at: z.string(),
-  user: z.looseObject({ login: z.string().nullish() }).nullish(),
-  html_url: z.string().nullish(),
-});
-
-// One parsed record, as the poll and the baseline carry it. `draft` and
-// `merged` ride only the pull-request record.
-type ParsedRecord = {
-  number: number;
-  state: string;
-  updatedAt: string;
-  url?: string;
-  draft?: boolean;
-  merged?: boolean;
-  mergedAt?: string;
-  closedAt?: string;
-};
-
-type ParsedReview = {
-  id: number;
-  state: string;
-  reviewer?: string;
-  submittedAt?: string;
-  url?: string;
-};
-
-type ParsedComment = {
-  id: number;
-  createdAt: string;
-  author?: string;
-  url?: string;
-};
-
-const parseRecord = (raw: unknown, pr: boolean): ParsedRecord | null => {
-  const parsed = pr ? ZPullRecord.safeParse(raw) : ZIssueRecord.safeParse(raw);
-  if (!parsed.success) return null;
-  const data = parsed.data;
-  if (
-    !Number.isInteger(data.number) ||
-    !data.state.trim() ||
-    !data.updated_at.trim()
-  ) {
-    return null;
-  }
-  const url =
-    typeof data.html_url === "string" && data.html_url.trim()
-      ? data.html_url.trim()
-      : undefined;
-  if (pr) {
-    return {
-      number: data.number,
-      state: data.state.trim(),
-      updatedAt: data.updated_at.trim(),
-      ...(url ? { url } : {}),
-      ...(typeof data.draft === "boolean" ? { draft: data.draft } : {}),
-      merged: data.merged === true,
-      ...(typeof data.merged_at === "string" && data.merged_at.trim()
-        ? { mergedAt: data.merged_at }
-        : {}),
-      ...(typeof data.closed_at === "string" && data.closed_at.trim()
-        ? { closedAt: data.closed_at }
-        : {}),
-    };
-  }
-  return {
-    number: data.number,
-    state: data.state.trim(),
-    updatedAt: data.updated_at.trim(),
-    ...(url ? { url } : {}),
-    ...(typeof data.closed_at === "string" && data.closed_at.trim()
-      ? { closedAt: data.closed_at }
-      : {}),
-  };
-};
-
-const parseReviewRows = (raw: unknown): ParsedReview[] | null => {
-  if (!Array.isArray(raw)) return null;
-  const reviews: ParsedReview[] = [];
-  for (const row of raw) {
-    const parsed = ZReviewRow.safeParse(row);
-    if (!parsed.success) continue;
-    const state = parsed.data.state.trim();
-    const reviewer = parsed.data.user?.login;
-    if (
-      !Number.isInteger(parsed.data.id) ||
-      !state ||
-      state.toUpperCase() === "PENDING"
-    )
-      continue;
-    if (typeof reviewer !== "string" || !reviewer.trim()) continue;
-    reviews.push({
-      id: parsed.data.id,
-      state,
-      reviewer: reviewer.trim(),
-      ...(typeof parsed.data.submitted_at === "string" &&
-      parsed.data.submitted_at.trim()
-        ? { submittedAt: parsed.data.submitted_at.trim() }
-        : {}),
-      ...(typeof parsed.data.html_url === "string" &&
-      parsed.data.html_url.trim()
-        ? { url: parsed.data.html_url.trim() }
-        : {}),
-    });
-  }
-  return reviews;
-};
-
-const parseCommentRows = (raw: unknown): ParsedComment[] | null => {
-  if (!Array.isArray(raw)) return null;
-  const comments: ParsedComment[] = [];
-  for (const row of raw) {
-    const parsed = ZCommentRow.safeParse(row);
-    if (!parsed.success) continue;
-    if (!Number.isInteger(parsed.data.id) || !parsed.data.created_at.trim())
-      continue;
-    const author = parsed.data.user?.login;
-    comments.push({
-      id: parsed.data.id,
-      createdAt: parsed.data.created_at.trim(),
-      ...(typeof author === "string" && author.trim()
-        ? { author: author.trim() }
-        : {}),
-      ...(typeof parsed.data.html_url === "string" &&
-      parsed.data.html_url.trim()
-        ? { url: parsed.data.html_url.trim() }
-        : {}),
-    });
-  }
-  return comments;
-};
-
-// The Link header's rel="last" page: the walk's tail. Null when the
-// answer carries no Link (the whole list fit one page) or no readable
-// page number in it.
-const lastPageOf = (link: string | null): number | null => {
-  if (!link) return null;
-  const segment = link
-    .split(",")
-    .map((part) => part.trim())
-    .find((part) => /rel="last"/.test(part));
-  if (!segment) return null;
-  const target = /<([^>]*)>/.exec(segment)?.[1];
-  const page = target ? /[?&]page=(\d+)/.exec(target)?.[1] : undefined;
-  const parsed = page === undefined ? NaN : Number(page);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
-};
-
-// The events the source's poll answers: the poll's reads, laid onto the
-// kernel's privacy contract — id, ref, url, status, measure, and no
-// free-text field. The event id is the delivered marker's key.
-const reviewEventOf = (review: ParsedReview): WatchEvent => ({
-  id: `r${review.id}`,
-  type: "review",
-  fields: [
-    { kind: "id", name: "review", value: String(review.id) },
-    { kind: "ref", name: "reviewer", value: review.reviewer! },
-    { kind: "status", name: "review-state", value: review.state },
-    ...(review.url
-      ? [{ kind: "url", name: "review-url", value: review.url }]
-      : []),
-  ],
-});
-
-const commentEventOf = (comment: ParsedComment): WatchEvent => ({
-  id: `c${comment.id}`,
-  type: "comment",
-  fields: [
-    { kind: "id", name: "comment", value: String(comment.id) },
-    ...(comment.author
-      ? [{ kind: "ref", name: "author", value: comment.author }]
-      : []),
-    ...(comment.url
-      ? [{ kind: "url", name: "comment-url", value: comment.url }]
-      : []),
-  ],
-});
-
-const changeEventOf = (record: ParsedRecord): WatchEvent => ({
-  id: `chg@${record.updatedAt}`,
-  type: "change",
-  fields: [
-    { kind: "id", name: "change", value: record.updatedAt },
-    { kind: "status", name: "state", value: record.state },
-    ...(typeof record.draft === "boolean"
-      ? [
-          {
-            kind: "status",
-            name: "draft",
-            value: record.draft ? "true" : "false",
-          },
-        ]
-      : []),
-    { kind: "measure", name: "updated-at", value: record.updatedAt },
-    ...(record.url ? [{ kind: "url", name: "pr-url", value: record.url }] : []),
-  ],
-});
-
-// The terminal close: one mail, then the watch dissolves. The fixed id
-// is the forge lifecycle's pattern — the dissolve makes it once-only.
-const closedEventOf = (record: ParsedRecord): WatchEvent => {
-  const at = record.merged ? record.mergedAt : record.closedAt;
-  return {
-    id: "closed",
-    type: "closed",
-    terminal: true,
-    fields: [
-      { kind: "id", name: "lifecycle", value: "closed" },
-      {
-        kind: "status",
-        name: "how",
-        value: record.merged ? "merged" : "closed unmerged",
-      },
-      ...(at ? [{ kind: "measure", name: "closed-at", value: at }] : []),
-    ],
-  };
-};
-
-// The verdicts, carried by the event's fields laid back out under the
-// mail builders' own names. A field the event does not carry reads as
-// undefined — the same absence the REST row's optional fields had.
-const eventValue = (event: WatchEvent, name: string): string | undefined =>
-  event.fields.find((field) => field.name === name)?.value;
-
-const watchHead = (watch: AdoptedWatch) =>
-  `watch ${watch.id} — ${watch.kind} ${watch.repo}#${watch.ref}${watch.note ? ` — ${watch.note}` : ""}`;
-
-const surface = (kind: string) => (kind === GH_KIND_PR ? "PR" : "issue");
-
-const reviewMail = (watch: AdoptedWatch, event: WatchEvent): string => {
-  const lines = [
-    "GitHub mail — PR review",
-    watchHead(watch),
-    "",
-    `review ${eventValue(event, "review")} by ${eventValue(event, "reviewer")} — ${eventValue(event, "review-state")} on ${watch.repo}#${watch.ref}`,
-  ];
-  if (eventValue(event, "review-url"))
-    lines.push(`url ${eventValue(event, "review-url")}`);
-  return mailEnvelope(lines);
-};
-
-const commentMail = (watch: AdoptedWatch, event: WatchEvent): string => {
-  const lines = [
-    `GitHub mail — ${surface(watch.kind)} comment`,
-    watchHead(watch),
-    "",
-    `${watch.repo}#${watch.ref} — comment ${eventValue(event, "comment")}`,
-  ];
-  if (eventValue(event, "author"))
-    lines.push(`by ${eventValue(event, "author")}`);
-  if (eventValue(event, "comment-url"))
-    lines.push(`url ${eventValue(event, "comment-url")}`);
-  return mailEnvelope(lines);
-};
-
-const changeMail = (watch: AdoptedWatch, event: WatchEvent): string => {
-  const lines = [
-    `GitHub mail — ${surface(watch.kind)} change`,
-    watchHead(watch),
-    "",
-    `${watch.repo}#${watch.ref} — changed`,
-    `state ${eventValue(event, "state")}`,
-  ];
-  if (eventValue(event, "draft") === "true") lines.push("draft");
-  if (eventValue(event, "updated-at"))
-    lines.push(`updated at ${eventValue(event, "updated-at")}`);
-  if (eventValue(event, "pr-url"))
-    lines.push(`url ${eventValue(event, "pr-url")}`);
-  return mailEnvelope(lines);
-};
-
-const closedMail = (watch: AdoptedWatch, event: WatchEvent): string => {
-  const at = eventValue(event, "closed-at");
-  const lines = [
-    "GitHub mail — watch closed",
-    watchHead(watch),
-    "",
-    at
-      ? `PR ${watch.repo}#${watch.ref} closed: ${eventValue(event, "how")} at ${at}`
-      : `PR ${watch.repo}#${watch.ref} closed: ${eventValue(event, "how")}`,
-  ];
-  return mailEnvelope(lines);
 };
 
 // The reads, one per surface, built over the client. Each throws named
@@ -847,56 +557,78 @@ export class GitHubSource extends WatchSource {
       this.debug("record.unparsed", { id: watch.id, kind: watch.kind, number });
       return null;
     }
-
-    // A baseline-pending pass spends its pages whole: the items and the
-    // record's change marker, baseline-true, waking nobody. The terminal
-    // cannot ride this answer (the kernel's spend consumes it whole), so
-    // a close arrives one pass late — the named trade.
     if (cursor.baselinePending) {
-      const reviewRows = pr
-        ? parseReviewRows(
-            await this.throughMemo(
-              pass.memo,
-              `github reviews ${watch.repo}#${number}`,
-              () => this.githubReads.reviews(owner, repo, number),
-            ),
-          )
-        : [];
-      const commentRows = parseCommentRows(
-        await this.throughMemo(
-          pass.memo,
-          `github comments ${watch.repo}#${number}`,
-          () => this.githubReads.comments(owner, repo, number),
-        ),
-      );
-      if (reviewRows === null || commentRows === null) {
-        this.debug("items.unparsed", {
-          id: watch.id,
-          kind: watch.kind,
-          number,
-        });
-        return null;
-      }
-      return [
-        ...reviewRows.map((review) => ({
-          ...reviewEventOf(review),
-          baseline: true,
-        })),
-        ...commentRows.map((comment) => ({
-          ...commentEventOf(comment),
-          baseline: true,
-        })),
-        { ...changeEventOf(record), baseline: true },
-      ];
+      return this.baselineEvents(watch, cursor, pass, pr, number, record);
     }
-
     // The close ends a github-pr watch: the record read alone decides it
     // (the forge pr lifecycle's shape — the close pass reads no items),
     // one terminal mail, then the row dissolves.
     if (pr && record.state === "closed") {
       return [closedEventOf(record)];
     }
+    return this.freshEvents(watch, cursor, pass, pr, number, record);
+  }
 
+  // The baseline-pending pass's spend: the reviews and comments the
+  // pages carry, plus the record's change marker, all baseline-true.
+  private async baselineEvents(
+    watch: AdoptedWatch,
+    cursor: WatchCursor,
+    pass: PassContext,
+    pr: boolean,
+    number: number,
+    record: NonNullable<ReturnType<typeof parseRecord>>,
+  ): Promise<WatchEvent[] | null> {
+    const [owner, repo] = watch.repo.split("/");
+    const reviewRows = pr
+      ? parseReviewRows(
+          await this.throughMemo(
+            pass.memo,
+            `github reviews ${watch.repo}#${number}`,
+            () => this.githubReads.reviews(owner, repo, number),
+          ),
+        )
+      : [];
+    const commentRows = parseCommentRows(
+      await this.throughMemo(
+        pass.memo,
+        `github comments ${watch.repo}#${number}`,
+        () => this.githubReads.comments(owner, repo, number),
+      ),
+    );
+    if (reviewRows === null || commentRows === null) {
+      this.debug("items.unparsed", {
+        id: watch.id,
+        kind: watch.kind,
+        number,
+      });
+      return null;
+    }
+    return [
+      ...reviewRows.map((review) => ({
+        ...reviewEventOf(review),
+        baseline: true,
+      })),
+      ...commentRows.map((comment) => ({
+        ...commentEventOf(comment),
+        baseline: true,
+      })),
+      { ...changeEventOf(record), baseline: true },
+    ];
+  }
+
+  // The open watch's fresh events: the reviews and comments neither
+  // marker spent, and the record's change when the bump is neither
+  // spent nor overtaken nor accounted for by a served item.
+  private async freshEvents(
+    watch: AdoptedWatch,
+    cursor: WatchCursor,
+    pass: PassContext,
+    pr: boolean,
+    number: number,
+    record: NonNullable<ReturnType<typeof parseRecord>>,
+  ): Promise<WatchEvent[]> {
+    const [owner, repo] = watch.repo.split("/");
     const reviewsKey = `github reviews ${watch.repo}#${number}`;
     const commentsKey = `github comments ${watch.repo}#${number}`;
     const reviewRows = pr
@@ -913,19 +645,46 @@ export class GitHubSource extends WatchSource {
     );
     if (reviewRows === null || commentRows === null) {
       this.debug("items.unparsed", { id: watch.id, kind: watch.kind, number });
-      return null;
+      return [];
     }
+    const events: WatchEvent[] = [
+      ...this.freshItems(cursor, reviewRows, commentRows),
+    ];
+    const change = this.changeEvent(record, cursor, reviewRows, commentRows);
+    if (change) events.push(change);
+    return events;
+  }
 
+  // The reviews and comments neither marker spent.
+  private freshItems(
+    cursor: WatchCursor,
+    reviewRows: NonNullable<ReturnType<typeof parseReviewRows>>,
+    commentRows: NonNullable<ReturnType<typeof parseCommentRows>>,
+  ): WatchEvent[] {
+    return [
+      ...reviewRows
+        .filter((review) => !this.isSpent(cursor, `r${review.id}`))
+        .map(reviewEventOf),
+      ...commentRows
+        .filter((comment) => !this.isSpent(cursor, `c${comment.id}`))
+        .map(commentEventOf),
+    ];
+  }
+
+  // The record's change event, when the bump is neither spent nor
+  // overtaken nor accounted for by a served item.
+  private changeEvent(
+    record: NonNullable<ReturnType<typeof parseRecord>>,
+    cursor: WatchCursor,
+    reviewRows: NonNullable<ReturnType<typeof parseReviewRows>>,
+    commentRows: NonNullable<ReturnType<typeof parseCommentRows>>,
+  ): WatchEvent | undefined {
     const freshReviews = reviewRows.filter(
       (review) => !this.isSpent(cursor, `r${review.id}`),
     );
     const freshComments = commentRows.filter(
       (comment) => !this.isSpent(cursor, `c${comment.id}`),
     );
-    const events: WatchEvent[] = [
-      ...freshReviews.map(reviewEventOf),
-      ...freshComments.map(commentEventOf),
-    ];
     if (
       freshReviews.length === 0 &&
       freshComments.length === 0 &&
@@ -936,9 +695,9 @@ export class GitHubSource extends WatchSource {
         ...commentRows.map((comment) => ({ ts: comment.createdAt })),
       ])
     ) {
-      events.push(changeEventOf(record));
+      return changeEventOf(record);
     }
-    return events;
+    return undefined;
   }
 
   // The verdicts: the event's fields laid back out under the mail

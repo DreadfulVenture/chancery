@@ -96,13 +96,36 @@
 // PagerDuty sources keep running. The plugin throws at init only for
 // its forge-side config.
 
-import { mailEnvelope } from "../../coordinate/director/director.ts";
+// The Linear api's own shape (the query, the parsed page, the wake
+// classification, and the mail renderings) lives in linear-wakes.ts; the
+// source module owns the pass and the stamp machinery. classifyWakes
+// stays reachable from here for the suite's import.
+import {
+  changeMail,
+  commentMail,
+  classifyWakes,
+  ISSUES_QUERY,
+  parseIssuePage,
+  type ParsedIssue,
+  type ParsedWake,
+} from "./linear-wakes.ts";
+export { classifyWakes };
 
-import { z } from "zod";
+// The source's wiring (config types, context, stamp machinery contract,
+// dependency bag, and the GraphQL client) lives in linear-config.ts.
+import {
+  linearClient,
+  type Debug,
+  type LinearConfig,
+  type LinearSourceDeps,
+  type PatchStamps,
+  type ReadStamps,
+  type SourceContext,
+  type StampRow,
+} from "./linear-config.ts";
 
 const LN_DEFAULT_URL = "https://api.linear.app";
 const LN_KIND = "linear";
-const LN_API_TIMEOUT_MS = 15_000;
 // The issues read's page: a conservative `first`, walked by the answer's
 // own endCursor.
 const LN_ISSUES_PER_READ = 50;
@@ -119,14 +142,6 @@ const LN_ISSUES_PER_READ = 50;
 // past it wake later, not never — the window shrinks as the backlog
 // drains, and the cap's read reaches further every pass it holds.
 const LN_ISSUE_PAGES = 10;
-// The per-issue comments read: the latest few, enough to name a comment
-// bump. A bump whose window comes back full of fresh comments — at
-// least this many unspent — may carry more the read did not serve, so
-// it falls back to the ticket's change wake (one wake for the bump,
-// every fresh id spent beside it) instead of per-comment wakes: the
-// change is said once, and nothing the read could not carry is lost
-// silently.
-const LN_COMMENTS_PER_ISSUE = 5;
 // The leg's pass budget (the PagerDuty leg's budget pattern, review
 // 339's 16310): the most time the Linear leg may spend STARTING upstream
 // reads inside one shared poll pass. The check runs before each page
@@ -154,22 +169,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// One watched project's entry, as the config carries it after readConfig
-// validated it.
-export type LinearProjectEntry = {
-  project: string;
-  wake: string;
-  note?: string;
-};
-
-// The source's config as readConfig answers it — null means the source
-// is off, never an instance.
-export type LinearConfig = {
-  token: string;
-  url: string;
-  projects: LinearProjectEntry[];
-};
-
 // The stamp row the claims machinery reads and patches: the
 // `chancery.watches` row, host-opaque beyond the fields the machinery
 // names.
@@ -185,376 +184,103 @@ type StampRow = {
   [key: string]: unknown;
 };
 
-type Debug = (op: string, attrs?: Record<string, unknown>) => void;
-
-// The context the source touches directly: the wake delivery. Everything
-// else rides through the stamp machinery passed in beside it.
-type SourceContext = {
-  session: {
-    synthetic: (input: { sessionID: string; text: string }) => Promise<unknown>;
-  };
-};
-
-// The stamp machinery's contract, stated where the mail-owed recovery
-// depends on it (the PagerDuty source's reading of review 339's 16308):
-// patchStamps attempts the write for ANY array a patch returns — an
-// unchanged array included — and answers that array or `false` (the
-// write failed). It answers `null` only when the patch itself aborted
-// (a row it found gone), and `undefined` when the session is gone.
-type PatchStamps = (
-  ctx: SourceContext,
-  debug: Debug,
-  sessionID: string,
-  patch: (rows: StampRow[]) => StampRow[] | null,
-) => Promise<StampRow[] | null | false | undefined>;
-
-type ReadStamps = (
-  ctx: SourceContext,
-  debug: Debug,
-  sessionID: string,
-) => Promise<StampRow[] | null | undefined>;
-
-type LinearSourceDeps = {
-  config: LinearConfig;
-  ctx: SourceContext;
-  debug: Debug;
-  patchStamps: PatchStamps;
-  readStamps: ReadStamps;
-  isStopped: () => boolean;
-  failedWrites: Set<string>;
-  /**
-   * The leg's pass budget in milliseconds, for tests; the deployment
-   * rides the module constant (composer.ts passes nothing here).
-   */
-  legBudgetMs?: number;
-  /**
-   * The cursor's skew margin in milliseconds, for tests; the deployment
-   * rides the module constant.
-   */
-  skewMs?: number;
-};
-
-// The GraphQL client: one POST per read against Linear's /graphql, the
-// api key in the header in the scheme the api carries (the raw key, no
-// scheme prefix — an OAuth token would take Bearer, and the config
-// names the api key's own form). The client is stateless, and its
-// errors name the route and the status — never the url's tail beyond
-// the route and never the token; server-controlled text (a status
-// reason phrase, a GraphQL error message) is kept out of the error the
-// same way the PagerDuty client keeps statusText out.
-function linearClient(source: { token: string; url: string }) {
-  const request = async (
-    query: string,
-    variables: Record<string, unknown>,
-  ): Promise<unknown> => {
-    let response: Response;
-    try {
-      response = await fetch(`${source.url}/graphql`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: source.token,
-        },
-        body: JSON.stringify({ query, variables }),
-        signal: AbortSignal.timeout(LN_API_TIMEOUT_MS),
-      });
-    } catch (error) {
-      throw new Error(`POST /graphql → ${(error as Error)?.message ?? error}`);
-    }
-    const text = await response.text().catch(() => "");
-    if (!response.ok) {
-      throw new Error(`POST /graphql → HTTP ${response.status}`);
-    }
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error(`POST /graphql → an unparseable JSON answer`);
-    }
-  };
-  return { post: request };
-}
-
 // The issues read, as one GraphQL document. The project filter and the
 // temporal filter ride the wire as variables; the walk orders by
 // updatedAt so a window's pages are stable while it walks.
-const ISSUES_QUERY = `query WatchedIssues($filter: IssueFilter, $first: Int, $after: String) {
-  issues(first: $first, after: $after, filter: $filter, orderBy: updatedAt) {
-    nodes {
-      id
-      identifier
-      title
-      url
-      updatedAt
-      state { name }
-      comments(last: ${LN_COMMENTS_PER_ISSUE}) {
-        nodes {
-          id
-          createdAt
-          user { name }
-        }
-      }
-    }
-    pageInfo { hasNextPage endCursor }
+
+// The config's token field: the plugins entry's token, or the host
+// environment's LINEAR_TOKEN. Null (the source off, the case named on
+// its line) when neither carries a usable one.
+function linearTokenOf(block: Record<string, unknown>): string | null {
+  const env = typeof process === "object" ? process.env : {};
+  const rawToken = block.token ?? env.LINEAR_TOKEN;
+  if (
+    typeof rawToken !== "string" ||
+    rawToken.trim() === "" ||
+    rawToken.trim() === "null"
+  ) {
+    console.error(
+      "[forgejo-watcher] the linear source is off: no api token — set options.watcher.linear.token on the watcher's plugins entry, or LINEAR_TOKEN in the host's environment",
+    );
+    return null;
   }
-}`;
-
-// The answer's boundary shape. Linear reports query-level failures in a
-// top-level `errors` array; `data` may be null beside it. A shape that
-// drifts parses to null — the pass is skipped, the wake never invented.
-const ZAnswer = z.looseObject({
-  data: z
-    .looseObject({
-      issues: z.looseObject({
-        nodes: z.array(z.unknown()),
-        pageInfo: z.looseObject({
-          hasNextPage: z.boolean().optional(),
-          endCursor: z.string().nullish(),
-        }),
-      }),
-    })
-    .nullish(),
-  errors: z.array(z.unknown()).optional(),
-});
-
-// The issue node's boundary shape: the fields a wake carries. A row
-// that drifts parses to a dropped row.
-const ZIssueNode = z.looseObject({
-  id: z.string(),
-  identifier: z.string(),
-  title: z.string().nullish(),
-  url: z.string().nullish(),
-  updatedAt: z.string(),
-  state: z.looseObject({ name: z.string().nullish() }).optional(),
-  comments: z.looseObject({ nodes: z.array(z.unknown()) }).nullish(),
-});
-
-// One parsed comment, as the wake carries it.
-type ParsedComment = {
-  id: string;
-  createdAt: string;
-  author?: string;
-};
-
-// One parsed issue, as the wake carries it.
-type ParsedIssue = {
-  id: string;
-  identifier: string;
-  title?: string;
-  url?: string;
-  updatedAt: string;
-  stateName?: string;
-  comments: ParsedComment[];
-};
-
-const parseCommentNode = (raw: unknown): ParsedComment | null => {
-  const parsed = z
-    .looseObject({
-      id: z.string(),
-      createdAt: z.string(),
-      user: z.looseObject({ name: z.string().nullish() }).nullish(),
-    })
-    .safeParse(raw);
-  if (!parsed.success) return null;
-  const id = parsed.data.id.trim();
-  if (!id || !parsed.data.createdAt.trim()) return null;
-  const author = parsed.data.user?.name;
-  return {
-    id,
-    createdAt: parsed.data.createdAt,
-    ...(typeof author === "string" && author.trim()
-      ? { author: author.trim() }
-      : {}),
-  };
-};
-
-const parseIssueNode = (raw: unknown): ParsedIssue | null => {
-  const parsed = ZIssueNode.safeParse(raw);
-  if (!parsed.success) return null;
-  const id = parsed.data.id.trim();
-  const identifier = parsed.data.identifier.trim();
-  const updatedAt = parsed.data.updatedAt.trim();
-  if (!id || !identifier || !updatedAt) return null;
-  const comments: ParsedComment[] = [];
-  for (const rawComment of parsed.data.comments?.nodes ?? []) {
-    const comment = parseCommentNode(rawComment);
-    if (comment) comments.push(comment);
-  }
-  const stateName = parsed.data.state?.name;
-  return {
-    id,
-    identifier,
-    updatedAt,
-    ...(typeof parsed.data.title === "string" && parsed.data.title.trim()
-      ? { title: parsed.data.title.trim() }
-      : {}),
-    ...(typeof parsed.data.url === "string" && parsed.data.url.trim()
-      ? { url: parsed.data.url.trim() }
-      : {}),
-    ...(typeof stateName === "string" && stateName.trim()
-      ? { stateName: stateName.trim() }
-      : {}),
-    comments,
-  };
-};
-
-// One issues page, parsed at the Linear boundary. Null when the answer
-// is not an issues page (a query-level error included — said as the
-// read's failure), and when the page claims more without carrying a
-// cursor to walk with: a walk the answer leaves un pageable is a drift
-// the pass cannot serve, not a list end. A node that fails to name
-// itself is left out of the page and counted in `dropped` — the
-// caller holds its window for the drop. The `served` count is the raw
-// node count the answer carried; `dropped` is what the boundary could
-// not name.
-function parseIssuePage(answer: unknown): {
-  rows: ParsedIssue[];
-  served: number;
-  dropped: number;
-  more: boolean;
-  endCursor?: string;
-} | null {
-  const parsed = ZAnswer.safeParse(answer);
-  if (!parsed.success) return null;
-  if (parsed.data.errors && parsed.data.errors.length > 0) return null;
-  const issues = parsed.data.data?.issues;
-  if (!issues) return null;
-  const rows: ParsedIssue[] = [];
-  let dropped = 0;
-  for (const raw of issues.nodes) {
-    const issue = parseIssueNode(raw);
-    if (issue) rows.push(issue);
-    else dropped += 1;
-  }
-  const hasNext = issues.pageInfo.hasNextPage === true;
-  const endCursor = issues.pageInfo.endCursor;
-  if (hasNext && typeof endCursor !== "string") return null;
-  return {
-    rows,
-    served: issues.nodes.length,
-    dropped,
-    more: hasNext,
-    ...(typeof endCursor === "string" ? { endCursor } : {}),
-  };
+  return rawToken.trim();
 }
 
-// One wake, classified from a changed issue: a comment wake (one per
-// new comment, the comment's id the once-only marker) or the issue's
-// own change wake (the bump's moment the marker). `alsoMark` carries
-// the change marker a comment wake spends alongside its own, so the
-// same bump never wakes twice.
-type ParsedWake = {
-  kind: "comment" | "change";
-  id: string;
-  issue: ParsedIssue;
-  comment?: ParsedComment;
-  alsoMark: string[];
-};
-
-/**
- * The wake candidates from one read: the issues the read served,
- * filtered again after the read against the same `since` the wire
- * asked for (the temporal filter is never leaned on the wire alone —
- * the PagerDuty statuses[] rule), then classified per issue. The
- * candidates carry no delivered-marker filter — the settle loop owns
- * at-most-once, and a spent id must stay a candidate so a wake whose
- * write failed can still be found and its owed mail delivered. A
- * comment newer than the cursor is the bump: one candidate per
- * comment id, each carrying the bump's change marker in alsoMark, so
- * the bump mails once. The ticket's own change candidate rides behind
- * them and skips once that marker is spent — and wakes by itself when
- * no comment accounts for the bump (a spent comment's edit, a plain
- * edit, a state move). A window that comes back full of fresh
- * comments — at least the read's whole window — may carry more the
- * read did not serve, so it collapses to the single change candidate
- * carrying every fresh id in alsoMark: the change is said once, and
- * no comment the window could not carry is lost silently.
- */
-export const classifyWakes = (
-  issues: ParsedIssue[],
-  sinceMs: number,
-): ParsedWake[] => {
-  const wakes: ParsedWake[] = [];
-  for (const issue of issues) {
-    const bumpedAt = Date.parse(issue.updatedAt);
-    if (!Number.isFinite(bumpedAt) || bumpedAt < sinceMs) continue;
-    const changeId = `${issue.id}:${issue.updatedAt}`;
-    const freshByTime: ParsedComment[] = [];
-    for (const comment of issue.comments) {
-      const at = Date.parse(comment.createdAt);
-      if (!Number.isFinite(at) || at < sinceMs) continue;
-      freshByTime.push(comment);
+// The config's url field: the api's http(s) base, trimmed of its mount
+// path's trailing slashes. Null (the source off, the case named) when
+// the url is unusable.
+function linearUrlOf(block: Record<string, unknown>): string | null {
+  const env = typeof process === "object" ? process.env : {};
+  const rawUrl = block.url ?? env.LINEAR_API_URL ?? LN_DEFAULT_URL;
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("not http(s)");
     }
-    if (freshByTime.length >= LN_COMMENTS_PER_ISSUE) {
-      wakes.push({
-        kind: "change",
-        id: changeId,
-        issue,
-        alsoMark: freshByTime.map((comment) => comment.id),
-      });
+    // A query or a fragment is never the api's base: the client posts
+    // to ${base}/graphql, so one riding in would be silently dropped
+    // here — a misconfiguration that reads as configured. The source
+    // is off instead, said on its line — and the url is not echoed,
+    // because its query is exactly the part that must never log.
+    if (parsed.search || parsed.hash) {
+      console.error(
+        `[forgejo-watcher] the linear source is off: url must be the Linear api's http(s) base without a query or a fragment (got ${parsed.origin}${parsed.pathname} plus a query or fragment)`,
+      );
+      return null;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    console.error(
+      `[forgejo-watcher] the linear source is off: url must be the Linear api's http(s) base (got ${JSON.stringify(rawUrl)})`,
+    );
+    return null;
+  }
+}
+
+// The config's projects: the watchable entries, dropped individually
+// with their named line; null when nothing watchable survives.
+function linearProjectsOf(
+  block: Record<string, unknown>,
+): LinearProjectEntry[] | null {
+  const projects: LinearProjectEntry[] = [];
+  const watched = new Set<string>();
+  const rawProjects = Array.isArray(block.projects) ? block.projects : [];
+  for (const raw of rawProjects) {
+    const project =
+      isRecord(raw) && typeof raw.project === "string"
+        ? raw.project.trim()
+        : "";
+    const wake =
+      isRecord(raw) && typeof raw.wake === "string" ? raw.wake.trim() : "";
+    const note =
+      isRecord(raw) && typeof raw.note === "string" ? raw.note.trim() : "";
+    if (!project || !wake) {
+      console.error(
+        "[forgejo-watcher] a linear projects entry is dropped: its project (the Linear project's id) and wake (the director session to wake) must both be non-empty strings",
+      );
       continue;
     }
-    for (const comment of freshByTime) {
-      wakes.push({
-        kind: "comment",
-        id: comment.id,
-        issue,
-        comment,
-        alsoMark: [changeId],
-      });
+    if (watched.has(project)) {
+      console.error(
+        `[forgejo-watcher] the linear project ${project} is watched twice; the later entry is dropped`,
+      );
+      continue;
     }
-    wakes.push({ kind: "change", id: changeId, issue, alsoMark: [] });
+    watched.add(project);
+    projects.push({
+      project,
+      wake,
+      ...(note ? { note: note.slice(0, 200) } : {}),
+    });
   }
-  return wakes;
-};
-
-// The change wake: one per bumped issue, carried by the ticket's own
-// words — its identifier, its current state, its title, its url, the
-// bump's moment. A wake is a prompt, not a diff: the woken session
-// fetches the ticket's content when it acts.
-function changeMail(
-  entry: LinearProjectEntry,
-  rowId: string,
-  wake: ParsedWake,
-): string {
-  const issue = wake.issue;
-  const lines = [
-    "Linear mail — ticket change",
-    `watch ${rowId} — linear ${entry.project}${
-      entry.note ? ` — ${entry.note}` : ""
-    }`,
-    "",
-    `${issue.identifier} — changed`,
-  ];
-  if (issue.stateName) lines.push(`state ${issue.stateName}`);
-  if (issue.title) lines.push(`title ${issue.title}`);
-  if (issue.url) lines.push(`url ${issue.url}`);
-  lines.push(`updated at ${issue.updatedAt}`);
-  return mailEnvelope(lines);
-}
-
-// The comment wake: one per new comment id, carried by the ticket it
-// landed on and the comment's author and moment. The comment's body
-// never rides the mail — the woken session reads it in Linear.
-function commentMail(
-  entry: LinearProjectEntry,
-  rowId: string,
-  wake: ParsedWake,
-): string {
-  const issue = wake.issue;
-  const comment = wake.comment!;
-  const lines = [
-    "Linear mail — ticket comment",
-    `watch ${rowId} — linear ${entry.project}${
-      entry.note ? ` — ${entry.note}` : ""
-    }`,
-    "",
-    `${issue.identifier} — comment ${comment.id}`,
-  ];
-  if (comment.author)
-    lines.push(`by ${comment.author} at ${comment.createdAt}`);
-  else lines.push(`at ${comment.createdAt}`);
-  if (issue.url) lines.push(`url ${issue.url}`);
-  return mailEnvelope(lines);
+  if (projects.length === 0) {
+    console.error(
+      "[forgejo-watcher] the linear source is off: no watchable projects under options.watcher.linear.projects — each entry needs the Linear project's id (project) and the session to wake (wake)",
+    );
+    return null;
+  }
+  return projects;
 }
 
 export class LinearSource {
@@ -571,84 +297,13 @@ export class LinearSource {
     const watcher = isRecord(options.watcher) ? options.watcher : {};
     const block = isRecord(watcher.linear) ? watcher.linear : null;
     if (!block) return null;
-
-    const env = typeof process === "object" ? process.env : {};
-    const rawToken = block.token ?? env.LINEAR_TOKEN;
-    if (
-      typeof rawToken !== "string" ||
-      rawToken.trim() === "" ||
-      rawToken.trim() === "null"
-    ) {
-      console.error(
-        "[forgejo-watcher] the linear source is off: no api token — set options.watcher.linear.token on the watcher's plugins entry, or LINEAR_TOKEN in the host's environment",
-      );
-      return null;
-    }
-
-    const rawUrl = block.url ?? env.LINEAR_API_URL ?? LN_DEFAULT_URL;
-    let url: string;
-    try {
-      const parsed = new URL(String(rawUrl).trim());
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        throw new Error("not http(s)");
-      }
-      // A query or a fragment is never the api's base: the client posts
-      // to ${base}/graphql, so one riding in would be silently dropped
-      // here — a misconfiguration that reads as configured. The source
-      // is off instead, said on its line — and the url is not echoed,
-      // because its query is exactly the part that must never log.
-      if (parsed.search || parsed.hash) {
-        console.error(
-          `[forgejo-watcher] the linear source is off: url must be the Linear api's http(s) base without a query or a fragment (got ${parsed.origin}${parsed.pathname} plus a query or fragment)`,
-        );
-        return null;
-      }
-      url = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
-    } catch {
-      console.error(
-        `[forgejo-watcher] the linear source is off: url must be the Linear api's http(s) base (got ${JSON.stringify(rawUrl)})`,
-      );
-      return null;
-    }
-
-    const projects: LinearProjectEntry[] = [];
-    const watched = new Set<string>();
-    const rawProjects = Array.isArray(block.projects) ? block.projects : [];
-    for (const raw of rawProjects) {
-      const project =
-        isRecord(raw) && typeof raw.project === "string"
-          ? raw.project.trim()
-          : "";
-      const wake =
-        isRecord(raw) && typeof raw.wake === "string" ? raw.wake.trim() : "";
-      const note =
-        isRecord(raw) && typeof raw.note === "string" ? raw.note.trim() : "";
-      if (!project || !wake) {
-        console.error(
-          "[forgejo-watcher] a linear projects entry is dropped: its project (the Linear project's id) and wake (the director session to wake) must both be non-empty strings",
-        );
-        continue;
-      }
-      if (watched.has(project)) {
-        console.error(
-          `[forgejo-watcher] the linear project ${project} is watched twice; the later entry is dropped`,
-        );
-        continue;
-      }
-      watched.add(project);
-      projects.push({
-        project,
-        wake,
-        ...(note ? { note: note.slice(0, 200) } : {}),
-      });
-    }
-    if (projects.length === 0) {
-      console.error(
-        "[forgejo-watcher] the linear source is off: no watchable projects under options.watcher.linear.projects — each entry needs the Linear project's id (project) and the session to wake (wake)",
-      );
-      return null;
-    }
-    return { token: rawToken.trim(), url, projects };
+    const token = linearTokenOf(block);
+    if (token === null) return null;
+    const url = linearUrlOf(block);
+    if (url === null) return null;
+    const projects = linearProjectsOf(block);
+    if (projects === null) return null;
+    return { token, url, projects };
   }
 
   config: LinearConfig;
@@ -819,65 +474,103 @@ export class LinearSource {
     const found = (rows ?? []).find(
       (candidate) => candidate?.id === id && candidate?.kind === LN_KIND,
     );
-    if (found) {
-      const raw = typeof found.since === "string" ? found.since.trim() : "";
-      if (!raw) {
-        // A row without a cursor: the temporal filter has no floor, so
-        // the row re-bases to the read moment — once, persisted, and
-        // said on its line, because the changes before the re-base are
-        // not woken and that loss is the policy's cost, not a silent
-        // one. (A row should never arrive here: registration stamps the
-        // cursor, so a missing one is stamp damage.)
-        const now = new Date().toISOString();
-        console.error(
-          `[forgejo-watcher] the linear claims row ${id} on ${entry.wake} carries no cursor; it re-bases to the read moment and the changes before it are not woken`,
-        );
-        await this.patchStamps(
-          this.ctx,
-          this.debug,
-          entry.wake,
-          (freshRows) => {
-            const row = freshRows.find(
-              (candidate) =>
-                candidate?.id === id && candidate?.kind === LN_KIND,
-            );
-            if (!row) return null;
-            const current =
-              typeof row.since === "string" ? row.since.trim() : "";
-            if (current) return null;
-            row.since = now;
-            return freshRows;
-          },
-        );
-        this.noteFault(entry.project, "");
-        return { id, since: now, sinceMs: Date.parse(now), delivered: {} };
-      }
-      const sinceMs = Date.parse(raw);
-      if (!Number.isFinite(sinceMs)) {
-        // A cursor that does not parse: the pass cannot serve the
-        // filter, and silently re-basing it would skip un-woken changes
-        // — the fault is named instead, once per state change, and the
-        // pass keeps its window (nothing reads, nothing wakes) until
-        // the row's cursor is repaired.
-        this.noteFault(
-          entry.project,
-          `the claims row's cursor (${JSON.stringify(found.since)}) does not parse as a timestamp`,
-        );
-        return false;
-      }
-      this.noteFault(entry.project, "");
-      return {
-        id,
-        since: raw,
-        sinceMs,
-        delivered: isRecord(found.delivered)
-          ? ({ ...found.delivered } as Record<string, boolean>)
-          : {},
-      };
-    }
+    if (found) return this.adoptedRow(entry, id, found);
     // The registration: the cursor stamps the moment the watch comes
     // into being. Everything changed before it is the backlog this
     // source exists not to replay.
+    return this.stampNewRow(entry, id);
+  }
+
+  // The row found on the target's stamp: its cursor validated, its
+  // delivered claims carried out. `false` when the cursor does not
+  // parse (the fault said on its named line).
+  private async adoptedRow(
+    entry: LinearProjectEntry,
+    id: string,
+    found: StampRow,
+  ): Promise<
+    | {
+        id: string;
+        since: string;
+        sinceMs: number;
+        delivered: Record<string, boolean>;
+      }
+    | false
+  > {
+    const raw = typeof found.since === "string" ? found.since.trim() : "";
+    if (!raw) return this.rebaseRow(entry, id);
+    const sinceMs = Date.parse(raw);
+    if (!Number.isFinite(sinceMs)) {
+      // A cursor that does not parse: the pass cannot serve the
+      // filter, and silently re-basing it would skip un-woken changes
+      // — the fault is named instead, once per state change, and the
+      // pass keeps its window (nothing reads, nothing wakes) until
+      // the row's cursor is repaired.
+      this.noteFault(
+        entry.project,
+        `the claims row's cursor (${JSON.stringify(found.since)}) does not parse as a timestamp`,
+      );
+      return false;
+    }
+    this.noteFault(entry.project, "");
+    return {
+      id,
+      since: raw,
+      sinceMs,
+      delivered: isRecord(found.delivered)
+        ? ({ ...found.delivered } as Record<string, boolean>)
+        : {},
+    };
+  }
+
+  // A row without a cursor: the temporal filter has no floor, so
+  // the row re-bases to the read moment — once, persisted, and
+  // said on its line, because the changes before the re-base are
+  // not woken and that loss is the policy's cost, not a silent
+  // one. (A row should never arrive here: registration stamps the
+  // cursor, so a missing one is stamp damage.)
+  private async rebaseRow(
+    entry: LinearProjectEntry,
+    id: string,
+  ): Promise<{
+    id: string;
+    since: string;
+    sinceMs: number;
+    delivered: Record<string, boolean>;
+  }> {
+    const now = new Date().toISOString();
+    console.error(
+      `[forgejo-watcher] the linear claims row ${id} on ${entry.wake} carries no cursor; it re-bases to the read moment and the changes before it are not woken`,
+    );
+    await this.patchStamps(this.ctx, this.debug, entry.wake, (freshRows) => {
+      const row = freshRows.find(
+        (candidate) => candidate?.id === id && candidate?.kind === LN_KIND,
+      );
+      if (!row) return null;
+      const current = typeof row.since === "string" ? row.since.trim() : "";
+      if (current) return null;
+      row.since = now;
+      return freshRows;
+    });
+    this.noteFault(entry.project, "");
+    return { id, since: now, sinceMs: Date.parse(now), delivered: {} };
+  }
+
+  // The fresh registration: the row stamped with its cursor at the
+  // read moment, the whole pre-registration history behind it.
+  private async stampNewRow(
+    entry: LinearProjectEntry,
+    id: string,
+  ): Promise<
+    | {
+        id: string;
+        since: string;
+        sinceMs: number;
+        delivered: Record<string, boolean>;
+      }
+    | false
+    | undefined
+  > {
     const now = new Date().toISOString();
     const next = await this.patchStamps(
       this.ctx,
@@ -924,41 +617,7 @@ export class LinearSource {
       wake.kind === "comment"
         ? commentMail(entry, id, wake)
         : changeMail(entry, id, wake);
-    let spent = false;
-    const next = await this.patchStamps(
-      this.ctx,
-      this.debug,
-      entry.wake,
-      (rows) => {
-        const row = rows.find(
-          (candidate) => candidate?.id === id && candidate?.kind === LN_KIND,
-        );
-        if (!row) return null;
-        const delivered = isRecord(row.delivered)
-          ? ({ ...row.delivered } as Record<string, boolean>)
-          : {};
-        if (delivered[wake.id]) {
-          if (this.failedWrites.has(attempt)) return rows;
-          spent = true;
-          return null;
-        }
-        const markedAt = isRecord(row.markedAt)
-          ? ({ ...row.markedAt } as Record<string, string>)
-          : {};
-        const now = new Date().toISOString();
-        delivered[wake.id] = true;
-        markedAt[wake.id] = now;
-        for (const also of wake.alsoMark) {
-          if (!delivered[also]) {
-            delivered[also] = true;
-            markedAt[also] = now;
-          }
-        }
-        row.delivered = delivered;
-        row.markedAt = markedAt;
-        return rows;
-      },
-    );
+    const { spent, next } = await this.markWake(entry, id, wake);
     if (spent) {
       this.debug("ticket.already", {
         project: entry.project,
@@ -979,6 +638,67 @@ export class LinearSource {
       return "retry";
     }
     this.failedWrites.delete(attempt);
+    await this.sendWakeMail(entry, wake, mail);
+    return "seen";
+  }
+
+  // The stamp write: the wake's marker (and the change markers it
+  // spends alongside) rides the row's delivered map, markedAt carrying
+  // the moments. `spent` when the marker was already there and this
+  // instance's own failed write is not the one holding its mail; the
+  // write answers as patchStamps does (null forgotten, undefined gone
+  // target, false failed write).
+  private async markWake(
+    entry: LinearProjectEntry,
+    id: string,
+    wake: ParsedWake,
+  ): Promise<{ spent: boolean; next: unknown }> {
+    let spent = false;
+    const next = await this.patchStamps(
+      this.ctx,
+      this.debug,
+      entry.wake,
+      (rows) => {
+        const row = rows.find(
+          (candidate) => candidate?.id === id && candidate?.kind === LN_KIND,
+        );
+        if (!row) return null;
+        const delivered = isRecord(row.delivered)
+          ? ({ ...row.delivered } as Record<string, boolean>)
+          : {};
+        if (delivered[wake.id]) {
+          if (this.failedWrites.has(`${id} ${wake.id}`)) return rows;
+          spent = true;
+          return null;
+        }
+        const markedAt = isRecord(row.markedAt)
+          ? ({ ...row.markedAt } as Record<string, string>)
+          : {};
+        const now = new Date().toISOString();
+        delivered[wake.id] = true;
+        markedAt[wake.id] = now;
+        for (const also of wake.alsoMark) {
+          if (!delivered[also]) {
+            delivered[also] = true;
+            markedAt[also] = now;
+          }
+        }
+        row.delivered = delivered;
+        row.markedAt = markedAt;
+        return rows;
+      },
+    );
+    return { spent, next };
+  }
+
+  // The mail leg: sent after the marker write committed; a delivery
+  // that throws says its own undelivered op, so a debug trace never
+  // reads a missed wake as landed.
+  private async sendWakeMail(
+    entry: LinearProjectEntry,
+    wake: ParsedWake,
+    mail: string,
+  ): Promise<void> {
     try {
       await this.ctx.session.synthetic({
         sessionID: entry.wake,
@@ -1001,7 +721,6 @@ export class LinearSource {
         error: String(error),
       });
     }
-    return "seen";
   }
 
   async pollProject(
@@ -1010,35 +729,96 @@ export class LinearSource {
   ): Promise<void> {
     if (this.isStopped()) return;
     const id = this.rowIdOf(entry);
-    let mine = this.held.get(entry.project);
-    if (!mine) {
-      mine = { seen: new Set<string>(), gone: false };
-      this.held.set(entry.project, mine);
-    }
-
-    // The claims row first: a gone target costs the pass nothing
-    // further, and the row's claims seed this pass's skip set and its
-    // temporal filter.
+    const mine = this.heldOf(entry);
+    // The claims row seeds this pass's skip set and temporal filter; a
+    // gone target costs the pass nothing further.
     const ensured = await this.ensureRow(entry);
     if (ensured === undefined) {
-      if (!mine.gone) {
-        mine.gone = true;
-        console.error(
-          `[forgejo-watcher] the linear wake target ${entry.wake} for project ${entry.project} is not a live session; nothing is delivered to it while it is gone`,
-        );
-      }
+      this.noteGone(mine, entry);
       return;
     }
     if (mine.gone) {
       mine.gone = false;
       this.debug("linear.target.back", { project: entry.project });
     }
-    // A false ensure has already said why on its own line (the stamp
-    // machinery logged a failed write, or the row's cursor fault logged
-    // its named line): the pass ends here on the strength of that line.
+    // A false ensure has already said why on its own line: the pass ends
+    // here on the strength of that line.
     if (ensured === false) return;
     mine.seen = new Set(Object.keys(ensured.delivered ?? {}));
 
+    const { read, why, readStart } = await this.readWindow(
+      entry,
+      ensured.since,
+      deadline,
+    );
+    this.noteWhy(entry.project, why);
+    // An incomplete read holds the cursor; the pass it stopped short of
+    // is re-read whole next pass. What the walk served before it
+    // stopped still settles, so the bound defers nothing it read; the
+    // unreadable answer is the one shape that settles nothing.
+    if (why && !(read !== null && !read.complete)) return;
+    if (read === null) return;
+
+    const wakes = classifyWakes(read.rows, ensured.sinceMs);
+    const { retrying, deferred } = await this.settleWakes(
+      entry,
+      id,
+      mine,
+      wakes,
+    );
+    // A settle that failed write-wise, and a tail the deadline deferred,
+    // hold the advance: the next pass re-reads the window that still
+    // owes mail or wakes.
+    if (retrying || deferred) return;
+    if (!read.complete) return;
+    await this.advanceCursor(entry, id, ensured.sinceMs, readStart);
+  }
+
+  // The pass's per-project held state, created on first sight.
+  private heldOf(entry: LinearProjectEntry): {
+    seen: Set<string>;
+    gone: boolean;
+  } {
+    let mine = this.held.get(entry.project);
+    if (!mine) {
+      mine = { seen: new Set<string>(), gone: false };
+      this.held.set(entry.project, mine);
+    }
+    return mine;
+  }
+
+  // A gone target is said once, on the transition; its return is said
+  // too (the caller's linear.target.back line).
+  private noteGone(
+    mine: { seen: Set<string>; gone: boolean },
+    entry: LinearProjectEntry,
+  ): void {
+    if (mine.gone) return;
+    mine.gone = true;
+    console.error(
+      `[forgejo-watcher] the linear wake target ${entry.wake} for project ${entry.project} is not a live session; nothing is delivered to it while it is gone`,
+    );
+  }
+
+  // The changed-issues read for this pass, and the why line its
+  // incompleteness carries (the empty string for a complete read).
+  // `read` stays null when the walk could not run or the answer does
+  // not parse; every other shape still carries the set the walk served.
+  private async readWindow(
+    entry: LinearProjectEntry,
+    since: string,
+    deadline: number,
+  ): Promise<{
+    read: {
+      rows: ParsedIssue[];
+      complete: boolean;
+      budgetSpent: boolean;
+      dropped: number;
+    } | null;
+    why: string;
+    readStart: number;
+  }> {
+    const readStart = Date.now();
     let read: {
       rows: ParsedIssue[];
       complete: boolean;
@@ -1046,53 +826,62 @@ export class LinearSource {
       dropped: number;
     } | null = null;
     let why = "";
-    const readStart = Date.now();
     try {
-      read = await this.readIssues(entry.project, ensured.since, deadline);
+      read = await this.readIssues(entry.project, since, deadline);
     } catch (error) {
       why = `the issues read failed: ${(error as Error)?.message ?? error}`;
     }
     if (!why && read === null) {
       why = "the issues answer did not parse as an issues page";
     }
-    if (!why && read !== null && read.budgetSpent) {
-      why = `the linear leg ran out its ${this.budgetLabel} pass budget; the walk reads no further this pass`;
+    if (!why) why = this.incompleteWhy(read);
+    return { read, why, readStart };
+  }
+
+  // An incomplete walk's why line: the budget, the nodes the boundary
+  // could not name (the next pass re-reads that window whole, so
+  // nothing unnamed is lost), or the page cap. The empty string for a
+  // complete read.
+  private incompleteWhy(
+    read: {
+      complete: boolean;
+      budgetSpent: boolean;
+      dropped: number;
+    } | null,
+  ): string {
+    if (read === null) {
+      return "the issues answer did not parse as an issues page";
+    }
+    if (read.budgetSpent) {
+      return `the linear leg ran out its ${this.budgetLabel} pass budget; the walk reads no further this pass`;
     }
     // A window the walk could not name whole (nodes the boundary
     // dropped) is an incomplete read: the next pass re-reads it whole,
     // so nothing the boundary could not name is lost.
-    if (
-      !why &&
-      read !== null &&
-      !read.complete &&
-      !read.budgetSpent &&
-      read.dropped > 0
-    ) {
-      why = `the changed-issues answer left ${read.dropped} nodes it could not name; the window is re-read whole next pass`;
+    if (!read.complete && read.dropped > 0) {
+      return `the changed-issues answer left ${read.dropped} nodes it could not name; the window is re-read whole next pass`;
     }
     // A page-capped walk is an incomplete window: the next pass
     // re-reads it whole (the cursor holds — the trade is the page cap's
     // own comment), and the set it served still wakes this pass.
-    if (!why && read !== null && !read.complete && !read.budgetSpent) {
-      why = `the changed issues ran past ${LN_ISSUE_PAGES} pages of ${LN_ISSUES_PER_READ}; the window is re-read whole next pass`;
+    if (!read.complete) {
+      return `the changed issues ran past ${LN_ISSUE_PAGES} pages of ${LN_ISSUES_PER_READ}; the window is re-read whole next pass`;
     }
-    this.noteWhy(entry.project, why);
-    // An incomplete read holds the cursor; the pass it stopped short of
-    // is re-read whole next pass. What the walk served before it
-    // stopped — the budget's pages, the cap's pages, the nodes the
-    // boundary did name — still settles, so the wake set stays the
-    // read's and the bound defers nothing it read. The unreadable
-    // answer is the one shape that settles nothing: there is no set to
-    // settle.
-    if (why && !(read !== null && !read.complete)) return;
-    if (read === null) return;
+    return "";
+  }
 
-    const wakes = classifyWakes(read.rows, ensured.sinceMs);
+  // The wake candidates settled once each. The settle tail's deadline
+  // (LN_SETTLE_BUDGET_MS): a wake the deadline reaches is left unmarked
+  // for the next pass — the cursor holds, so the deferral loses nothing
+  // and double-wakes nothing.
+  private async settleWakes(
+    entry: LinearProjectEntry,
+    id: string,
+    mine: { seen: Set<string> },
+    wakes: ParsedWake[],
+  ): Promise<{ retrying: boolean; deferred: boolean }> {
     let retrying = false;
     let deferred = false;
-    // The settle tail's deadline (LN_SETTLE_BUDGET_MS): a wake the
-    // deadline reaches is left unmarked for the next pass — the cursor
-    // holds, so the deferral loses nothing and double-wakes nothing.
     const settleDeadline = Date.now() + LN_SETTLE_BUDGET_MS;
     for (let index = 0; index < wakes.length; index += 1) {
       const wake = wakes[index];
@@ -1120,21 +909,24 @@ export class LinearSource {
       // "gone": the target or the claims row left mid-pass — the next
       // pass's ensure says what it can and re-ensures.
     }
-    // A settle that failed write-wise, and a tail the deadline deferred,
-    // hold the advance: the next pass re-reads the window that still
-    // owes mail or wakes.
-    if (retrying || deferred) return;
+    return { retrying, deferred };
+  }
 
-    // The complete read ratchets the cursor: forward to the read's own
-    // start moment minus the skew margin, never backward (the ratchet's
-    // floor is the registration moment the row stamped first, which no
-    // forward-only ratchet can cross). An incomplete read (the budget,
-    // the page cap, a dropped node) advances nothing — the api's
-    // ordering direction is not documented, so the served set is never
-    // assumed to precede the unserved tail.
-    if (!read.complete) return;
+  // The complete read ratchets the cursor: forward to the read's own
+  // start moment minus the skew margin, never backward (the ratchet's
+  // floor is the registration moment the row stamped first, which no
+  // forward-only ratchet can cross). An incomplete read (the budget,
+  // the page cap, a dropped node) advances nothing — the api's
+  // ordering direction is not documented, so the served set is never
+  // assumed to precede the unserved tail.
+  private async advanceCursor(
+    entry: LinearProjectEntry,
+    id: string,
+    sinceMs: number,
+    readStart: number,
+  ): Promise<void> {
     const candidate = readStart - this.skewMs;
-    if (candidate <= ensured.sinceMs) return;
+    if (candidate <= sinceMs) return;
     const since = new Date(candidate).toISOString();
     const advanced = await this.patchStamps(
       this.ctx,

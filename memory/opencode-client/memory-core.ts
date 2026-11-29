@@ -1,0 +1,331 @@
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+// The hook payloads and host surface the plugin reads, shaped by what
+// each hook touches; the genuinely dynamic rows stay as any. The host's
+// own types are not importable from here.
+type MomentEvent = { kind: string; command?: unknown; tool?: string };
+
+export type SessionOpenData = {
+  project?: string;
+  doc_created_at?: string;
+  inputs_count?: number;
+  doc?: string;
+  topk?: Array<{
+    id?: string;
+    timestamp?: string;
+    veracity?: string;
+    author_type?: string;
+    content: string;
+  }>;
+};
+
+export type MomentDelivery = {
+  section: string;
+  created_at?: string;
+  scope: string;
+  project?: string;
+  note: string;
+  rule_id?: string | number;
+};
+
+// A capture-queue row: the payload enqueued for the daemon's drain. The
+// daemon's own envelope fields ride through the index signature.
+export type CaptureRecord = {
+  kind?: string;
+  role?: string;
+  conversation_id?: string;
+  text?: string;
+  [key: string]: unknown;
+};
+
+// The config getter loadConfig() returns: an indexed lookup with the
+// raw settings object riding along for the optional keys.
+export type ConfigGetter = {
+  (key: string, envVar: string): string;
+  settings: Record<string, any>;
+};
+
+interface HostSession {
+  get(input: { sessionID: string }): Promise<any>;
+  hook(name: string, callback: (event: any) => unknown): Promise<unknown>;
+  synthetic(input: {
+    sessionID: string;
+    text: string;
+    description?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<unknown>;
+}
+
+export interface HostContext {
+  location?: { directory?: string };
+  session: HostSession;
+  mcp: {
+    transform(
+      callback: (editor: {
+        set: (name: string, config: unknown) => void;
+      }) => unknown,
+    ): Promise<unknown>;
+  };
+  tool: {
+    hook(name: string, callback: (event: any) => unknown): Promise<unknown>;
+  };
+  event: {
+    subscribe(input: { signal: AbortSignal }): AsyncIterable<any>;
+  };
+}
+
+// Whoever installs the daemon records its address and the paths it owns
+// here. A plugin inherits the environment OpenCode was launched from, which
+// knows none of them, so every value is read rather than assumed: talking
+// to a port nobody serves and appending captures to a directory nothing
+// drains both fail silently, and a deployment that chose its own port is
+// indistinguishable from one that did not.
+// Point observations, off unless the level says otherwise. The level name
+// and the line shape match the daemon's so one setting turns on both sides
+// of a round trip and the two logs read alike. Set by the factory once the
+// config has been read, since the deployment carries the level too.
+let debugging = false;
+
+export function debug(op: string, attrs: Record<string, unknown>): void {
+  if (!debugging) return;
+  const stamp = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  const parts = Object.entries(attrs).map(([key, value]) => `${key}=${value}`);
+  console.error(`${stamp} level=debug op=${op} ${parts.join(" ")}`);
+}
+
+export function configPath(): string {
+  return (
+    process.env.MEMORY_CLIENT_CONFIG ||
+    join(process.env.HOME || ".", ".local/services/memory/client.json")
+  );
+}
+
+export function loadConfig(): ConfigGetter {
+  const path = configPath();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    parsed = null;
+  }
+  const settings =
+    parsed && typeof parsed === "object" ? (parsed as Record<string, any>) : {};
+  debugging =
+    (process.env.MEMORY_SPAN_LOG || settings.log_level || "").toLowerCase() ===
+    "debug";
+  // Throwing here costs the whole plugin, which is the intent: OpenCode
+  // catches it and logs "failed to load plugin", where a fallback would
+  // have produced a session that looks wired up and stores nothing.
+  const getter = ((key: string, envVar: string): string => {
+    const value = process.env[envVar] || settings[key];
+    if (!value) {
+      throw new Error(
+        `[memory] no ${key}: set ${envVar}, or have the deployment write it to ${path}`,
+      );
+    }
+    return value as string;
+  }) as ConfigGetter;
+  // Optional keys have no throwing lookup; the raw object rides along.
+  getter.settings = settings;
+  return getter;
+}
+
+export const MAX_MEMORY_CHARACTERS = 1200;
+export const MEMORY_ELISION = "…[truncated]…";
+// Compliance-ladder delivery (PRD-179): the turn report is the ladder's only
+// per-prompt round trip, so the same failure economics apply — a wedged
+// daemon must not collect a timeout from every prompt.
+export const COMPLIANCE_TIMEOUT_MS = 1000;
+export const COMPLIANCE_BACKOFF_MS = 30_000;
+
+// Session-start KB delivery: one fetch per session, on the first prompt.
+// The daemon renders nothing for a repo without a KB, so a miss is
+// recorded as delivered — the session that opened before its KB was
+// composed simply catches the next one, and the plugin stops paying a
+// round trip per prompt asking. A failed fetch backs off (a wedged
+// daemon must not collect a timeout from every prompt), and the
+// retry-after-backoff is the pending-list heal.
+export const SESSION_OPEN_TIMEOUT_MS = 5000;
+export const SESSION_OPEN_BACKOFF_MS_DEFAULT = 30_000;
+// Tool-moment delivery: same failure economics as session-open — a wedged
+// daemon must not collect a timeout from every tool call.
+export const TOOL_MOMENT_TIMEOUT_MS = 2000;
+export const TOOL_MOMENT_BACKOFF_MS = 30_000;
+// MCP tool names this daemon serves, as opencode decorates them: every
+// tool of a server named `memory` carries the `memory_` prefix (the
+// canonical name rides behind it — memory_tool_rule_add is
+// tool_rule_add's decorated form, memory_persona_codify is
+// persona_codify's). A tool from any other server never matches this
+// prefix, so builtins and foreign tools skip the round trip without an
+// allowlist that drifts from the daemon's actual surface.
+const MCP_SERVER_PREFIX = "memory_";
+const SHELL_TOOL = "shell";
+
+// The reading verbs (PRJ-178's stamp set), as opencode decorates them: the
+// daemon's canonical name rides behind the server prefix. This set decides
+// which tool events report a compliance pull; the daemon re-checks
+// membership on the canonical name, so the two definitions can only agree.
+export const COMPLIANCE_PULL_TOOLS = new Set(
+  [
+    "memory_recall",
+    "memory_get",
+    "memory_list",
+    "memory_find_conversations",
+    "memory_find_duplicates",
+    "knowledge_read",
+    "rule_recall",
+  ].map((tool) => `${MCP_SERVER_PREFIX}${tool}`),
+);
+
+export function isMomentTool(tool: string): boolean {
+  return tool === SHELL_TOOL || tool.startsWith(MCP_SERVER_PREFIX);
+}
+
+// The event a tool call maps to, or null when this tool binds nothing:
+// shell commands match command keys; this daemon's MCP tools match their
+// canonical names (the daemon strips the decoration).
+export function momentEvent(tool: string, input: unknown): MomentEvent | null {
+  if (tool === SHELL_TOOL) {
+    const command =
+      input && typeof input === "object"
+        ? (input as { command?: unknown }).command
+        : "";
+    return command ? { kind: "command", command } : null;
+  }
+  if (tool.startsWith(MCP_SERVER_PREFIX)) {
+    return { kind: "mcp", tool: tool.slice(MCP_SERVER_PREFIX.length) };
+  }
+  return null;
+}
+
+// Everything the daemon round trip needs. setup() binds these operations
+export const TOOLS_WITH_CWD = new Set([
+  "memory_memory_remember",
+  "memory_rule_recall",
+  "memory_memory_recall",
+  "memory_tool_rule_add",
+  "memory_tool_rule_lookup",
+  "memory_tool_rule_copy",
+  "memory_rule_codify",
+]);
+
+// The tools whose session link the plugin injects, overwriting whatever
+// landed in input: every lineage-gated write (the daemon's gate resolves
+// the conversation), knowledge_read (the deferred-facts pointer), and the
+// reads whose provenance pointers the gate redacts for unanchored callers
+// — those need the conversation to decide whether pointers may be shown
+// (PRD 20261114-lineage-gated-writes). Same decoration rule as above.
+export const TOOLS_WITH_SESSION = new Set(
+  [
+    "memory_remember",
+    "memory_update",
+    "memory_forget",
+    "memory_mark_checked",
+    "persona_codify",
+    "persona_update",
+    "persona_reinforce",
+    "rule_codify",
+    "rule_forget",
+    "rule_feedback",
+    "tool_rule_add",
+    "tool_rule_remove",
+    "tool_rule_promote",
+    "tool_rule_copy",
+    "knowledge_read",
+    "memory_recall",
+    "memory_list",
+    "memory_find_conversations",
+  ].map((tool) => `${MCP_SERVER_PREFIX}${tool}`),
+);
+
+export function enqueue(queueDir: string, record: CaptureRecord): void {
+  try {
+    mkdirSync(queueDir, { recursive: true });
+    appendFileSync(
+      join(queueDir, "capture.jsonl"),
+      `${JSON.stringify(record)}\n`,
+    );
+    debug("capture.queued", {
+      kind: record.kind || record.role,
+      conversation: record.conversation_id,
+      chars: (record.text || "").length,
+    });
+  } catch (error) {
+    console.error(`[memory] capture failed: ${error}`);
+  }
+}
+
+export function requestWithTimeout(
+  url: string,
+  body: unknown,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: controller.signal,
+  }).finally(() => clearTimeout(timer));
+}
+
+// The session-start block (PRJ-176): the standing KB doc plus the opening
+// request's top-k facts, provenance-framed per the PRD's framing
+// requirements — what it is and when it was composed, the advisory
+// framing, the correction protocol, attribution on use, and the pull
+// pointer for everything the render cap left out. Facts elide head+tail
+// at the same budget and in the same shape as every other injected
+// surface, so all of them agree byte-for-byte.
+export function formatSessionOpen(data: SessionOpenData): string {
+  const parts = [
+    `Project knowledge: ${data.project} — composed ${data.doc_created_at}, folded from ${data.inputs_count} recorded row(s).`,
+    "",
+    data.doc,
+  ];
+  const facts = (data.topk || []).map((item) => {
+    const truncated = item.content.length > MAX_MEMORY_CHARACTERS;
+    const content = truncated
+      ? `${item.content.slice(0, MAX_MEMORY_CHARACTERS / 2)}${MEMORY_ELISION}${item.content.slice(
+          -MAX_MEMORY_CHARACTERS / 2,
+        )}`
+      : item.content;
+    return `- ${item.id ?? "unknown-id"} [${item.timestamp || "unknown time"}] (${
+      item.veracity || "unknown"
+    }, ${item.author_type || "unknown"}) ${content}${truncated ? " [truncated]" : ""}`;
+  });
+  if (facts.length) {
+    parts.push("", "Facts matching this request:", ...facts);
+  }
+  parts.push(
+    "",
+    "Judge relevance and ignore what does not apply; this never assigns tasks. Correct it the same way you correct any memory: write the truer fact with memory_remember (a newer fact wins at the next build) or forget the row that carried the claim. When a reply uses this material, say it came from the memory store. The standing doc and everything beyond this block: knowledge_read.",
+  );
+  return `\n\n<system-reminder>\n${parts.join("\n")}\n</system-reminder>`;
+}
+
+// One fired tool rule, informational: the daemon's framing section with
+// the note as the body — the same system-reminder frame every injected
+// block rides in.
+export function formatToolMoment(delivery: MomentDelivery): string {
+  return `\n\n<system-reminder>
+${delivery.section}
+
+- [${delivery.created_at || "unknown time"}] (${delivery.scope}${
+    delivery.project ? `: ${delivery.project}` : ""
+  }) ${delivery.note}${delivery.rule_id ? ` (rule ${delivery.rule_id})` : ""}
+</system-reminder>`;
+}
+
+// The compliance reminder (PRD-179): the daemon's framed section — heading,
+// tier text, tail — inside the same system-reminder frame as everything
+// else this plugin delivers.
+export function formatCompliance(section: string): string {
+  return `\n\n<system-reminder>\n${section}\n</system-reminder>`;
+}
+
+// Throwaway prompts never reach capture, and never reach the compliance
+// ladder's turn count: the ladder measures real work, not acknowledgements.
+export const TRIVIAL_PROMPT =
+  /^(yes|no|ok|okay|thanks|continue|go ahead|do it)\b[.!]*$/i;

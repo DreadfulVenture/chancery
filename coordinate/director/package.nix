@@ -34,6 +34,14 @@ let
       };
     }
   );
+  # The module family: every .ts module beside the entry (PRJ-582), taken
+  # as a set so the next module needs no edit here — an explicit per-file
+  # copy list was the mail-watcher package's failure mode. The entry is
+  # installed as index.ts below; the siblings it imports ride the set.
+  directorModules = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.difference (lib.fileset.fileFilter (file: file.hasExt "ts") ./.) ./tests;
+  };
 in
 
 runCommand "director"
@@ -43,9 +51,11 @@ runCommand "director"
       platforms = lib.platforms.all;
     };
   }
+
   ''
     mkdir -p "$out/agent" "$out/skills" "$out/commands"
-    install -m 0644 ${./director.ts} "$out/index.ts"
+    cp -r ${directorModules}/. "$out/"
+    mv "$out/director.ts" "$out/index.ts"
     install -m 0644 ${./agent/director.md} "$out/agent/director.md"
     install -m 0644 ${./commands/drive-project.md} "$out/commands/drive-project.md"
     install -m 0644 ${./commands/status-report.md} "$out/commands/status-report.md"

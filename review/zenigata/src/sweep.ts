@@ -74,6 +74,207 @@ export const isSessionAlreadyGone = (error: unknown): boolean => {
   return /session not found/i.test(message);
 };
 
+// One session's disposal, bounded by the step timeout: a session the
+// forge-side already disposed reads as the logged no-op, and the
+// onSessionGone hook fires either way — the composed view can change.
+async function disposeExpiredSession(
+  deps: {
+    sessions: SessionDriver;
+    logger: Logger;
+    onSessionGone?: (sessionId: string) => void;
+  },
+  sessionId: string,
+  repo: string,
+  pr: number,
+): Promise<"done" | "noop" | "failed"> {
+  const { sessions, logger, onSessionGone } = deps;
+  try {
+    await withTimeout(sessions.dispose(sessionId), SWEEP_STEP_TIMEOUT_MS);
+    logger.info(
+      `retention sweep: disposed the expired session ${sessionId} (${repo}#${pr})`,
+    );
+    onSessionGone?.(sessionId);
+    return "done";
+  } catch (error) {
+    if (isSessionAlreadyGone(error)) {
+      logger.info(
+        `retention sweep: session ${sessionId} (${repo}#${pr}) is already gone; skipping`,
+      );
+      onSessionGone?.(sessionId);
+      return "noop";
+    }
+    logger.error(
+      `retention sweep: disposing the expired session ${sessionId} (${repo}#${pr}) failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return "failed";
+  }
+}
+
+// One worktree's removal, bounded by the step timeout. An absent
+// directory is the logged no-op: a second pass over a swept record finds
+// nothing to do. The presence check also keeps the pass's count honest
+// (nothing was removed twice).
+async function removeExpiredWorktree(
+  deps: { config: Config; logger: Logger },
+  worktreeDir: string,
+  repo: string,
+  pr: number,
+): Promise<"done" | "noop" | "failed"> {
+  const { config, logger } = deps;
+  const present = await stat(worktreeDir).then(
+    () => true,
+    () => false,
+  );
+  if (!present) {
+    logger.info(
+      `retention sweep: worktree ${worktreeDir} (${repo}#${pr}) is already gone; skipping`,
+    );
+    return "noop";
+  }
+  try {
+    await withTimeout(
+      removeReviewWorktree({
+        worktreesDir: config.worktreesDir,
+        worktreeDir,
+        canonicalCloneDir: canonicalCloneDir(config.stateDir, repo),
+      }),
+      SWEEP_STEP_TIMEOUT_MS,
+    );
+    logger.info(
+      `retention sweep: removed the expired review worktree for ${repo}#${pr} (${worktreeDir})`,
+    );
+    return "done";
+  } catch (error) {
+    logger.error(
+      `retention sweep: removing the expired worktree for ${repo}#${pr} failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return "failed";
+  }
+}
+
+// One journal line's swept-work candidate, read and validated against
+// the pass's clock. Undefined: the line carries no retained work (starts,
+// refusals, window-0 records, anything written before this retention —
+// the projection and the index consume some of those lines and the sweep
+// passes all of them untouched), or it fails validation (a settle moment
+// that cannot be clocked, a record without its repo#pr), which is said
+// on its line and counted failed.
+
+// One candidate's validation: a settle moment that cannot be clocked
+// against the window, or a record without the repo#pr the log line and
+// the canonical clone need — each refused with its named line rather
+// than guessed at.
+function validateCandidate(label: string, value: unknown): string | undefined {
+  const probe = value as { finishedAt?: unknown; repo?: unknown; pr?: unknown };
+  if (
+    typeof probe.finishedAt !== "string" ||
+    Number.isNaN(Date.parse(probe.finishedAt))
+  ) {
+    // A record naming work but carrying no comparable settle moment
+    // cannot be clocked against the window; say so and leave it
+    // standing rather than guessing an age for it.
+    return "a retained-work record carries no finished stamp";
+  }
+  if (typeof probe.repo !== "string" || typeof probe.pr !== "number") {
+    // Every record the runs write for retained work names the repo#pr
+    // the log line and the canonical clone need; a line without them
+    // would be a corrupted record, not a candidate.
+    return "a retained-work record carries no repo#pr";
+  }
+  return undefined;
+}
+
+function retainedCandidate(
+  label: string,
+  value: unknown,
+  now: number,
+  config: Config,
+  summary: SweepSummary,
+):
+  | {
+      sessionId?: string;
+      worktreeDir?: string;
+      repo: string;
+      pr: number;
+    }
+  | undefined {
+  const probe = value as {
+    sessionId?: unknown;
+    worktreeDir?: unknown;
+    finishedAt?: unknown;
+    repo?: unknown;
+    pr?: unknown;
+  };
+  const sessionId =
+    typeof probe.sessionId === "string" ? probe.sessionId : undefined;
+  const worktreeDir =
+    typeof probe.worktreeDir === "string" ? probe.worktreeDir : undefined;
+  if (sessionId === undefined && worktreeDir === undefined) return undefined;
+  const refusal = validateCandidate(label, value);
+  if (refusal !== undefined) {
+    summary.failed += 1;
+    return undefined;
+  }
+  const finishedAtMs = Date.parse(probe.finishedAt as string);
+  if (now - finishedAtMs < config.retentionWindowSeconds * 1000) {
+    summary.kept += 1;
+    return undefined;
+  }
+  return {
+    sessionId,
+    worktreeDir,
+    repo: probe.repo as string,
+    pr: probe.pr as number,
+  };
+}
+
+// One candidate's disposal: the expired session first, then the
+// expired worktree, each counting into the pass's summary by its own
+// outcome. A worktree that failed removal may still stand; the next
+// pass retries it.
+async function sweepCandidate(
+  candidate: {
+    sessionId?: string;
+    worktreeDir?: string;
+    repo: string;
+    pr: number;
+  },
+  deps: {
+    config: Config;
+    sessions: SessionDriver;
+    logger: Logger;
+    onSessionGone?: (sessionId: string) => void;
+  },
+  summary: SweepSummary,
+): Promise<void> {
+  if (candidate.sessionId !== undefined) {
+    const step = await disposeExpiredSession(
+      deps,
+      candidate.sessionId,
+      candidate.repo,
+      candidate.pr,
+    );
+    if (step === "done") summary.disposed += 1;
+    else if (step === "noop") summary.noops += 1;
+    else summary.failed += 1;
+  }
+  if (candidate.worktreeDir !== undefined) {
+    const step = await removeExpiredWorktree(
+      deps,
+      candidate.worktreeDir,
+      candidate.repo,
+      candidate.pr,
+    );
+    if (step === "done") summary.removed += 1;
+    else if (step === "noop") summary.noops += 1;
+    else summary.failed += 1;
+  }
+}
+
 export function createSweeper(deps: {
   config: Config;
   sessions: SessionDriver;
@@ -88,78 +289,7 @@ export function createSweeper(deps: {
    */
   onSessionGone?: (sessionId: string) => void;
 }): Sweeper {
-  const { config, sessions, logger, clock, onSessionGone } = deps;
-
-  const disposeSession = async (
-    sessionId: string,
-    repo: string,
-    pr: number,
-  ): Promise<"done" | "noop" | "failed"> => {
-    try {
-      await withTimeout(sessions.dispose(sessionId), SWEEP_STEP_TIMEOUT_MS);
-      logger.info(
-        `retention sweep: disposed the expired session ${sessionId} (${repo}#${pr})`,
-      );
-      onSessionGone?.(sessionId);
-      return "done";
-    } catch (error) {
-      if (isSessionAlreadyGone(error)) {
-        logger.info(
-          `retention sweep: session ${sessionId} (${repo}#${pr}) is already gone; skipping`,
-        );
-        onSessionGone?.(sessionId);
-        return "noop";
-      }
-      logger.error(
-        `retention sweep: disposing the expired session ${sessionId} (${repo}#${pr}) failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return "failed";
-    }
-  };
-
-  const removeWorktree = async (
-    worktreeDir: string,
-    repo: string,
-    pr: number,
-  ): Promise<"done" | "noop" | "failed"> => {
-    // An absent directory is the logged no-op: a second pass over a
-    // swept record finds nothing to do. The presence check also keeps
-    // the pass's count honest (nothing was removed twice).
-    const present = await stat(worktreeDir).then(
-      () => true,
-      () => false,
-    );
-    if (!present) {
-      logger.info(
-        `retention sweep: worktree ${worktreeDir} (${repo}#${pr}) is already gone; skipping`,
-      );
-      return "noop";
-    }
-    try {
-      await withTimeout(
-        removeReviewWorktree({
-          worktreesDir: config.worktreesDir,
-          worktreeDir,
-          canonicalCloneDir: canonicalCloneDir(config.stateDir, repo),
-        }),
-        SWEEP_STEP_TIMEOUT_MS,
-      );
-      logger.info(
-        `retention sweep: removed the expired review worktree for ${repo}#${pr} (${worktreeDir})`,
-      );
-      return "done";
-    } catch (error) {
-      logger.error(
-        `retention sweep: removing the expired worktree for ${repo}#${pr} failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return "failed";
-    }
-  };
-
+  const { config, logger, clock } = deps;
   return {
     async sweepOnce(lines?: JournalLine[]): Promise<SweepSummary> {
       const summary: SweepSummary = {
@@ -173,76 +303,9 @@ export function createSweeper(deps: {
         lines ?? (await walkJournal(journalPath(config.stateDir), logger));
       const now = clock.now();
       for (const { label, value } of walked) {
-        const probe = value as {
-          type?: unknown;
-          repo?: unknown;
-          pr?: unknown;
-          sessionId?: unknown;
-          worktreeDir?: unknown;
-          finishedAt?: unknown;
-        };
-        const sessionId =
-          typeof probe.sessionId === "string" ? probe.sessionId : undefined;
-        const worktreeDir =
-          typeof probe.worktreeDir === "string" ? probe.worktreeDir : undefined;
-        if (sessionId === undefined && worktreeDir === undefined) {
-          // Starts, refusals, window-0 records, and anything written
-          // before this retention carried no work past the run; the
-          // projection and the index consume some of those lines and
-          // the sweep passes all of them untouched.
-          continue;
-        }
-        const finishedAtMs =
-          typeof probe.finishedAt === "string"
-            ? Date.parse(probe.finishedAt)
-            : Number.NaN;
-        if (Number.isNaN(finishedAtMs)) {
-          // A record naming work but carrying no comparable settle
-          // moment cannot be clocked against the window; say so and
-          // leave it standing rather than guessing an age for it.
-          logger.error(
-            `${label} skipped: a retained-work record carries no finished stamp`,
-          );
-          summary.failed += 1;
-          continue;
-        }
-        if (typeof probe.repo !== "string" || typeof probe.pr !== "number") {
-          // Every record the runs write for retained work names the
-          // repo#pr the log line and the canonical clone need; a line
-          // without them would be a corrupted record, not a candidate.
-          logger.error(
-            `${label} skipped: a retained-work record carries no repo#pr`,
-          );
-          summary.failed += 1;
-          continue;
-        }
-        const repo = probe.repo as string;
-        const pr = probe.pr as number;
-        if (now - finishedAtMs < config.retentionWindowSeconds * 1000) {
-          summary.kept += 1;
-          continue;
-        }
-        if (sessionId !== undefined) {
-          const step = await disposeSession(sessionId, repo, pr);
-          if (step === "done") {
-            summary.disposed += 1;
-          } else if (step === "noop") {
-            summary.noops += 1;
-          } else {
-            summary.failed += 1;
-          }
-        }
-        if (worktreeDir !== undefined) {
-          const step = await removeWorktree(worktreeDir, repo, pr);
-          if (step === "done") {
-            summary.removed += 1;
-          } else if (step === "noop") {
-            summary.noops += 1;
-          } else {
-            // The directory may still stand; the next pass retries it.
-            summary.failed += 1;
-          }
-        }
+        const candidate = retainedCandidate(label, value, now, config, summary);
+        if (candidate === undefined) continue;
+        await sweepCandidate(candidate, deps, summary);
       }
       return summary;
     },

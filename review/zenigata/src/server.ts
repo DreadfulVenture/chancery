@@ -28,8 +28,15 @@ import {
 import { LogRing } from "./log-ring.js";
 import { Metrics } from "./metrics.js";
 import { loadPersona } from "./persona.js";
-import { indexFromJournal, journalPath, walkJournal } from "./journal.js";
+import {
+  indexFromJournal,
+  journalPath,
+  walkJournal,
+  type JournalLine,
+} from "./journal.js";
 import { createStatusSource, LiveSessions } from "./status.js";
+import type { ReviewIndex } from "./journal.js";
+import type { Sweeper } from "./sweep.js";
 import { StatusDb, statusDbPath } from "./status-db.js";
 import {
   SWEEP_INTERVAL_MS,
@@ -99,38 +106,165 @@ export async function startServer(
   config: Config,
   deps: ServerDeps,
 ): Promise<ServerHandle> {
-  // One write path, two sinks (PRJ-461): every narration line the bot
-  // logs goes to the console sink (stdout/stderr, journald's source) and
-  // into the ring, redacted at capture, for the human page's log tail.
+  // One write path, two sinks (PRJ-461): every narration line the bot logs
+  // goes to the console sink and the ring, redacted at capture.
   const logRing = deps.logRing ?? new LogRing();
   const logger = narratingLogger(logRing, deps.logger ?? consoleLogger);
-  /** Process start; the status surface's uptime anchors on this moment. */
   const startedAtMs = systemClock.now();
+  const boot = await serverBoot(config, deps, logRing, logger);
 
+  const server = new IntakeServer({
+    config,
+    pipeline: boot.pipeline,
+    surface: boot.surface,
+    logger,
+  });
+
+  const port = await server.listen(config.listenPort);
+  boot.surface.assignStatus(
+    statusSource(config, logger, {
+      port,
+      startedAtMs,
+      boot,
+      pipeline: boot.pipeline,
+    }),
+  );
+  // One boot pass settles before the handle is handed out: pre-restart
+  // work is retired (or kept, inside the window) before the first intake
+  // arrives. The hourly pass re-scans the journal; the timer rides the
+  // server's lifetime and stops with close().
+  await boot.bootSweep;
+  const sweepTimer = startSweepTimer(boot.sweeper, config, logger);
+
+  logger.info(
+    `intake listening on port ${port} (state dir ${config.stateDir})`,
+  );
+
+  return {
+    server: server.http,
+    port,
+    awaitSettled: (eventId) => boot.pipeline.awaitSettled(eventId),
+    sweep: () => boot.sweeper.sweepOnce(),
+    close: serverClose(server, sweepTimer, boot.statusDb),
+  };
+}
+
+// The server's boot composition: the directories and persona, the boot
+// journal walk feeding the posted-comment index and the projection's
+// backfill, the pipeline and its status surface, and the retention
+// sweeper with the boot pass on this boot's own walk.
+
+// The status source bound to the server's real pieces: the composed
+// view's inputs (the live sessions, the projection, the boot walk, the
+// accepted-event gate) and the uptime anchors.
+function serverClose(
+  server: IntakeServer,
+  sweepTimer: NodeJS.Timeout,
+  statusDb: StatusDb,
+): () => Promise<void> {
+  return async () => {
+    clearInterval(sweepTimer);
+    try {
+      await server.close();
+    } finally {
+      // The projection's file handle goes with the server, even on a
+      // failed server close: reads and writes after this log instead of
+      // touching a closed database.
+      statusDb.close();
+    }
+  };
+}
+
+function statusSource(
+  config: Config,
+  logger: Logger,
+  io: {
+    port: number;
+    startedAtMs: number;
+    boot: {
+      pipeline: EventPipeline;
+      liveSessions: LiveSessions;
+      statusDb: StatusDb;
+      bootLines: JournalLine[];
+    };
+    pipeline: EventPipeline;
+  },
+) {
+  return createStatusSource({
+    config,
+    clock: systemClock,
+    logger,
+    port: io.port,
+    startedAtMs: io.startedAtMs,
+    live: io.boot.liveSessions,
+    acceptedThisBoot: (eventId) => io.pipeline.accepted(eventId),
+    statusDb: io.boot.statusDb,
+    bootLines: io.boot.bootLines,
+  });
+}
+
+async function serverBoot(
+  config: Config,
+  deps: ServerDeps,
+  logRing: LogRing,
+  logger: Logger,
+): Promise<{
+  pipeline: EventPipeline;
+  surface: SurfaceRoute;
+  liveSessions: LiveSessions;
+  statusDb: StatusDb;
+  bootLines: JournalLine[];
+  sweeper: Sweeper;
+  bootSweep: Promise<SweepSummary>;
+}> {
   await mkdir(config.stateDir, { recursive: true });
   await mkdir(config.worktreesDir, { recursive: true });
-  const persona = await loadPersona(config);
   // One walk feeds both consumers of the boot journal: the posted-comment
   // index and the status surface's dropped-start view.
   const bootLines = await walkJournal(journalPath(config.stateDir), logger);
   const index = indexFromJournal(bootLines, logger);
-
-  // The status projection opens before the server can accept an event, so
-  // every write-through site finds it ready. An empty projection (a
-  // missing or fresh status.db) syncs from the boot walk once; afterwards
-  // the write-through keeps it current and the journal is audit only.
-  const statusDb = new StatusDb({
-    path: statusDbPath(config.stateDir),
+  const statusDb = bootProjection(config, logger, bootLines);
+  const runtime = await runtimeAssembly(
+    config,
+    deps,
+    logRing,
     logger,
-    clock: systemClock,
-  });
-  const backfilled = statusDb.backfill(bootLines);
-  if (backfilled > 0) {
-    logger.info(
-      `the status db was empty; the boot backfill landed ${backfilled} rows from the journal`,
-    );
-  }
+    index,
+    statusDb,
+  );
+  const { pipeline, surface, liveSessions } = runtime;
+  const sweeper = retentionSweeper(config, deps, logger, surface);
+  return {
+    pipeline,
+    surface,
+    liveSessions,
+    statusDb,
+    bootLines,
+    sweeper,
+    bootSweep: bootSweepOnce(sweeper, bootLines, logger),
+  };
+}
 
+// The status projection, opened before the server can accept an event so
+// every write-through site finds it ready. An empty projection (a missing
+// or fresh status.db) syncs from the boot walk once; afterwards the
+// write-through keeps it current and the journal is audit only.
+
+// The runtime assembly: the pipeline over the boot ctx, the status
+// surface route, and the live-session tracker.
+async function runtimeAssembly(
+  config: Config,
+  deps: ServerDeps,
+  logRing: LogRing,
+  logger: Logger,
+  index: ReviewIndex,
+  statusDb: StatusDb,
+): Promise<{
+  pipeline: EventPipeline;
+  surface: SurfaceRoute;
+  liveSessions: LiveSessions;
+}> {
+  const persona = await loadPersona(config);
   const metrics = new Metrics();
   const liveSessions = new LiveSessions(systemClock);
   const ctx: Ctx = {
@@ -146,46 +280,79 @@ export async function startServer(
     tracker: liveSessions,
     statusDb,
   };
-
-  const pipeline = new EventPipeline(
-    ctx,
+  return {
+    pipeline: new EventPipeline(
+      ctx,
+      liveSessions,
+      logger,
+      deps.runReview,
+      deps.runReply,
+    ),
+    surface: new SurfaceRoute({
+      statusDb,
+      live: liveSessions,
+      sessions: deps.sessions,
+      metrics,
+      logRing,
+      forgeUrl: config.forgeUrl,
+      adapterUrl: config.adapterUrl,
+    }),
     liveSessions,
-    logger,
-    deps.runReview,
-    deps.runReply,
-  );
+  };
+}
 
-  const surface = new SurfaceRoute({
-    statusDb,
-    live: liveSessions,
-    sessions: deps.sessions,
-    metrics,
-    logRing,
-    forgeUrl: config.forgeUrl,
-    adapterUrl: config.adapterUrl,
-  });
-
-  // The retention sweeper (PRJ-382): retired work, its window compare on
-  // the injected-or-system clock. The boot pass reuses this boot's walk —
-  // the walked lines are the pre-restart candidates — and the hourly
-  // timer re-scans the file.
-  const sweeper = createSweeper({
+// The retention sweeper (PRJ-382): retired work, its window compare on
+// the injected-or-system clock. The boot pass reuses this boot's walk —
+// the walked lines are the pre-restart candidates — and the hourly timer
+// re-scans the file. The transcript cache's invalidation hand: the sweep
+// reporting a session gone is the one moment the composed view can
+// change, so the entry drops and the next page view re-reads (the gone
+// note lands instead of a stale transcript).
+function retentionSweeper(
+  config: Config,
+  deps: ServerDeps,
+  logger: Logger,
+  surface: SurfaceRoute,
+): Sweeper {
+  return createSweeper({
     config,
     sessions: deps.sessions,
     logger,
     clock: deps.sweepClock ?? systemClock,
-    // The transcript cache's invalidation hand: the sweep reporting a
-    // session gone is the one moment the composed view can change, so
-    // the entry drops and the next page view re-reads (the gone note
-    // lands instead of a stale transcript).
     onSessionGone: (sessionId) => {
       surface.invalidateTranscript(sessionId);
     },
   });
-  const bootSweep = sweeper.sweepOnce(bootLines).catch((error) => {
-    // The per-record work above never throws; only the walk can. The
-    // empty summary keeps the boot's await trivially settled and the
-    // hourly pass retries the whole file.
+}
+
+function bootProjection(
+  config: Config,
+  logger: Logger,
+  bootLines: JournalLine[],
+): StatusDb {
+  const statusDb = new StatusDb({
+    path: statusDbPath(config.stateDir),
+    logger,
+    clock: systemClock,
+  });
+  const backfilled = statusDb.backfill(bootLines);
+  if (backfilled > 0) {
+    logger.info(
+      `the status db was empty; the boot backfill landed ${backfilled} rows from the journal`,
+    );
+  }
+  return statusDb;
+}
+
+// The boot retention pass: the per-record work above never throws; only
+// the walk can. The empty summary keeps the boot's await trivially
+// settled and the hourly pass retries the whole file.
+async function bootSweepOnce(
+  sweeper: Sweeper,
+  bootLines: JournalLine[],
+  logger: Logger,
+): Promise<SweepSummary> {
+  return sweeper.sweepOnce(bootLines).catch((error) => {
     logger.error(
       `the boot retention sweep failed: ${
         error instanceof Error ? error.message : String(error)
@@ -200,28 +367,16 @@ export async function startServer(
     };
     return empty;
   });
+}
 
-  const server = new IntakeServer({ config, pipeline, surface, logger });
-
-  const port = await server.listen(config.listenPort);
-  const status = createStatusSource({
-    config,
-    clock: systemClock,
-    logger,
-    port,
-    startedAtMs,
-    live: liveSessions,
-    acceptedThisBoot: (eventId) => pipeline.accepted(eventId),
-    statusDb,
-    bootLines,
-  });
-  surface.assignStatus(status);
-  // One boot pass settles before the handle is handed out: pre-restart
-  // work is retired (or kept, inside the window) before the first intake
-  // arrives. The hourly pass re-scans the journal; the timer rides the
-  // server's lifetime and stops with close().
-  await bootSweep;
-  const sweepTimer = setInterval(() => {
+// The hourly sweep timer: a pass with retirement narrates the counts; a
+// failure is said and the timer rides the server's lifetime.
+function startSweepTimer(
+  sweeper: Sweeper,
+  _config: Config,
+  logger: Logger,
+): NodeJS.Timeout {
+  const timer = setInterval(() => {
     void sweeper
       .sweepOnce()
       .then((summary) => {
@@ -239,26 +394,6 @@ export async function startServer(
         );
       });
   }, SWEEP_INTERVAL_MS);
-  sweepTimer.unref();
-  logger.info(
-    `intake listening on port ${port} (state dir ${config.stateDir})`,
-  );
-
-  return {
-    server: server.http,
-    port,
-    awaitSettled: (eventId) => pipeline.awaitSettled(eventId),
-    sweep: () => sweeper.sweepOnce(),
-    close: async () => {
-      clearInterval(sweepTimer);
-      try {
-        await server.close();
-      } finally {
-        // The projection's file handle goes with the server, even on a
-        // failed server close: reads and writes after this log instead of
-        // touching a closed database.
-        statusDb.close();
-      }
-    },
-  };
+  timer.unref();
+  return timer;
 }

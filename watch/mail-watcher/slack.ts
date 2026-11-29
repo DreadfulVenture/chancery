@@ -192,62 +192,84 @@ export const readConfig = (watcherOptions: unknown): SlackConfig | null => {
 // the callers' discipline holds: a poll read's pass skips, a prepare
 // read leaves its marker unspent, and the next pass re-reads.
 export function slackClient(source: { token: string; url: string }) {
-  const request = async (
-    method: string,
-    params: Record<string, string | number | undefined>,
-  ): Promise<unknown> => {
-    const route = new URL(`${source.url}/${method}`);
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined) route.searchParams.set(key, String(value));
-    }
-    let response: Response;
-    try {
-      response = await fetch(route, {
-        headers: { Authorization: `Bearer ${source.token}` },
-        signal: AbortSignal.timeout(SLACK_API_TIMEOUT_MS),
-      });
-    } catch (error) {
-      throw new Error(`GET /${method} → ${(error as Error)?.message ?? error}`);
-    }
-    if (response.status === 429) {
-      const retryAfter = Number(response.headers.get("retry-after"));
-      const waitMs =
-        Number.isFinite(retryAfter) && retryAfter > 0
-          ? retryAfter * 1000
-          : SLACK_RATE_LIMIT_FALLBACK_MS;
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-      try {
-        response = await fetch(route, {
-          headers: { Authorization: `Bearer ${source.token}` },
-          signal: AbortSignal.timeout(SLACK_API_TIMEOUT_MS),
-        });
-      } catch (error) {
-        throw new Error(
-          `GET /${method} → ${(error as Error)?.message ?? error}`,
-        );
-      }
-    }
-    const text = await response.text().catch(() => "");
-    if (!response.ok) {
-      throw new Error(`GET /${method} → HTTP ${response.status}`);
-    }
-    let answer: unknown;
-    try {
-      answer = JSON.parse(text);
-    } catch {
-      throw new Error(`GET /${method} → an unparseable JSON answer`);
-    }
-    if (isRecord(answer) && answer.ok === false) {
-      const why =
-        typeof answer.error === "string" && answer.error
-          ? answer.error
-          : "not ok";
-      throw new Error(`GET /${method} → the api said ${why}`);
-    }
-    return answer;
+  return {
+    get: (
+      method: string,
+      params: Record<string, string | number | undefined>,
+    ) => slackRequest(source, method, params),
   };
-  return { get: request };
 }
+
+// One api read: the wire's shape and the error discipline, with the
+// 429 backoff the retry rides (a flat minute when the header is absent
+// — the github source's fallback shape). A second 429 throws, and the
+// callers' discipline holds: a poll read's pass skips, a prepare read
+// leaves its marker unspent, and the next pass re-reads.
+const slackRequest = async (
+  source: { token: string; url: string },
+  method: string,
+  params: Record<string, string | number | undefined>,
+): Promise<unknown> => {
+  const route = new URL(`${source.url}/${method}`);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) route.searchParams.set(key, String(value));
+  }
+  const answer = await slackFetch(source, route, method);
+  const text = await answer.text().catch(() => "");
+  if (!answer.ok) {
+    throw new Error(`GET /${method} → HTTP ${answer.status}`);
+  }
+  return slackAnswer(text, method);
+};
+
+// The answer's envelope: the parsed JSON, and the api's own ok:false
+// word thrown named (the callers' discipline holds).
+const slackAnswer = (text: string, method: string): unknown => {
+  let answer: unknown;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    throw new Error(`GET /${method} → an unparseable JSON answer`);
+  }
+  if (isRecord(answer) && answer.ok === false) {
+    const why =
+      typeof answer.error === "string" && answer.error
+        ? answer.error
+        : "not ok";
+    throw new Error(`GET /${method} → the api said ${why}`);
+  }
+  return answer;
+};
+const slackFetch = async (
+  source: { token: string; url: string },
+  route: URL,
+  method: string,
+): Promise<Response> => {
+  let response: Response;
+  try {
+    response = await fetch(route, {
+      headers: { Authorization: `Bearer ${source.token}` },
+      signal: AbortSignal.timeout(SLACK_API_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`GET /${method} → ${(error as Error)?.message ?? error}`);
+  }
+  if (response.status !== 429) return response;
+  const retryAfter = Number(response.headers.get("retry-after"));
+  const waitMs =
+    Number.isFinite(retryAfter) && retryAfter > 0
+      ? retryAfter * 1000
+      : SLACK_RATE_LIMIT_FALLBACK_MS;
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  try {
+    return await fetch(route, {
+      headers: { Authorization: `Bearer ${source.token}` },
+      signal: AbortSignal.timeout(SLACK_API_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`GET /${method} → ${(error as Error)?.message ?? error}`);
+  }
+};
 
 // The reads the source polls with, over the client (the forge source's
 // injected-reads shape): the channel's history page and the user
@@ -638,10 +660,23 @@ export class SlackSource extends WatchSource {
         baseline: true,
       }));
     }
-    // The storm trade, said when it changes: a full page claiming more
-    // leaves its tail unserved, and once the served messages mark, the
-    // floor jumps past them. The loss is named, never silent; deeper
-    // paging is a later slice.
+    this.noteStorm(page, channel);
+    const fresh = classifyMessages(page.rows, floorMs, cursor.delivered);
+    const wakes: WatchEvent[] = [];
+    for (const row of fresh) {
+      wakes.push(messageEventOf(row, await this.senderNameOf(row, pass.memo)));
+    }
+    return wakes;
+  }
+
+  // The storm trade, said when it changes: a full page claiming more
+  // leaves its tail unserved, and once the served messages mark, the
+  // floor jumps past them. The loss is named, never silent; deeper
+  // paging is a later slice.
+  private noteStorm(
+    page: { more: boolean; served: number },
+    channel: string,
+  ): void {
     if (page.more && page.served >= SLACK_HISTORY_LIMIT) {
       this.noteWhy(
         channel,
@@ -650,12 +685,6 @@ export class SlackSource extends WatchSource {
     } else {
       this.noteWhy(channel, "");
     }
-    const fresh = classifyMessages(page.rows, floorMs, cursor.delivered);
-    const wakes: WatchEvent[] = [];
-    for (const row of fresh) {
-      wakes.push(messageEventOf(row, await this.senderNameOf(row, pass.memo)));
-    }
-    return wakes;
   }
 
   // The message body: one bounded history read around the ts, before the

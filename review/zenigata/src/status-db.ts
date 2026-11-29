@@ -218,6 +218,22 @@ interface RunInsert {
   sessionId: string | null;
 }
 
+// The failed-drafts cell (PRJ-423): the raw failing outputs ride a failed
+// row only — the render's scope exactly, so a record without a failure
+// (or with none carried) stores nothing the page would never read.
+function failedDraftsCell(data: {
+  outcome: unknown;
+  failure?: unknown;
+  failedDrafts?: unknown[];
+}): string | null {
+  return data.outcome === "failed" &&
+    data.failure !== undefined &&
+    data.failedDrafts !== undefined &&
+    data.failedDrafts.length > 0
+    ? JSON.stringify(data.failedDrafts)
+    : null;
+}
+
 export class StatusDb {
   private drz: NodeSQLiteDatabase | null;
   /** The database file behind the drizzle wrapper; closed in `close`. */
@@ -339,141 +355,13 @@ export class StatusDb {
     try {
       const probe = value as { type?: unknown };
       if (probe?.type === "review-start") {
-        const start = ZProjectionStart.safeParse(value);
-        if (!start.success) {
-          const issue = start.error.issues[0];
-          const reason = `review start record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`;
-          this.log(`${label} skipped: ${reason}`);
-          return reason;
-        }
-        // A start row settled by an earlier terminal record stays put: a
-        // replayed (or out-of-order) start record is old news, and only
-        // the live unsettled state takes the fresh `queued` row.
-        this.upsert({
-          eventId: start.data.eventId,
-          repo: start.data.repo,
-          pr: start.data.pr,
-          commentId: start.data.commentId ?? null,
-          eventKind: start.data.eventKind,
-          kind: "review",
-          state: "running",
-          verdict: null,
-          outcome: null,
-          startedAt: start.data.ts,
-          finishedAt: null,
-          lastStage: "queued",
-          stages: null,
-          failureStage: null,
-          failureMessage: null,
-          failedDrafts: null,
-          sessionId: null,
-        });
-        return null;
+        return this.applyStart(value, label);
       }
       if (probe?.type === "review") {
-        const record = ZProjectionReview.safeParse(value);
-        if (!record.success) {
-          const issue = record.error.issues[0];
-          const reason = `review record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`;
-          this.log(`${label} skipped: ${reason}`);
-          return reason;
-        }
-        const data = record.data;
-        const phases = data.phases ?? [];
-        const failure = data.failure;
-        // PRJ-423: a failed run's failed drafts ride the row so the human
-        // page can render why the run failed. The scope mirrors the
-        // render exactly — the failure cell draws the drafts only under
-        // a non-undefined failure, so a failed record without one stores
-        // nothing the page would never read; every failed record the
-        // composition sites write carries a failure, so the condition is
-        // defensive alignment. A record whose run eventually posted or
-        // aborted carries its failed attempts journal-only, and a later
-        // settlement overwrites the drafts away with its own outcome.
-        // The drafts store exactly as the journal carried them — the cap
-        // and its marker untouched, no redaction: the composition sites
-        // journal model output raw, and the page renders it escaped.
-        // Un-redacted storage is an invariant of the listen surface:
-        // server.ts binds 127.0.0.1 only, so the drafts are no more
-        // exposed than the journal, which carries them raw for the same
-        // reason — the diagnosis. If the binding ever leaves loopback,
-        // redaction comes with it.
-        const failedDrafts =
-          data.outcome === "failed" &&
-          data.failure !== undefined &&
-          data.failedDrafts !== undefined &&
-          data.failedDrafts.length > 0
-            ? JSON.stringify(data.failedDrafts)
-            : null;
-        // With the event's identity the record settles the event's own
-        // row; without one (records predating identities) the run's own
-        // review id keys a row of its own.
-        this.upsert({
-          eventId: data.eventId ?? `run:${data.reviewId}`,
-          repo: data.repo,
-          pr: data.pr,
-          commentId: data.commentId ?? null,
-          eventKind: "review_requested",
-          kind: "review",
-          state: data.outcome === "failed" ? "failed" : "done",
-          verdict: data.verdict ?? null,
-          outcome: data.outcome,
-          startedAt: data.ts,
-          // The record's `ts` is the run's start stamp; its real finish
-          // stamp rides `finishedAt` (retention-window records). The
-          // fallback stamps the start over itself, honest for the
-          // pre-retention records that carry no finish stamp.
-          finishedAt: data.finishedAt ?? data.ts,
-          lastStage: failure?.stage ?? phases.at(-1)?.phase ?? "queued",
-          stages: JSON.stringify(phases),
-          failureStage: failure?.stage ?? null,
-          // The journal redacts at its composition sites; the projection
-          // redacts again so the surface can never store a secret an
-          // older record slipped through.
-          failureMessage:
-            failure === undefined ? null : redactSecrets(failure.message),
-          failedDrafts,
-          // The retained session the sweep will retire; null for the
-          // window-0 records and runs that died before creating a
-          // session. Reply rows never surface in the runs window, so
-          // their records' session id stays journal-only.
-          sessionId: data.sessionId ?? null,
-        });
-        return null;
+        return this.applyReview(value, label);
       }
       if (probe?.type === "reply") {
-        const reply = ZProjectionReply.safeParse(value);
-        if (!reply.success) {
-          const issue = reply.error.issues[0];
-          const reason = `reply record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`;
-          this.log(`${label} skipped: ${reason}`);
-          return reason;
-        }
-        const data = reply.data;
-        const failure = data.failure;
-        // Replies carry no event identity; the record's own shape composes
-        // the stable key an identical replay lands on.
-        this.upsert({
-          eventId: `reply:${data.ts}|${data.repo}#${data.pr}|${data.inReplyTo ?? data.author ?? ""}`,
-          repo: data.repo,
-          pr: data.pr,
-          commentId: null,
-          eventKind: "reply",
-          kind: "reply",
-          state: data.outcome === "failed" ? "failed" : "done",
-          verdict: null,
-          outcome: data.outcome,
-          startedAt: data.ts,
-          finishedAt: data.ts,
-          lastStage: failure?.stage ?? "reply",
-          stages: null,
-          failureStage: failure?.stage ?? null,
-          failureMessage:
-            failure === undefined ? null : redactSecrets(failure.message),
-          failedDrafts: null,
-          sessionId: null,
-        });
-        return null;
+        return this.applyReply(value, label);
       }
       // Any other journal line is legitimate audit text this projection
       // does not consume; not a corruption signal, and not a skip the
@@ -485,6 +373,139 @@ export class StatusDb {
       this.log(`${label}: the status db write failed: ${reason}`);
       return reason;
     }
+  }
+
+  // The start row: settled by an earlier terminal record it stays put —
+  // a replayed (or out-of-order) start record is old news, and only the
+  // live unsettled state takes the fresh `queued` row.
+  private applyStart(value: unknown, label: string): string | null {
+    const start = ZProjectionStart.safeParse(value);
+    if (!start.success) {
+      const issue = start.error.issues[0];
+      const reason = `review start record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`;
+      this.log(`${label} skipped: ${reason}`);
+      return reason;
+    }
+    this.upsert({
+      eventId: start.data.eventId,
+      repo: start.data.repo,
+      pr: start.data.pr,
+      commentId: start.data.commentId ?? null,
+      eventKind: start.data.eventKind,
+      kind: "review",
+      state: "running",
+      verdict: null,
+      outcome: null,
+      startedAt: start.data.ts,
+      finishedAt: null,
+      lastStage: "queued",
+      stages: null,
+      failureStage: null,
+      failureMessage: null,
+      failedDrafts: null,
+      sessionId: null,
+    });
+    return null;
+  }
+
+  // The review record: the run's landed shape. PRJ-423: a failed run's
+  // failed drafts ride the row so the human page can render why the run
+  // failed. The scope mirrors the render exactly — the failure cell draws
+  // the drafts only under a non-undefined failure, so a failed record
+  // without one stores nothing the page would never read; every failed
+  // record the composition sites write carries a failure, so the
+  // condition is defensive alignment. A record whose run eventually
+  // posted or aborted carries its failed attempts journal-only, and a
+  // later settlement overwrites the drafts away with its own outcome.
+  // The drafts store exactly as the journal carried them — the cap and
+  // its marker untouched, no redaction: the composition sites journal
+  // model output raw, and the page renders it escaped. Un-redacted
+  // storage is an invariant of the listen surface: server.ts binds
+  // 127.0.0.1 only, so the drafts are no more exposed than the journal,
+  // which carries them raw for the same reason — the diagnosis. If the
+  // binding ever leaves loopback, redaction comes with it.
+  private applyReview(value: unknown, label: string): string | null {
+    const record = ZProjectionReview.safeParse(value);
+    if (!record.success) {
+      const issue = record.error.issues[0];
+      const reason = `review record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`;
+      this.log(`${label} skipped: ${reason}`);
+      return reason;
+    }
+    const data = record.data;
+    const phases = data.phases ?? [];
+    const failure = data.failure;
+    const failedDrafts = failedDraftsCell(data);
+    // With the event's identity the record settles the event's own row;
+    // without one (records predating identities) the run's own review id
+    // keys a row of its own.
+    this.upsert({
+      eventId: data.eventId ?? `run:${data.reviewId}`,
+      repo: data.repo,
+      pr: data.pr,
+      commentId: data.commentId ?? null,
+      eventKind: "review_requested",
+      kind: "review",
+      state: data.outcome === "failed" ? "failed" : "done",
+      verdict: data.verdict ?? null,
+      outcome: data.outcome,
+      startedAt: data.ts,
+      // The record's `ts` is the run's start stamp; its real finish stamp
+      // rides `finishedAt` (retention-window records). The fallback
+      // stamps the start over itself, honest for the pre-retention
+      // records that carry no finish stamp.
+      finishedAt: data.finishedAt ?? data.ts,
+      lastStage: failure?.stage ?? phases.at(-1)?.phase ?? "queued",
+      stages: JSON.stringify(phases),
+      failureStage: failure?.stage ?? null,
+      // The journal redacts at its composition sites; the projection
+      // redacts again so the surface can never store a secret an older
+      // record slipped through.
+      failureMessage:
+        failure === undefined ? null : redactSecrets(failure.message),
+      failedDrafts,
+      // The retained session the sweep will retire; null for the window-0
+      // records and runs that died before creating a session. Reply rows
+      // never surface in the runs window, so their records' session id
+      // stays journal-only.
+      sessionId: data.sessionId ?? null,
+    });
+    return null;
+  }
+
+  // The reply record: no event identity, so the record's own shape
+  // composes the stable key an identical replay lands on.
+  private applyReply(value: unknown, label: string): string | null {
+    const reply = ZProjectionReply.safeParse(value);
+    if (!reply.success) {
+      const issue = reply.error.issues[0];
+      const reason = `reply record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`;
+      this.log(`${label} skipped: ${reason}`);
+      return reason;
+    }
+    const data = reply.data;
+    const failure = data.failure;
+    this.upsert({
+      eventId: `reply:${data.ts}|${data.repo}#${data.pr}|${data.inReplyTo ?? data.author ?? ""}`,
+      repo: data.repo,
+      pr: data.pr,
+      commentId: null,
+      eventKind: "reply",
+      kind: "reply",
+      state: data.outcome === "failed" ? "failed" : "done",
+      verdict: null,
+      outcome: data.outcome,
+      startedAt: data.ts,
+      finishedAt: data.ts,
+      lastStage: failure?.stage ?? "reply",
+      stages: null,
+      failureStage: failure?.stage ?? null,
+      failureMessage:
+        failure === undefined ? null : redactSecrets(failure.message),
+      failedDrafts: null,
+      sessionId: null,
+    });
+    return null;
   }
 
   /**

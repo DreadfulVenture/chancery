@@ -307,11 +307,10 @@ export function createStatusSource(deps: {
   statusDb: StatusDb;
   bootLines: JournalLine[];
 }): StatusSource {
-  const { config, clock, logger, port, startedAtMs, live, statusDb } = deps;
-  const boot = classify(deps.bootLines, logger);
   // Starts the boot walk already settled are permanent runs, never
   // restart-dropped ones: they drop out of the dropped-start view now,
   // and only unresolved starts carry its memory forward.
+  const boot = classify(deps.bootLines, deps.logger);
   for (const eventId of boot.terminal) {
     boot.starts.delete(eventId);
   }
@@ -322,36 +321,55 @@ export function createStatusSource(deps: {
   // at its intake (a re-delivered old start is running again), whether
   // or not it settled yet.
   const droppedCandidates = [...boot.starts.values()];
-
-  const snapshot = async (): Promise<StatusData> => {
-    const dropped = droppedCandidates.filter(
-      (start) => !deps.acceptedThisBoot(start.eventId),
-    );
-    return {
-      uptime: {
-        startedAt: new Date(startedAtMs).toISOString(),
-        uptimeSeconds: Math.max(
-          0,
-          Math.floor((clock.now() - startedAtMs) / 1000),
-        ),
-        listenPort: port,
-        adapterUrl: redactSecrets(config.adapterUrl),
-      },
-      sessions: [...live.views()],
-      droppedStarts: { count: dropped.length, starts: dropped },
-      runs: statusDb.recentRuns(),
-      config: {
-        listenPort: config.listenPort,
-        allowedLogins: config.allowedLogins.length,
-        allowedRepos: config.allowedRepos.length,
-        retryPolicy: config.retryPolicy,
-        reviewTimeoutSeconds: config.reviewTimeoutSeconds,
-        turnPollSeconds: config.turnPollSeconds,
-        turnBudgetSeconds: config.turnBudgetSeconds,
-        agent: config.agent,
-      },
-    };
+  return {
+    snapshot: () =>
+      statusSnapshot(deps, droppedCandidates, deps.startedAtMs, deps.port),
   };
+}
 
-  return { snapshot };
+// The composed view: uptime, the live sessions, the boot's frozen
+// dropped-start rows filtered by the accepted-event rule, the recent
+// runs, and the config's shape.
+async function statusSnapshot(
+  deps: {
+    config: Config;
+    clock: Clock;
+    port: number;
+    startedAtMs: number;
+    live: LiveSessions;
+    acceptedThisBoot: (eventId: string) => boolean;
+    statusDb: StatusDb;
+  },
+  droppedCandidates: DroppedStartView[],
+  startedAtMs: number,
+  port: number,
+): Promise<StatusData> {
+  const { config, clock, live, statusDb } = deps;
+  const dropped = droppedCandidates.filter(
+    (start) => !deps.acceptedThisBoot(start.eventId),
+  );
+  return {
+    uptime: {
+      startedAt: new Date(startedAtMs).toISOString(),
+      uptimeSeconds: Math.max(
+        0,
+        Math.floor((clock.now() - startedAtMs) / 1000),
+      ),
+      listenPort: port,
+      adapterUrl: redactSecrets(config.adapterUrl),
+    },
+    sessions: [...live.views()],
+    droppedStarts: { count: dropped.length, starts: dropped as never },
+    runs: statusDb.recentRuns(),
+    config: {
+      listenPort: config.listenPort,
+      allowedLogins: config.allowedLogins.length,
+      allowedRepos: config.allowedRepos.length,
+      retryPolicy: config.retryPolicy,
+      reviewTimeoutSeconds: config.reviewTimeoutSeconds,
+      turnPollSeconds: config.turnPollSeconds,
+      turnBudgetSeconds: config.turnBudgetSeconds,
+      agent: config.agent,
+    },
+  };
 }

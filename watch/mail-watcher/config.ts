@@ -65,7 +65,24 @@ const defaultDbPath = () => {
 const readConfigOf = (watcher) => {
   const options = isRecord(watcher) ? watcher : {};
   const env = typeof process === "object" ? process.env : {};
+  const forgeUrl = forgeUrlOf(options, env);
+  const token = forgeTokenOf(options, env);
+  const pollMs = pollMsOf(options, env);
+  const dbPath = dbPathOf(options, env);
+  return {
+    forge: { url: forgeUrl, token },
+    pollMs,
+    dbPath,
+  };
+};
 
+// The forge base url: the plugins entry's forgeUrl, or the adapter's
+// FORGEJO_BASE_URL in the host's environment. The base keeps the origin
+// and any mount path (a reverse-proxy prefix), trailing slashes
+// trimmed: the REST client composes the /api/v1 routes under it, so a
+// forge served at a subpath composes cleanly and a root-hosted forge
+// carries none.
+const forgeUrlOf = (options, env) => {
   const rawForgeUrl = options.forgeUrl ?? env.FORGEJO_BASE_URL;
   if (
     typeof rawForgeUrl !== "string" ||
@@ -76,23 +93,20 @@ const readConfigOf = (watcher) => {
       "[forgejo-watcher] no forge base url — set options.watcher.forgeUrl on the watcher's plugins entry, or FORGEJO_BASE_URL in the host's environment (the adapter's own variable); the watcher is off",
     );
   }
-  let forgeUrl;
   try {
     const parsed = new URL(rawForgeUrl.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error("not http(s)");
     }
-    // The base keeps the origin and any mount path (a reverse-proxy
-    // prefix), trailing slashes trimmed: the REST client composes the
-    // /api/v1 routes under it, so a forge served at a subpath composes
-    // cleanly and a root-hosted forge carries none.
-    forgeUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
   } catch {
     throw new Error(
       `[forgejo-watcher] watcher forgeUrl must be the forge's http(s) base url (got ${JSON.stringify(rawForgeUrl)})`,
     );
   }
+};
 
+const forgeTokenOf = (options, env) => {
   const rawForgeToken = options.forgeToken ?? env.FORGEJO_TOKEN;
   if (
     typeof rawForgeToken !== "string" ||
@@ -103,7 +117,10 @@ const readConfigOf = (watcher) => {
       "[forgejo-watcher] no forge token — set options.watcher.forgeToken on the watcher's plugins entry, or FORGEJO_TOKEN in the host's environment (the adapter's own variable); the watcher is off",
     );
   }
+  return rawForgeToken.trim();
+};
 
+const pollMsOf = (options, env) => {
   const rawPoll = options.pollSeconds ?? env.WATCHER_POLL_SECONDS;
   let pollSeconds = DEFAULT_POLL_SECONDS;
   if (rawPoll !== undefined) {
@@ -115,6 +132,10 @@ const readConfigOf = (watcher) => {
     }
     pollSeconds = parsed;
   }
+  return pollSeconds * 1000;
+};
+
+const dbPathOf = (options, env) => {
   const rawDbPath = options.dbPath ?? env.WATCHER_DB_PATH;
   if (
     rawDbPath !== undefined &&
@@ -124,11 +145,7 @@ const readConfigOf = (watcher) => {
       `[forgejo-watcher] watcher dbPath must be the projection's sqlite file (got ${JSON.stringify(rawDbPath)})`,
     );
   }
-  return {
-    forge: { url: forgeUrl, token: rawForgeToken.trim() },
-    pollMs: pollSeconds * 1000,
-    dbPath: rawDbPath === undefined ? defaultDbPath() : rawDbPath.trim(),
-  };
+  return rawDbPath === undefined ? defaultDbPath() : rawDbPath.trim();
 };
 
 // The forge source's ready: the config read, as an ok/ok:false verdict.

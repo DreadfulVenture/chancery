@@ -1,0 +1,182 @@
+// The Forgejo wakes' mail builders and the event views they read: the
+// verdict's mail (job states, the failing job's log tail), the
+// lifecycle's close mail, and the review mail — byte for byte today's
+// mails. The log unwrapping (the runner's timestamp and ANSI output
+// prefixes) rides beside them.
+
+import { mailEnvelope } from "../../coordinate/director/director.ts";
+
+export const jobsLine = (jobs) =>
+  Array.isArray(jobs) && jobs.length
+    ? jobs
+        .map((job) => [job?.name, job?.status].filter(Boolean).join(" ").trim())
+        .filter(Boolean)
+        .join(", ")
+    : null;
+
+// The runner prefixes every log line with a timestamp and action output
+// can carry ANSI color; the mail shows the real lines.
+const LOG_TAIL_LINES = 8;
+const TIMESTAMP_PREFIX = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z\s*/;
+// The matcher needs the real ESC byte: a control character in a regex is
+// the point here — the rule flags it, so this line is exempted inline.
+// oxlint-disable-next-line no-control-regex
+const ANSI_CODES = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+export function unwrapLog(text) {
+  return String(text)
+    .split(/\r?\n/)
+    .map((line) =>
+      line.replace(ANSI_CODES, "").replace(TIMESTAMP_PREFIX, "").trimEnd(),
+    )
+    .filter((line) => line.trim() !== "")
+    .slice(-LOG_TAIL_LINES);
+}
+
+// The terminal marker a pr close carries: the lifecycle word the
+// mail and the marker key both read.
+export const LIFECYCLE = "closed";
+
+const runLine = (run) => {
+  const number = Number.isInteger(run?.index_in_repo)
+    ? `(#${run.index_in_repo})`
+    : "";
+  return `run ${run?.id ?? "?"} ${number} — ${run?.status ?? "unknown status"}`.replace(
+    /\s+/g,
+    " ",
+  );
+};
+
+const describeWatch = (watch) =>
+  `${watch.kind} ${watch.ref} on ${watch.repo}${
+    watch.note ? ` — ${watch.note}` : ""
+  }`;
+
+export function verdictMail(watch, run, jobsText, tail) {
+  const lines = [
+    "Forgejo mail — watch verdict",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    runLine(run),
+  ];
+  if (run?.html_url) lines.push(`url ${run.html_url}`);
+  if (run?.commit_sha) lines.push(`sha ${run.commit_sha}`);
+  if (run?.duration) lines.push(`duration ${run.duration}`);
+  if (jobsText) lines.push(`jobs: ${jobsText}`);
+  if (String(run?.status ?? "").toLowerCase() === "failure") {
+    if (tail) {
+      lines.push("", `last lines of job "${tail.job}":`);
+      for (const line of tail.lines) lines.push(`  ${line}`);
+    } else {
+      lines.push("", "(the failing job's log could not be fetched)");
+    }
+  }
+  return mailEnvelope(lines);
+}
+
+// A pr watch's one terminal mail, before the watch dissolves: the repo,
+// the PR index, the terminal state, and the merge/closed timestamp when
+// the server carries one.
+export function lifecycleMail(watch, how, at) {
+  const lines = [
+    "Forgejo mail — watch closed",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    at
+      ? `PR ${watch.repo}#${watch.ref} closed: ${how} at ${at}`
+      : `PR ${watch.repo}#${watch.ref} closed: ${how}`,
+  ];
+  return mailEnvelope(lines);
+}
+
+// The pr-reviews wake: one per new review id, carried by reviewer, review
+// state, review id, and the repo#pr it landed on. A wake is a prompt, not
+// a re-run — the mail names the review; the woken session reads it.
+export function reviewMail(watch, review) {
+  const lines = [
+    "Forgejo mail — watch review",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    `review ${review.id} by ${review.reviewer} — ${review.state} on ${watch.repo}#${watch.ref}`,
+  ];
+  if (review.url) lines.push(`url ${review.url}`);
+  return mailEnvelope(lines);
+}
+
+// The event views the renders read: the privacy contract's fields, laid
+// back out under the mail builders' own names. A field the event does
+// not carry reads as undefined — the same absence the REST row's
+// optional fields had.
+export const eventValue = (event, name) =>
+  event.fields.find((field) => field.name === name)?.value;
+
+export const runViewOf = (event) => {
+  const index = eventValue(event, "index");
+  return {
+    id: event.id,
+    status: eventValue(event, "run-status"),
+    html_url: eventValue(event, "run-url"),
+    commit_sha: eventValue(event, "sha"),
+    duration: eventValue(event, "duration"),
+    index_in_repo: index !== undefined ? Number(index) : undefined,
+  };
+};
+// The events the source's poll answers: the poll's reads, laid onto the
+// kernel's privacy contract — id, ref, url, status, measure, and no
+// free-text field. The event id is the delivered marker's key, exactly
+// the key the stamp rows have always carried. A field's name is the
+// source's own label for it (structural, not content).
+export const runEventOf = (run) => ({
+  id: String(run.id),
+  type: "run",
+  fields: [
+    { kind: "id", name: "run", value: String(run.id) },
+    { kind: "status", name: "run-status", value: run.status },
+    ...(run.html_url
+      ? [{ kind: "url", name: "run-url", value: run.html_url }]
+      : []),
+    ...(run.commit_sha
+      ? [{ kind: "ref", name: "sha", value: run.commit_sha }]
+      : []),
+    ...(run.duration
+      ? [{ kind: "measure", name: "duration", value: run.duration }]
+      : []),
+    ...(Number.isInteger(run.index_in_repo)
+      ? [
+          {
+            kind: "measure",
+            name: "index",
+            value: String(run.index_in_repo),
+          },
+        ]
+      : []),
+  ],
+});
+
+export const reviewEventOf = (review) => ({
+  id: String(review.id),
+  type: "review",
+  fields: [
+    { kind: "id", name: "review", value: String(review.id) },
+    // The reviewer's login: an identity pointer into the source — who,
+    // never what they wrote. The agent fetches content on demand.
+    { kind: "ref", name: "reviewer", value: review.reviewer },
+    { kind: "status", name: "review-state", value: review.state },
+    ...(review.url
+      ? [{ kind: "url", name: "review-url", value: review.url }]
+      : []),
+  ],
+});
+
+export const lifecycleEventOf = (life) => ({
+  id: LIFECYCLE,
+  type: "closed",
+  terminal: true,
+  fields: [
+    { kind: "id", name: "lifecycle", value: LIFECYCLE },
+    { kind: "status", name: "how", value: life.how },
+    ...(life.at
+      ? [{ kind: "measure", name: "closed-at", value: life.at }]
+      : []),
+  ],
+});

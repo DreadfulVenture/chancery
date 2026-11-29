@@ -1,0 +1,479 @@
+// The review family's scenarios, split from the flow suite (PRJ-582).
+
+import { makeReviewRequested } from "../src/adapters/forge-double.js";
+import {
+  addReviewWorktree,
+  canonicalCloneDir,
+  canonicalCloneDirName,
+  ensureCanonicalClone,
+} from "../src/canonical-clone.js";
+import {
+  EVENT_TOKEN,
+  FAILED_REPLY,
+  happyScript,
+  PR,
+  REPO,
+  expectGone,
+  intakeUrl,
+  postReviewEvent,
+  waitFor,
+} from "./helpers.js";
+import { mkdtemp, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  harness,
+  fetchMetrics,
+  runRecords,
+  worktreeDir,
+  listWorktrees,
+} from "./flow-helpers.js";
+
+describe("review flow", () => {
+  it("1. dispatches one prompt and records the posted outcome the session reported", async () => {
+    const h = await harness({ script: happyScript() });
+
+    // The session posts its own review through the deployment's forge
+    // tools; the double is seeded with what such a post leaves on the
+    // forge, so the bookkeeping lookup has something to find.
+    await h.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: h.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: "The case: two lines land and neither one says what it adds.",
+      comments: [
+        {
+          path: "notes.md",
+          line: 3,
+          body: "Agent-generated:\n\nissue (blocking): 'added one' names nothing.",
+        },
+      ],
+    });
+
+    await postReviewEvent(h);
+
+    // The pipeline dispatches one prompt and posts nothing itself; the
+    // double's one posted review is the test's seed.
+    expect(h.sessions.prompts).toHaveLength(1);
+    const prompt = h.sessions.prompts[0]?.text ?? "";
+    expect(prompt).toContain("Review pull request acme/widget#1");
+    expect(prompt).toContain("review-status: posted");
+    expect(h.forge.postedReviews).toHaveLength(1);
+
+    const records = await runRecords(h);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      type: "review",
+      repo: REPO,
+      pr: PR,
+      headSha: h.fixture.headSha,
+      requester: "example-user",
+      verdict: "REQUEST_CHANGES",
+      inlineComments: 1,
+      outcome: "posted",
+    });
+    // The humanize stage is the session's own flow now; the record
+    // carries no pipeline-side humanizer accounting.
+    expect(records[0]).not.toHaveProperty("humanizer");
+    const phases = records[0]?.phases as Array<{
+      phase: string;
+      durationMs: number;
+    }>;
+    expect(phases.map((p) => p.phase)).toEqual([
+      "intake",
+      "git",
+      "review",
+      "bookkeeping",
+    ]);
+    for (const phase of phases) {
+      expect(phase.durationMs).toBeGreaterThanOrEqual(0);
+    }
+
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="posted"} 1`,
+    );
+    expect(metrics).toContain(
+      `zenigata_review_phase_seconds_count{phase="git"}`,
+    );
+    expect(metrics).toMatch(
+      /zenigata_review_phase_seconds_sum\{phase="git"\} /,
+    );
+
+    // PRJ-382: the run keeps its session and worktree; the journal record
+    // names both and stamps the settle moment, so the sweep can retire
+    // them inside the window.
+    expect(h.sessions.disposed).toHaveLength(0);
+    await expect(stat(worktreeDir(h))).resolves.toBeDefined();
+    const record = records[0] as Record<string, unknown>;
+    expect(record.sessionId).toBe(h.sessions.createdSessions[0]?.sessionId);
+    expect(record.worktreeDir).toBe(worktreeDir(h));
+    expect(Number.isNaN(Date.parse(record.finishedAt as string))).toBe(false);
+  });
+
+  it("5. skips a disallowed requester with no session and no post", async () => {
+    const h = await harness({
+      script: happyScript(),
+      allowedLogins: "someone-else",
+    });
+
+    await postReviewEvent(h, { requesterLogin: "stranger" });
+
+    expect(h.forge.postedReviews).toHaveLength(0);
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "skipped" });
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="skipped"} 1`,
+    );
+  });
+
+  it("6. skips a fork PR", async () => {
+    const h = await harness({
+      script: happyScript(),
+      forgeOverrides: { isFork: true },
+    });
+
+    await postReviewEvent(h);
+
+    expect(h.forge.postedReviews).toHaveLength(0);
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "skipped" });
+  });
+
+  it("4. journals a mid-pipeline failure with the failing stage", async () => {
+    const h = await harness({
+      script: () => {
+        throw new Error("agent runtime exploded");
+      },
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: { stage: "review", message: "agent runtime exploded" },
+    });
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="failed"} 1`,
+    );
+  });
+
+  it("13. settles a timed-out run as failed and records the failure", async () => {
+    const h = await harness({
+      script: happyScript(),
+      // 3s rather than 1s: reaching the bookkeeping stage races real git
+      // clone latency, and a loaded runner must not flake the deadline.
+      // The assertions' meaning is unchanged: the deadline fires while
+      // the bookkeeping lookup is parked.
+      env: { ZENIGATA_REVIEW_TIMEOUT_SECONDS: "3" },
+    });
+    const releaseGate = h.forge.parkGetPostedReviews();
+
+    const event = makeReviewRequested({ repo: REPO, pr: PR });
+    const response = await h.source.postToIntake(
+      intakeUrl(h),
+      EVENT_TOKEN,
+      event,
+    );
+    expect(response.status).toBe(202);
+
+    // The session's one prompt completes with the status line, and the
+    // bookkeeping lookup parks there; the deadline then fires while the
+    // lookup is still in flight. The run resolves failed and journals
+    // the failure.
+    await waitFor(() => h.forge.parkedLookups === 1);
+    await h.handle.awaitSettled(event.eventId);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: { stage: "bookkeeping" },
+    });
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="failed"} 1`,
+    );
+
+    // Release the parked lookup: the abandoned body resumes into an
+    // already-aborted signal, and the record count stays at one.
+    releaseGate();
+    await waitFor(() => h.forge.parkedLookups === 0);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(await runRecords(h)).toHaveLength(1);
+  });
+
+  it("14. keeps going when the memory gateway fails on recall", async () => {
+    const h = await harness({
+      script: happyScript(),
+      memory: {
+        recall: async () => {
+          throw new Error("memory daemon down");
+        },
+        write: async () => {
+          throw new Error("memory daemon down");
+        },
+      },
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "posted" });
+  });
+
+  it("rejects a dash-leading ref before git runs", async () => {
+    const h = await harness({
+      script: happyScript(),
+      forgeOverrides: { headRef: "-oProxyCommand=evil" },
+    });
+
+    await postReviewEvent(h);
+
+    expect(h.forge.postedReviews).toHaveLength(0);
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    expect(h.forge.postedFailures).toHaveLength(0);
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+  });
+
+  it("rejects a cloneUrl with a disallowed scheme", async () => {
+    const h = await harness({
+      script: happyScript(),
+      forgeOverrides: { cloneUrl: "ext::sh -c echo pwned" },
+    });
+
+    await postReviewEvent(h);
+
+    expect(h.forge.postedReviews).toHaveLength(0);
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    expect(h.forge.postedFailures).toHaveLength(0);
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+  });
+
+  it("redacts the cloneUrl when the URL parser rejects it", async () => {
+    const h = await harness({
+      script: happyScript(),
+      // A space in the host makes new URL() throw; the parse-error
+      // message embeds the raw cloneUrl and must not carry the token.
+      forgeOverrides: { cloneUrl: "https://user:supersecrettoken@ho st/repo" },
+    });
+
+    await postReviewEvent(h);
+
+    expect(h.forge.postedReviews).toHaveLength(0);
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    expect(h.forge.postedFailures).toHaveLength(0);
+    // The redaction holds in the journal record: the failure message
+    // truncates only after the secrets are gone.
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    const message = (records[0]?.failure as { message?: string } | undefined)
+      ?.message;
+    expect(message).not.toContain("supersecrettoken");
+    expect(message).toMatch(/cloneUrl/);
+  });
+
+  it("completes the git stage over a stale worktree registration in the canonical clone", async () => {
+    // The retry's log line is the observable for "fires only when needed".
+    const infoLines: string[] = [];
+    const h = await harness({
+      script: happyScript(),
+      logger: {
+        info: (message) => infoLines.push(message),
+        error: () => {},
+      },
+    });
+
+    // An earlier run died between add and cleanup: the per-PR path is
+    // registered in the canonical clone while its directory is gone.
+    const cloneDir = canonicalCloneDir(h.stateDir, REPO);
+    await ensureCanonicalClone({
+      stateDir: h.stateDir,
+      repo: REPO,
+      cloneUrl: h.fixture.cloneUrl,
+    });
+    await addReviewWorktree({
+      canonicalCloneDir: cloneDir,
+      worktreeDir: worktreeDir(h),
+      sha: h.fixture.headSha,
+    });
+    await rm(worktreeDir(h), { recursive: true, force: true });
+    // The stale registration is the bug: the exact add the run performs
+    // refuses the path until the clone drops the entry.
+    await expect(
+      addReviewWorktree({
+        canonicalCloneDir: cloneDir,
+        worktreeDir: worktreeDir(h),
+        sha: h.fixture.headSha,
+      }),
+    ).rejects.toThrow(/missing but already registered worktree/);
+
+    await postReviewEvent(h);
+
+    // The pre-add prune cleared the entry: the review completed, the
+    // deregister retry never fired. PRJ-382: the run keeps its fresh
+    // worktree registered alongside the clone, so the sweep is what will
+    // deregister and remove it.
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "posted" });
+    expect(
+      infoLines.filter((line) => line.includes("deregistering and retrying")),
+    ).toEqual([]);
+    const registered = await listWorktrees(cloneDir);
+    expect(registered).toHaveLength(2);
+    expect(registered).toContain(worktreeDir(h));
+    expect(
+      registered.some((entry) => entry.includes(canonicalCloneDirName(REPO))),
+    ).toBe(true);
+    await expect(stat(worktreeDir(h))).resolves.toBeDefined();
+  });
+
+  it("surfaces a worktree add that fails through the deregister retry exactly as any stage failure", async () => {
+    const infoLines: string[] = [];
+    const h = await harness({
+      script: happyScript(),
+      // The clone can never hold this commit: the add fails, the belt
+      // deregisters and repeats the add exactly once, and the retry's
+      // failure surfaces as an ordinary git stage failure.
+      forgeOverrides: { headSha: "e".repeat(40) },
+      logger: {
+        info: (message) => infoLines.push(message),
+        error: () => {},
+      },
+    });
+
+    await postReviewEvent(h);
+
+    expect(h.forge.postedReviews).toHaveLength(0);
+    expect(h.forge.postedFailures).toHaveLength(0);
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: {
+        stage: "git",
+        message: expect.stringContaining("e".repeat(40)),
+      },
+    });
+    // The belt fired exactly once: one retry line, then the run settled.
+    expect(
+      infoLines.filter((line) => line.includes("deregistering and retrying")),
+    ).toHaveLength(1);
+    await expectGone(worktreeDir(h));
+  });
+
+  it("15. settles the run when the journal append fails", async () => {
+    const h = await harness({ script: happyScript() });
+    // The journal path is now a directory: every append fails with EISDIR.
+    await mkdir(join(h.stateDir, "reviews.jsonl"));
+
+    await postReviewEvent(h);
+
+    // The run settled with its pre-journal outcome; the process survived.
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="posted"} 1`,
+    );
+    await expect(h.journal()).rejects.toMatchObject({ code: "EISDIR" });
+  });
+
+  it("7. records failed with the reply's head when the final reply carries no status line", async () => {
+    const h = await harness({
+      script: [
+        "I thought about the change a lot. Here is my opinion, but nothing posted.",
+      ],
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: {
+        stage: "bookkeeping",
+        message: expect.stringContaining("no review-status line"),
+      },
+    });
+    const message =
+      (records[0]?.failure as { message?: string } | undefined)?.message ?? "";
+    expect(message).toContain("Here is my opinion");
+    // One prompt: a re-prompt would re-run the whole review, so none
+    // is sent.
+    expect(h.sessions.prompts).toHaveLength(1);
+  });
+
+  it("8. records failed when the session reports the review failed", async () => {
+    const h = await harness({ script: [FAILED_REPLY] });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: {
+        stage: "bookkeeping",
+        message: "the session reported the review failed",
+      },
+    });
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="failed"} 1`,
+    );
+  });
+
+  it("9. stages the material the harness holds in the one prompt", async () => {
+    const h = await harness({
+      script: happyScript(),
+      memory: {
+        recall: async () => [
+          { content: "this repo's fixtures carry the token", source: "fact" },
+        ],
+        write: async () => {
+          throw new Error("unused");
+        },
+      },
+    });
+
+    await postReviewEvent(h);
+
+    const prompt = h.sessions.prompts[0]?.text ?? "";
+    expect(prompt).toContain("Head feature @ ");
+    expect(prompt).toContain("base main");
+    expect(prompt).toContain("Title: add two lines");
+    expect(prompt).toContain("a fixture pull request");
+    expect(prompt).toContain("[fact] this repo's fixtures carry the token");
+  });
+
+  it("10. injects the persona from the override file, or the packaged default", async () => {
+    const overridePath = join(
+      await mkdtemp(join(tmpdir(), "zenigata-persona-")),
+      "persona.md",
+    );
+    await writeFile(overridePath, "CUSTOM PERSONA MARKER\nsecond line\n");
+
+    const overridden = await harness({
+      script: happyScript(),
+      personaFile: overridePath,
+    });
+    await postReviewEvent(overridden);
+    expect(overridden.sessions.prompts[0]?.text).toContain(
+      "CUSTOM PERSONA MARKER",
+    );
+
+    const defaulted = await harness({ script: happyScript() });
+    await postReviewEvent(defaulted);
+    // The packaged persona.md opens with this line.
+    expect(defaulted.sessions.prompts[0]?.text).toContain(
+      "# The inspector's report",
+    );
+  });
+});

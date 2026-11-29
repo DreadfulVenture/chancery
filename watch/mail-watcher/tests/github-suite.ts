@@ -1,0 +1,442 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { boot as harnessBoot } from "./watcher-harness.ts";
+
+// The GitHub source (github.ts) as the forge watches' test files host its
+// side: setup() reads the operator's config — the forge legs it always
+// carried, plus the github block (token, optional api base) — and polls
+// the fake GitHub REST server here on 127.0.0.1. The fake serves the
+// pulls/issues/reviews/comments routes the way the live api does: the
+// review list is ordered ascending and walks Link headers (the source's
+// tail-page read), the comment list honors direction=desc, and the
+// statusText channel carries the redaction tripwire the pagerduty red
+// run proven (review 346's 16410). Nothing reads the github api until a
+// watch registers (tool-registered kinds poll through the registry), so
+// every test registers through the real watcher_register tool first. The
+// forge legs the watcher always runs beside this source answer from a
+// loopback fake of their own (startForgeFake), so no test in this file
+// dials DNS: every fixture url is loopback, and no test leaves the
+// loopback fakes or writes outside tmpdir.
+
+type ToolDef = {
+  name: string;
+  description: string;
+  input: unknown;
+  execute: (input: unknown, context: unknown) => Promise<{ content: string }>;
+};
+
+type WatchRow = {
+  id?: string;
+  session?: string;
+  kind?: string;
+  repo?: string;
+  ref?: string;
+  note?: string;
+  delivered?: Record<string, boolean>;
+  [key: string]: unknown;
+};
+
+type SessionRow = {
+  id: string;
+  title?: string;
+  metadata?: Record<string, unknown>;
+};
+
+type GhState = {
+  pull: Record<string, unknown> | null;
+  issue: Record<string, unknown> | null;
+  reviews: Array<Record<string, unknown>>;
+  comments: Array<Record<string, unknown>>;
+  // When set, the reviews route's first page carries a Link header whose
+  // rel="last" names this page — the tail the source must walk to.
+  reviewsLinkLast?: number;
+  outage: boolean;
+  // A status message the failures carry — the redaction test fills it.
+  echo: string;
+  // When true, reads answer 403 with the rate-limit headers until the
+  // reset the header names passes — the api's own behavior, so the
+  // refusal and the source's hold end at the same wall-clock instant.
+  rateLimit: boolean;
+  rateLimitReset: number;
+  calls: string[];
+  auth: string[];
+};
+
+export function ghState(): GhState {
+  return {
+    pull: null,
+    issue: null,
+    reviews: [],
+    comments: [],
+    outage: false,
+    echo: "",
+    rateLimit: false,
+    rateLimitReset: 0,
+    calls: [],
+    auth: [],
+  };
+}
+
+export async function startGithub(state: GhState) {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://x");
+    state.calls.push(`${url.pathname}${url.search}`);
+    state.auth.push(String(req.headers.authorization ?? ""));
+    const reply = (
+      code: number,
+      body: unknown,
+      headers: Record<string, string> = {},
+    ) => {
+      res.writeHead(code, { "content-type": "application/json", ...headers });
+      res.end(JSON.stringify(body));
+    };
+    const reject = (code: number, text: string) => {
+      // The tripwire's channel: Node's fetch surfaces a custom reason
+      // phrase as response.statusText. The moment the client copies that
+      // channel back into an error, the redaction test fails.
+      const reason = state.echo ? `${text}${state.echo}` : text;
+      const credential = String(req.headers.authorization ?? "").trim();
+      res.writeHead(code, credential ? `${reason} ${credential}` : reason, {
+        "content-type": "text/plain",
+      });
+      res.end(reason);
+    };
+    if (state.rateLimit && Date.now() < state.rateLimitReset * 1000) {
+      res.writeHead(403, "rate limit exceeded", {
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(state.rateLimitReset),
+      });
+      res.end(JSON.stringify({ message: "API rate limit exceeded" }));
+      return;
+    }
+    if (state.outage) {
+      reject(500, "github outage");
+      return;
+    }
+    const route =
+      /^\/repos\/[^/]+\/[^/]+\/(pulls|issues)\/(\d+)(\/(reviews|comments))?$/.exec(
+        url.pathname,
+      );
+    if (!route) {
+      reply(404, { message: "no such route" });
+      return;
+    }
+    const [, kind, , , sub] = route;
+    if (!sub) {
+      const record = kind === "pulls" ? state.pull : state.issue;
+      if (record === null) {
+        reply(404, { message: "no such row" });
+        return;
+      }
+      reply(200, record);
+      return;
+    }
+    if (sub === "reviews") {
+      const perPage = Math.max(
+        1,
+        Math.min(100, Number(url.searchParams.get("per_page") ?? 30)),
+      );
+      const page = Math.max(1, Number(url.searchParams.get("page") ?? 1));
+      const slice = state.reviews.slice((page - 1) * perPage, page * perPage);
+      const headers: Record<string, string> = {};
+      if (
+        state.reviewsLinkLast !== undefined &&
+        page === 1 &&
+        state.reviews.length > perPage
+      ) {
+        const target = `http://${url.host}${url.pathname}?per_page=${perPage}&page=${state.reviewsLinkLast}`;
+        headers.Link = `<${target}&after=next>; rel="next", <${target}>; rel="last"`;
+      }
+      reply(200, slice, headers);
+      return;
+    }
+    // The comments route: newest-first when the wire asks for it — the
+    // fake sorts by id desc, the stand-in for created desc.
+    const perPage = Math.max(
+      1,
+      Math.min(50, Number(url.searchParams.get("per_page") ?? 30)),
+    );
+    const sorted = [...state.comments].sort(
+      (a, b) => Number(a.id) - Number(b.id),
+    );
+    if (url.searchParams.get("direction") === "desc") sorted.reverse();
+    reply(200, sorted.slice(0, perPage));
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  const address = server.address() as { port: number };
+  return {
+    state,
+    url: `http://127.0.0.1:${address.port}`,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise((done) => server.close(done));
+    },
+  };
+}
+
+// The forge legs' loopback fake: the watcher always runs its forge side
+// beside the github one (the config throws without it), and the answer
+// here is an empty JSON array for every /api/v1 route — an empty open-PR
+// list for the projection's walk — so nothing here ever reaches a forge
+// verdict, and every read the forge legs make stays on the loopback.
+export async function startForgeFake() {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("[]");
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  const address = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise((done) => server.close(done));
+    },
+  };
+}
+
+export async function settleOnce() {
+  return new Promise((resolve) => setTimeout(resolve, 2));
+}
+
+export async function waitFor(
+  probe: () => boolean,
+  limit = 800,
+): Promise<void> {
+  for (let i = 0; i < limit; i += 1) {
+    let held = false;
+    try {
+      held = probe();
+    } catch {
+      held = false;
+    }
+    if (held) return;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  throw new Error("waitFor: condition never held");
+}
+
+export async function settle(ticks: number): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) await settleOnce();
+}
+
+// The fake host: sessions, tools, mails, the stamp writes (the watcher
+// settles through ctx.session.update, which the host applies as a
+// whole-record replace — the fake does the same).
+export function fakeContext(
+  listRows: SessionRow[] = [],
+  options: unknown = {},
+) {
+  const sessions = new Map<
+    string,
+    SessionRow & { metadata?: Record<string, unknown> }
+  >();
+  for (const row of listRows) {
+    sessions.set(row.id, structuredClone(row));
+  }
+  const tools = new Map<string, ToolDef>();
+  const mails: Array<{ sessionID: string; text: string }> = [];
+
+  const ctx: any = {
+    options,
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) => {
+        const row = sessions.get(sessionID);
+        if (!row) throw new Error("Session.NotFoundError");
+        return structuredClone(row);
+      },
+      list: async (_input?: unknown) => ({
+        data: structuredClone(listRows),
+        cursor: {},
+      }),
+      update: async (input: {
+        sessionID: string;
+        metadata: Record<string, unknown>;
+      }) => {
+        const row = sessions.get(input.sessionID);
+        if (!row) throw new Error("Session.NotFoundError");
+        row.metadata = structuredClone(input.metadata);
+        return { id: row.id };
+      },
+      synthetic: async (input: { sessionID: string; text: string }) => {
+        mails.push(structuredClone(input));
+      },
+    },
+    tool: {
+      transform: async (
+        fn: (editor: { add: (tool: ToolDef) => void }) => void,
+      ) => {
+        const added: ToolDef[] = [];
+        fn({
+          add: (tool: ToolDef) => {
+            added.push(tool);
+            tools.set(tool.name, tool);
+          },
+        });
+        return { dispose: async () => {} };
+      },
+    },
+    event: {
+      subscribe: async function* (_input: { signal: AbortSignal }) {},
+    },
+  };
+
+  return { ctx, tools, sessions, mails };
+}
+
+export const TOKEN = "forge-token";
+export const GH_TOKEN = "gh-token";
+// The projection's default db path would land in the operator's real
+// state home; a sandboxed db keeps the header's no-writes-outside-tmpdir
+// claim true.
+export const DB_PATH = join(
+  mkdtempSync(join(tmpdir(), "github-watcher-state-")),
+  "pr-state.db",
+);
+
+// The watcher's plugins entry: the forge legs pointed at the loopback
+// fake every test starts, plus the github block under test.
+export const optionsWith = (forgeUrl: string, github: unknown) => ({
+  watcher: {
+    forgeUrl,
+    forgeToken: TOKEN,
+    dbPath: DB_PATH,
+    ...(github !== undefined ? { github } : {}),
+  },
+});
+
+export const ENV_KEYS = [
+  "WATCHER_POLL_SECONDS",
+  "FORGEJO_BASE_URL",
+  "FORGEJO_TOKEN",
+  "GITHUB_TOKEN",
+  "GITHUB_API_URL",
+] as const;
+
+export async function withEnv(
+  values: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>,
+  fn: () => Promise<void>,
+) {
+  const previous = new Map(
+    ENV_KEYS.map((key) => [key, process.env[key] ?? undefined]),
+  );
+  try {
+    for (const key of ENV_KEYS) {
+      const value = values[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await fn();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+export async function boot(fixture: ReturnType<typeof fakeContext>) {
+  return harnessBoot(fixture.ctx);
+}
+
+export const tool = (
+  fixture: ReturnType<typeof fakeContext>,
+  name: string,
+): ToolDef => fixture.tools.get(name)!;
+
+export const REPO = "acme/widgets";
+export const PULL_URL = "https://github.example.invalid/acme/widgets/pull/12";
+export const ISSUE_URL = "https://github.example.invalid/acme/widgets/issues/7";
+
+export const mkPull = (
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  number: 12,
+  state: "open",
+  draft: false,
+  merged: false,
+  merged_at: null,
+  closed_at: null,
+  updated_at: new Date(Date.now() - 60_000).toISOString(),
+  html_url: PULL_URL,
+  ...over,
+});
+
+export const mkIssue = (
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  number: 7,
+  state: "open",
+  closed_at: null,
+  updated_at: new Date(Date.now() - 60_000).toISOString(),
+  html_url: ISSUE_URL,
+  ...over,
+});
+
+export const mkReview = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  state: "APPROVED",
+  submitted_at: new Date(Date.now() - 60_000).toISOString(),
+  user: { login: "ada" },
+  html_url: `${PULL_URL}#review-${id}`,
+  ...over,
+});
+
+export const mkComment = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  created_at: new Date(Date.now() - 60_000).toISOString(),
+  user: { login: "grace" },
+  html_url: `https://github.example.invalid/acme/widgets#comment-${id}`,
+  body: "the body text the mail must never carry",
+  ...over,
+});
+
+export const stampedWatches = (
+  fixture: ReturnType<typeof fakeContext>,
+  sessionID: string,
+): WatchRow[] => {
+  const metadata = fixture.sessions.get(sessionID)?.metadata ?? {};
+  const rows = (metadata as Record<string, any>).chancery?.watches;
+  return Array.isArray(rows) ? rows : [];
+};
+
+export const ghRow = (
+  fixture: ReturnType<typeof fakeContext>,
+  sessionID: string,
+  kind: string,
+): WatchRow | undefined =>
+  stampedWatches(fixture, sessionID).find((row) => row.kind === kind);
+
+export const register = async (
+  fixture: ReturnType<typeof fakeContext>,
+  sessionID: string,
+  input: Record<string, unknown>,
+): Promise<Record<string, any>> =>
+  JSON.parse(
+    (
+      await tool(fixture, "watcher_register").execute(input, {
+        sessionID,
+      })
+    ).content,
+  );
+
+export const envelope = (text: string) => {
+  assert.ok(text.startsWith("<system-reminder>"), text);
+  assert.ok(text.endsWith("</system-reminder>"), text);
+  return text;
+};
+
+export const githubOptions = (gh: { url: string }) => ({
+  token: GH_TOKEN,
+  url: gh.url,
+});

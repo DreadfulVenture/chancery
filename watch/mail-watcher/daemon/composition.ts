@@ -44,6 +44,7 @@ import {
 // watches ride the registering session's stamp, the forge source's
 // registration shape.
 import { GitHubSource } from "../github.ts";
+import type { Debug } from "../kernel.ts";
 import { createProjectionSync } from "../projection-sync.ts";
 import { PagerDutySource } from "../pagerduty.ts";
 import { LinearSource } from "../linear.ts";
@@ -57,223 +58,29 @@ export const composeWatcher = async ({
   disposeTools,
 }: {
   ctx: unknown;
-  /**
-   * The tool registration's dispose, when a caller (the test harness)
+  /** The tool registration's dispose, when a caller (the test harness)
    * wants it inside the cleanup's step order: the kernel's steps run
    * first, then this step (named "tool registration" in the log), then
    * the projection's close — today's order, kept.
    */
   disposeTools?: () => unknown;
 }) => {
-  // The forge source's config first: a missing base url or token, or a
-  // bad poll cadence, is fatal here — the daemon main exits named, the
-  // unit says so, and the session-side tools answer that the daemon is
-  // off. (The source's ready says the same without throwing; the
-  // exit-on-misconfig is today's plugin-level throw, kept for the
-  // daemon where the failure is loud in systemd.)
-  const watcherOptions =
-    ctx &&
-    isRecord((ctx as Record<string, unknown>).options) &&
-    isRecord((ctx as Record<string, unknown>).options.watcher)
-      ? (ctx as Record<string, unknown>).options.watcher
-      : {};
-  const ready = forgejoReady(watcherOptions);
-  if (!ready.ok) throw new Error(ready.reason);
-  const config = ready.config;
+  const { watcherOptions, config } = watcherConfigOf(ctx);
   const debug = debugOf();
-  debug("daemon.start", {
-    pollMs: config.pollMs,
-    forge: config.forge.url,
-  });
+  debug("daemon.start", { pollMs: config.pollMs, forge: config.forge.url });
   // The REST client is stateless and built once: no connection phase, no
   // session to hold or clean up — a read that fails says so through its
   // own site's discipline and the next pass retries.
-  const forge = forgeClient(config.forge);
-
-  // The REST reads, one per forge surface. Each answers through zod at
-  // the boundary (parsePullList and the entities' schemas in the
-  // projection's modules; parseRunRows here) and throws named on a
-  // failure — the route and the status, never the credential.
-
-  const prListPage = (owner, name, page, limit) =>
-    forge.get(`/repos/${owner}/${name}/pulls`, {
-      // The open set, verified live 2026-11-18 against the deployed
-      // route (x-total-count answers the open set, not every PR ever):
-      // the walk's budget scales with open PRs, not history.
-      state: "open",
-      page,
-      limit,
-    });
-
-  const prRecord = (owner, name, index) =>
-    forge.get(`/repos/${owner}/${name}/pulls/${index}`);
-
-  const reviewsOf = (owner, name, index, limit) =>
-    forge.get(`/repos/${owner}/${name}/pulls/${index}/reviews`, { limit });
-
-  const commitStatuses = (owner, name, sha, limit) =>
-    forge.get(`/repos/${owner}/${name}/commits/${sha}/statuses`, { limit });
-
-  const branchesOf = (owner, name, page, limit) =>
-    forge.get(`/repos/${owner}/${name}/branches`, { page, limit });
-
-  const runsOfHead = (owner, name, headSha, limit) =>
-    forge.get(`/repos/${owner}/${name}/actions/runs`, {
-      head_sha: headSha,
-      limit,
-    });
-
-  const runRecord = (owner, name, runId) =>
-    forge.get(`/repos/${owner}/${name}/actions/runs/${runId}`);
-
-  const runJobs = (owner, name, runId) =>
-    forge.get(`/repos/${owner}/${name}/actions/runs/${runId}/jobs`);
-
-  const jobLog = (owner, name, runId, jobId) =>
-    forge.getLog(
-      `/repos/${owner}/${name}/actions/runs/${runId}/jobs/${jobId}/logs`,
-      { max_bytes: LOG_TAIL_BYTES },
-    );
-
-  // The hooks read (PRJ-542): the missing-hook self-diagnosis's read,
-  // one hooks list per watched repo per diagnosis round.
-  const hooksOf = (owner, name) => forge.get(`/repos/${owner}/${name}/hooks`);
-
-  // The ingest queue (PRJ-542): the receiver's verified deliveries push
-  // into it per repo, and each push wakes the kernel — the pass the
-  // wake starts drains the queue before its REST reads. The kernel is
-  // named after the queue here because the closure runs long after the
-  // assignment; the receiver that pushes starts only once the
-  // composition has returned.
-  const ingest = createIngestQueue({ wake: () => kernel.wake(), debug });
-
-  // The source, over those reads, with the ingest half beside them.
-  const source = new ForgejoSource(
-    {
-      prRecord,
-      reviewsOf,
-      runsOfHead,
-      runRecord,
-      runJobs,
-      jobLog,
-      branchesOf,
-    },
-    debug,
-    ingest,
-  );
-
-  // The Slack source: built beside the forge source when the config's
-  // slack block is present — the linear leg's opt-in pattern (an absent
-  // block is silent; a block that cannot be served has said why on its
-  // named line, and the other sources carry on alone). It registers
-  // through the kernel's source contract, so its watches ride the same
-  // registry and tool surface as the forge's.
-  const slackConfig = readSlackConfig(watcherOptions);
-  const slackSource = slackConfig
-    ? new SlackSource({ reads: slackReads(slackConfig), debug })
-    : null;
-
-  // The GitHub source: built beside the forge source when the config's
-  // github block is present (the source is opt-in; the absence is
-  // silent, linear's rule). A block the config read cannot serve — no
-  // token, an unusable url — is said once by the kernel's ready gate on
-  // the source's named line and the other sources carry on alone; a
-  // daemon without the block never sees the source at all.
-  const githubSource = isRecord(watcherOptions.github)
-    ? new GitHubSource({ debug })
-    : null;
-
-  // The projection sync: its own module holds the db holder, the
-  // open-PR walk, and the per-repo sync; its afterPass stage rides the
-  // kernel's pass below.
-  const projectionSync = createProjectionSync({
-    reads: { prListPage, prRecord, reviewsOf, commitStatuses },
-    debug,
-    dbPath: config.dbPath,
-    getKernel: () => kernel,
-  });
-  // The kernel: the poll pass, the registry, the adoption walk, the
-  // delivery discipline. The projection rides the pass's after-stage,
-  // sharing the memo; the PagerDuty source rides as a legacy leg until
-  // its migration onto the contract (a later slice).
-  let pagerduty: PagerDutySource | null = null;
-  let linear: LinearSource | null = null;
-  const kernel = createWatcherKernel({
+  const { ingest, kernel, reads, projectionSync, legs } = composeKernel(
     ctx,
     debug,
-    pollMs: config.pollMs,
-    config: watcherOptions,
-    sources: [
-      source,
-      ...(slackSource ? [slackSource] : []),
-      ...(githubSource ? [githubSource] : []),
-    ],
-    legs: [
-      {
-        id: "pagerduty",
-        poll: async () => {
-          if (pagerduty) await pagerduty.poll();
-        },
-      },
-      {
-        id: "linear",
-        poll: async () => {
-          if (linear) await linear.poll();
-        },
-      },
-    ],
-    afterPass: projectionSync.afterPass,
-  });
-  // The PagerDuty source: built beside the forge client, polling the
-  // same pass through the kernel's legacy leg. A config the source
-  // cannot serve (no token, no watchable services, an unusable url)
-  // reads null and the forge watches carry on alone; readConfig has
-  // already said why on its named line. The stamp machinery is the
-  // kernel's own, passed in, not forked.
-  const pagerdutyConfig = PagerDutySource.readConfig(ctx);
-  if (pagerdutyConfig) {
-    pagerduty = new PagerDutySource({
-      config: pagerdutyConfig,
-      ctx,
-      debug,
-      patchStamps,
-      readStamps,
-      isStopped: kernel.isStopped,
-      failedWrites: kernel.failedWrites,
-    });
-  }
-
-  // The Linear source: built beside the PagerDuty leg, polling the same
-  // pass through its kernel leg. A config the source cannot serve (no
-  // token, no watchable projects, an unusable url) reads null and the
-  // other sources carry on alone; readConfig has already said why on
-  // its named line. The stamp machinery is the kernel's own, passed in,
-  // not forked.
-  const linearConfig = LinearSource.readConfig(ctx);
-  if (linearConfig) {
-    linear = new LinearSource({
-      config: linearConfig,
-      ctx,
-      debug,
-      patchStamps,
-      readStamps,
-      isStopped: kernel.isStopped,
-      failedWrites: kernel.failedWrites,
-    });
-  }
-
-  // OpenCode's plugin contract awaited the returned cleanup; the daemon
-  // main awaits it on shutdown the same way. The kernel's steps run
-  // first (timer, event subscription, the poll-pass wait, stopped),
-  // each even when the one before throws; then the caller's tool
-  // dispose when one was handed in; then this file's own steps.
-  const step = async (name, fn) => {
-    try {
-      await fn();
-    } catch (error) {
-      console.error(`[forgejo-watcher] cleanup: ${name} failed: ${error}`);
-    }
-  };
+    config,
+    watcherOptions,
+  );
+  // The legacy sources: built beside the forge client, polling the same
+  // pass through the kernel's legacy legs. A config a source cannot
+  // serve reads null and the other watches carry on alone.
+  legs.attach(ctx, debug, kernel);
   return {
     kernel,
     debug,
@@ -282,11 +89,336 @@ export const composeWatcher = async ({
     // points: daemon.ts starts the receiver pushing into the queue and
     // the hook diagnosis reading the hooks lists.
     ingest,
-    hooksOf,
-    cleanup: async () => {
-      await kernel.cleanup();
-      if (disposeTools) await step("tool registration", disposeTools);
-      await step("projection", () => projectionSync.close());
+    hooksOf: reads.hooksOf,
+    cleanup: composeCleanup(kernel, disposeTools, projectionSync),
+  };
+};
+
+// The kernel's assembly: the REST client and reads built over it, the
+// ingest queue (PRJ-542: the receiver's verified deliveries push into
+// it per repo, and each push wakes the kernel), the forge source, the
+// opt-in sources, the legacy legs, the projection, and the kernel over
+// them. The REST client is stateless and built once: no connection
+// phase, no session to hold or clean up — a read that fails says so
+// through its own site's discipline and the next pass retries.
+const composeKernel = (
+  ctx: unknown,
+  debug: Debug,
+  config: {
+    pollMs: number;
+    dbPath: string;
+    forge: { url: string; token: string };
+  },
+  watcherOptions: Record<string, unknown>,
+) => {
+  const forge = forgeClient(config.forge);
+  const reads = forgeReads(forge);
+  const ingest = createIngestQueue({ wake: () => kernel.wake(), debug });
+  const source = forgeSourceFor(reads, debug, ingest);
+  const optIn = optInSources(watcherOptions, debug);
+  const legs = legacyLegs();
+  const projectionSync = projectionFor(
+    reads,
+    config.dbPath,
+    debug,
+    () => kernel,
+  );
+  const kernel = kernelFor(
+    ctx,
+    debug,
+    config,
+    watcherOptions,
+    source,
+    optIn.sources,
+    legs.legs,
+    projectionSync,
+  );
+  return { ingest, kernel, reads, projectionSync, legs };
+};
+// The forge source's config first: a missing base url or token, or a
+// bad poll cadence, is fatal here — the daemon main exits named, the
+// unit says so, and the session-side tools answer that the daemon is
+// off. (The source's ready says the same without throwing; the
+// exit-on-misconfig is today's plugin-level throw, kept for the
+// daemon where the failure is loud in systemd.)
+const watcherConfigOf = (
+  ctx: unknown,
+): {
+  watcherOptions: Record<string, unknown>;
+  config: ReturnType<
+    ReturnType<typeof forgejoReady> extends never
+      ? never
+      : (r: Record<string, unknown>) => {
+          ok: true;
+          config: {
+            pollMs: number;
+            dbPath: string;
+            forge: { url: string; token: string };
+          };
+        }
+  >;
+} => {
+  const watcherOptions = watcherOptionsOf(ctx);
+  const ready = forgejoReady(watcherOptions);
+  if (!ready.ok) throw new Error(ready.reason);
+  return { watcherOptions, config: ready.config };
+};
+
+// The watcher block out of the host context: the options record when
+// one rides, an empty record for a host without any.
+const watcherOptionsOf = (ctx: unknown): Record<string, unknown> =>
+  ctx &&
+  isRecord((ctx as Record<string, unknown>).options) &&
+  isRecord((ctx as Record<string, unknown>).options.watcher)
+    ? ((ctx as Record<string, unknown>).options.watcher as Record<
+        string,
+        unknown
+      >)
+    : {};
+
+// The REST reads, one per forge surface. Each answers through zod at
+// the boundary (parsePullList and the entities' schemas in the
+// projection's modules; parseRunRows here) and throws named on a
+// failure — the route and the status, never the credential.
+const forgeReads = (forge: ReturnType<typeof forgeClient>) => ({
+  prListPage: (owner: string, name: string, page: number, limit: number) =>
+    forge.get(`/repos/${owner}/${name}/pulls`, {
+      // The open set, verified live 2026-11-18 against the deployed
+      // route (x-total-count answers the open set, not every PR ever):
+      // the walk's budget scales with open PRs, not history.
+      state: "open",
+      page,
+      limit,
+    }),
+  prRecord: (owner: string, name: string, index: number) =>
+    forge.get(`/repos/${owner}/${name}/pulls/${index}`),
+  reviewsOf: (owner: string, name: string, index: number, limit: number) =>
+    forge.get(`/repos/${owner}/${name}/pulls/${index}/reviews`, { limit }),
+  commitStatuses: (owner: string, name: string, sha: string, limit: number) =>
+    forge.get(`/repos/${owner}/${name}/commits/${sha}/statuses`, { limit }),
+  branchesOf: (owner: string, name: string, page: number, limit: number) =>
+    forge.get(`/repos/${owner}/${name}/branches`, { page, limit }),
+  runsOfHead: (owner: string, name: string, headSha: string, limit: number) =>
+    forge.get(`/repos/${owner}/${name}/actions/runs`, {
+      head_sha: headSha,
+      limit,
+    }),
+  runRecord: (owner: string, name: string, runId: number) =>
+    forge.get(`/repos/${owner}/${name}/actions/runs/${runId}`),
+  runJobs: (owner: string, name: string, runId: number) =>
+    forge.get(`/repos/${owner}/${name}/actions/runs/${runId}/jobs`),
+  jobLog: (owner: string, name: string, runId: number, jobId: number) =>
+    forge.getLog(
+      `/repos/${owner}/${name}/actions/runs/${runId}/jobs/${jobId}/logs`,
+      { max_bytes: LOG_TAIL_BYTES },
+    ),
+  // The hooks read (PRJ-542): the missing-hook self-diagnosis's read,
+  // one hooks list per watched repo per diagnosis round.
+  hooksOf: (owner: string, name: string) =>
+    forge.get(`/repos/${owner}/${name}/hooks`),
+});
+
+// The opt-in sources beside the forge source: the Slack source when the
+// config's slack block is present (the linear leg's opt-in pattern — an
+// absent block is silent; a block that cannot be served has said why on
+// its named line, and the other sources carry on alone), and the GitHub
+// source when its block is present (a daemon without the block never
+// sees the source at all). Both register through the kernel's source
+// contract, so their watches ride the same registry and tool surface as
+// the forge's.
+const optInSources = (
+  watcherOptions: Record<string, unknown>,
+  debug: Debug,
+) => {
+  const slackConfig = readSlackConfig(watcherOptions);
+  const slackSource = slackConfig
+    ? new SlackSource({ reads: slackReads(slackConfig), debug: debug })
+    : null;
+  const githubSource = isRecord(watcherOptions.github)
+    ? new GitHubSource({ debug: debug })
+    : null;
+  return {
+    sources: [
+      ...(slackSource ? [slackSource] : []),
+      ...(githubSource ? [githubSource] : []),
+    ],
+  };
+};
+
+// The forge source over the composition's reads, with the ingest half
+// beside it: the queue's entries drain at each pass ahead of the REST
+// reads (PRJ-542).
+const forgeSourceFor = (
+  reads: ReturnType<typeof forgeReads>,
+  debug: Debug,
+  ingest: unknown,
+): ForgejoSource =>
+  new ForgejoSource(
+    {
+      prRecord: reads.prRecord,
+      reviewsOf: reads.reviewsOf,
+      runsOfHead: reads.runsOfHead,
+      runRecord: reads.runRecord,
+      runJobs: reads.runJobs,
+      jobLog: reads.jobLog,
+      branchesOf: reads.branchesOf,
     },
+    debug,
+    ingest as never,
+  );
+
+// The projection sync: its own module holds the db holder, the open-PR
+// walk, and the per-repo sync; its afterPass stage rides the kernel's
+// pass below.
+const projectionFor = (
+  reads: ReturnType<typeof forgeReads>,
+  dbPath: string,
+  debug: Debug,
+  getKernel: () => unknown,
+) =>
+  createProjectionSync({
+    reads: {
+      prListPage: reads.prListPage,
+      prRecord: reads.prRecord,
+      reviewsOf: reads.reviewsOf,
+      commitStatuses: reads.commitStatuses,
+    },
+    debug,
+    dbPath,
+    getKernel,
+  });
+
+// The kernel: the poll pass, the registry, the adoption walk, the
+// delivery discipline. The projection rides the pass's after-stage,
+// sharing the memo; the PagerDuty and Linear sources ride as legacy
+// legs until their migration onto the contract (a later slice).
+const kernelFor = (
+  ctx: unknown,
+  debug: Debug,
+  config: { pollMs: number },
+  watcherOptions: Record<string, unknown>,
+  source: ForgejoSource,
+  sources: unknown[],
+  legs: Array<{ id: string; poll: () => Promise<void> }>,
+  projectionSync: { afterPass: unknown },
+) =>
+  createWatcherKernel({
+    ctx,
+    debug,
+    pollMs: config.pollMs,
+    config: watcherOptions,
+    sources: [source, ...sources] as never,
+    legs,
+    afterPass: projectionSync.afterPass as never,
+  });
+
+// The PagerDuty source built beside the forge client, polling the same
+// pass through the kernel's legacy leg. Null when the config read
+// cannot serve the source (readConfig has already said why on its
+// named line).
+const pagerdutySourceOf = (
+  ctx: unknown,
+  debug: Debug,
+  kernel: { isStopped: () => boolean; failedWrites: Set<string> },
+): PagerDutySource | null => {
+  const config = PagerDutySource.readConfig(ctx);
+  if (!config) return null;
+  return new PagerDutySource({
+    config,
+    ctx,
+    debug,
+    patchStamps,
+    readStamps,
+    isStopped: kernel.isStopped,
+    failedWrites: kernel.failedWrites,
+  });
+};
+
+// The Linear source built beside the PagerDuty leg, same shape.
+const linearSourceOf = (
+  ctx: unknown,
+  debug: Debug,
+  kernel: { isStopped: () => boolean; failedWrites: Set<string> },
+): LinearSource | null => {
+  const config = LinearSource.readConfig(ctx);
+  if (!config) return null;
+  return new LinearSource({
+    config,
+    ctx,
+    debug,
+    patchStamps,
+    readStamps,
+    isStopped: kernel.isStopped,
+    failedWrites: kernel.failedWrites,
+  });
+};
+
+// The legacy legs' poll closures, defined before the kernel exists so
+// they can ride the kernel's legs list; the sources attach after, when
+// the kernel's stamp machinery is handed to them.
+const legacyLegs = (): {
+  legs: Array<{ id: string; poll: () => Promise<void> }>;
+  attach: (
+    ctx: unknown,
+    debug: Debug,
+    kernel: {
+      isStopped: () => boolean;
+      failedWrites: Set<string>;
+    },
+  ) => void;
+} => {
+  let pagerduty: PagerDutySource | null = null;
+  let linear: LinearSource | null = null;
+  const legs = [
+    {
+      id: "pagerduty",
+      poll: async () => {
+        if (pagerduty) await pagerduty.poll();
+      },
+    },
+    {
+      id: "linear",
+      poll: async () => {
+        if (linear) await linear.poll();
+      },
+    },
+  ];
+  const attach = (
+    ctx: unknown,
+    debug: Debug,
+    kernel: { isStopped: () => boolean; failedWrites: Set<string> },
+  ): void => {
+    const pagerdutySource = pagerdutySourceOf(ctx, debug, kernel);
+    if (pagerdutySource) pagerduty = pagerdutySource;
+    // The Linear source: built beside the PagerDuty leg, polling the
+    // same pass through its kernel leg. A config the source cannot
+    // serve reads null and the other sources carry on alone.
+    const linearSource = linearSourceOf(ctx, debug, kernel);
+    if (linearSource) linear = linearSource;
+  };
+  return { legs, attach };
+};
+
+// OpenCode's plugin contract awaited the returned cleanup; the daemon
+// main awaits it on shutdown the same way. The kernel's steps run
+// first (timer, event subscription, the poll-pass wait, stopped),
+// each even when the one before throws; then the caller's tool
+// dispose when one was handed in; then the projection's close.
+const composeCleanup = (
+  kernel: { cleanup: () => Promise<void> },
+  disposeTools: (() => unknown) | undefined,
+  projectionSync: { close: () => Promise<void> },
+): (() => Promise<void>) => {
+  const step = async (name: string, fn: () => unknown) => {
+    try {
+      await fn();
+    } catch (error) {
+      console.error(`[forgejo-watcher] cleanup: ${name} failed: ${error}`);
+    }
+  };
+  return async () => {
+    await kernel.cleanup();
+    if (disposeTools) await step("tool registration", disposeTools);
+    await step("projection", () => projectionSync.close());
   };
 };

@@ -266,7 +266,9 @@ class SessionStartTests(_HookCase):
         self.assertTrue(context.endswith(self.hook.SESSION_CLOSING))
 
     def test_the_closing_matches_the_opencode_plugin(self):
-        plugin = (Path(__file__).resolve().parents[3] / "opencode-client" / "memory.ts").read_text()
+        plugin = (
+            Path(__file__).resolve().parents[3] / "opencode-client" / "memory-core.ts"
+        ).read_text()
         self.assertIn(self.hook.SESSION_CLOSING, plugin)
 
     def test_no_facts_means_no_fetch_instruction(self):

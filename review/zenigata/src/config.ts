@@ -317,9 +317,13 @@ function refuseForeignVariables(env: Record<string, string | undefined>): void {
 }
 
 /** Parse configuration from an environment-shaped record. */
-export function loadConfig(env: Record<string, string | undefined>): Config {
-  refuseForeignVariables(env);
-  const stateDir = required(env, "ZENIGATA_STATE_DIR");
+// The config's construction from the validated reads: every field is one
+// named environment variable through the schema helpers above. The
+// literals' defaults are the deployment surface the hm-module renders.
+function configFrom(
+  env: Record<string, string | undefined>,
+  stateDir: string,
+): Config {
   return {
     listenPort: int(env, "ZENIGATA_LISTEN_PORT", portSchema, 8471),
     stateDir,
@@ -347,6 +351,19 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     agent: optional(env, "ZENIGATA_AGENT") ?? "zenigata-reviewer",
     worktreesDir:
       optional(env, "ZENIGATA_WORKTREES_DIR") ?? `${stateDir}/worktrees`,
+    ...turnFields(env),
+  };
+}
+
+// The timeouts and the retry policy: the turn loop's cadence and budget,
+// the retention window, and the redelivery gate.
+function turnFields(env: Record<string, string | undefined>): {
+  turnPollSeconds: number;
+  turnBudgetSeconds: number;
+  retentionWindowSeconds: number;
+  retryPolicy: Config["retryPolicy"];
+} {
+  return {
     turnPollSeconds: int(env, "ZENIGATA_TURN_POLL_SECONDS", secondsSchema, 3),
     turnBudgetSeconds: int(
       env,
@@ -367,4 +384,10 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
       "never",
     ),
   };
+}
+
+export function loadConfig(env: Record<string, string | undefined>): Config {
+  refuseForeignVariables(env);
+  const stateDir = required(env, "ZENIGATA_STATE_DIR");
+  return configFrom(env, stateDir);
 }

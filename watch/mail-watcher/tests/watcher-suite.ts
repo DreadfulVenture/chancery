@@ -1,0 +1,477 @@
+import http from "node:http";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { boot as harnessBoot } from "./watcher-harness.ts";
+
+// The watcher as OpenCode 2 hosts it, reading the Forgejo REST API
+// directly (the operator's ruling on #89): setup() reads the operator's
+// config — the forge's base url and token (the adapter's own environment
+// names), the poll cadence, the projection's db path — registers the
+// watch tools through a ToolEditor, and polls the fake REST server here
+// on 127.0.0.1. The fake serves the routes the poller reads with fixture
+// responses: the pull-request records, their reviews, the commit-status
+// leaves, the branch listing, and the Actions run/job/log reads. There
+// is no MCP layer anymore and none is faked: no tools/list, no
+// handshake, no session — the transport tests died with the MCP client.
+// The projection's own routes are deliberately absent (the pulls list
+// answers 404), so this file exercises the watches alone; the
+// projection's surfaces live in mail-watcher-projection.test.ts.
+// Every fixture URL is example.invalid or loopback; no test leaves the
+// loopback fake or writes outside tmpdir.
+
+type ToolDef = {
+  name: string;
+  description: string;
+  input: unknown;
+  execute: (input: unknown, context: unknown) => Promise<{ content: string }>;
+};
+
+type WatchRow = {
+  id: string;
+  session: string;
+  kind: string;
+  repo: string;
+  ref: string;
+  claimedBy?: string;
+  note?: string;
+  delivered?: Record<string, boolean>;
+};
+
+type SessionRow = {
+  id: string;
+  title?: string;
+  metadata?: Record<string, unknown>;
+};
+
+type RunSpec = {
+  id: number;
+  index_in_repo: number;
+  status: string;
+  commit_sha: string;
+  html_url: string;
+  title: string;
+  event: string;
+  duration: string;
+};
+
+type JobSpec = { id: number; name: string; status: string };
+
+// The review record a reviews read answers, in the fields the live
+// surface carries.
+type ReviewSpec = {
+  id: number;
+  reviewer: string;
+  state: string;
+  url?: string;
+};
+
+// The pull request's own state fields a test wants the PR read to carry;
+// absent ones answer as an open, unmerged pull request.
+type PullState = {
+  state?: string;
+  merged?: boolean;
+  merged_at?: string | null;
+  closed_at?: string | null;
+};
+
+export async function settleOnce() {
+  return new Promise((resolve) => setTimeout(resolve, 2));
+}
+
+export async function waitFor(
+  probe: () => boolean,
+  limit = 800,
+): Promise<void> {
+  for (let i = 0; i < limit; i += 1) {
+    let held = false;
+    try {
+      held = probe();
+    } catch {
+      held = false;
+    }
+    if (held) return;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  throw new Error("waitFor: condition never held");
+}
+
+export async function settle(ticks: number): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) await settleOnce();
+}
+
+// The fake host: sessions, tools, mails, the stamp writes (the watcher
+// registers and settles through ctx.session.update, which the host applies
+// as a whole-record replace — the fake does the same). The mcp domain is
+// gone from the watcher's surface and from the fake.
+export function fakeContext(
+  listRows: SessionRow[] = [],
+  options: unknown = {},
+) {
+  const sessions = new Map<
+    string,
+    SessionRow & { metadata?: Record<string, unknown> }
+  >();
+  for (const row of listRows) {
+    sessions.set(row.id, structuredClone(row));
+  }
+  const tools = new Map<string, ToolDef>();
+  const mails: Array<{ sessionID: string; text: string }> = [];
+  const queue: Array<{ type: string; data: unknown }> = [];
+  let push: (() => void) | undefined;
+
+  const ctx: any = {
+    options,
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) => {
+        const row = sessions.get(sessionID);
+        if (!row) throw new Error("Session.NotFoundError");
+        return structuredClone(row);
+      },
+      list: async (_input?: unknown) => ({
+        data: structuredClone(listRows),
+        cursor: {},
+      }),
+      update: async (input: {
+        sessionID: string;
+        metadata: Record<string, unknown>;
+      }) => {
+        const row = sessions.get(input.sessionID);
+        if (!row) throw new Error("Session.NotFoundError");
+        row.metadata = structuredClone(input.metadata);
+        return { id: row.id };
+      },
+      synthetic: async (input: { sessionID: string; text: string }) => {
+        mails.push(structuredClone(input));
+      },
+    },
+    tool: {
+      transform: async (
+        fn: (editor: { add: (tool: ToolDef) => void }) => void,
+      ) => {
+        const added: ToolDef[] = [];
+        fn({
+          add: (tool: ToolDef) => {
+            added.push(tool);
+            tools.set(tool.name, tool);
+          },
+        });
+        return { dispose: async () => {} };
+      },
+    },
+    event: {
+      subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+        while (!signal.aborted) {
+          while (queue.length) yield queue.shift()!;
+          await new Promise<void>((resolve) => {
+            push = resolve;
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+      },
+    },
+  };
+
+  const emit = async (type: string, data: unknown) => {
+    queue.push({ type, data });
+    push?.();
+    await settleOnce();
+  };
+
+  return { ctx, tools, sessions, mails, emit };
+}
+
+// The fake forge: one loopback REST server answering /api/v1 routes from
+// the fixtures below. Every request is recorded (route and query); a
+// route whose gate is held waits; an outage fails everything.
+type ForgeState = {
+  runs: Map<number, RunSpec>;
+  jobs: Map<number, JobSpec[]>;
+  logs: Map<number, string>;
+  prHeads: Map<string, string>;
+  prStates: Map<string, PullState>;
+  branches: Array<{ name: string; sha: string }>;
+  reviews: Map<string, ReviewSpec[]>;
+  calls: Array<{ method: string; path: string; query: Record<string, string> }>;
+  auth: string[];
+  outage: boolean;
+  // A route's answer waits on its gate (matched by a path fragment).
+  gates: Map<string, Promise<void>>;
+  held: string[];
+  // The status text the failures carry — a body a redaction test fills.
+  echo: string;
+};
+
+export function forgeState(): ForgeState {
+  return {
+    runs: new Map(),
+    jobs: new Map(),
+    logs: new Map(),
+    prHeads: new Map(),
+    prStates: new Map(),
+    branches: [],
+    reviews: new Map(),
+    calls: [],
+    auth: [],
+    outage: false,
+    gates: new Map(),
+    held: [],
+    echo: "",
+  };
+}
+
+export async function startForge(state: ForgeState) {
+  const server = http.createServer((req, res) => {
+    const route = new URL(req.url ?? "/", "http://x");
+    state.auth.push(String(req.headers.authorization ?? ""));
+    const reject = (code: number, text: string) => {
+      res.writeHead(code, { "content-type": "text/plain" });
+      res.end(state.echo ? `${text}${state.echo}` : text);
+    };
+    if (state.outage) {
+      reject(500, "forge outage");
+      return;
+    }
+    const path = route.pathname;
+    state.calls.push({
+      method: req.method ?? "",
+      path,
+      query: Object.fromEntries(route.searchParams.entries()),
+    });
+    const gateKey = state.gates.size
+      ? [...state.gates.keys()].find((fragment) => path.includes(fragment))
+      : undefined;
+    const answerJson = (body: unknown) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    const answerText = (text: string) => {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(state.echo ? `${text}${state.echo}` : text);
+    };
+    const respond = () => {
+      const limit = Math.max(1, Number(route.searchParams.get("limit") ?? 30));
+      const page = Math.max(1, Number(route.searchParams.get("page") ?? 1));
+      const window = <T>(rows: T[]): T[] =>
+        rows.slice((page - 1) * limit, page * limit);
+
+      // /repos/{owner}/{repo}/… for the one repo the fixtures carry.
+      const repoMatch = /^\/api\/v1\/repos\/([^/]+)\/([^/]+)\/(.+)$/.exec(path);
+      if (!repoMatch) {
+        reject(404, "no such route");
+        return;
+      }
+      const [, , , rest] = repoMatch;
+      if (rest === "pulls") {
+        // The projection's list route: deliberately absent in this
+        // file's fake — the watches alone are exercised here.
+        reject(404, "the pulls list is not served here");
+        return;
+      }
+      const pull = /^pulls\/(\d+)(\/reviews)?$/.exec(rest);
+      if (pull) {
+        const index = pull[1];
+        const head = state.prHeads.get(index);
+        const reviews = pull[2] === "/reviews";
+        if (reviews) {
+          const rows = state.reviews.get(index) ?? [];
+          answerJson(
+            window(rows).map((review) => ({
+              id: review.id,
+              user: { login: review.reviewer },
+              state: review.state,
+              ...(review.url ? { html_url: review.url } : {}),
+            })),
+          );
+          return;
+        }
+        if (!head) {
+          reject(404, "get pull request err: The target couldn't be found.");
+          return;
+        }
+        const own = state.prStates.get(index) ?? {};
+        answerJson({
+          number: Number(index),
+          state: own.state ?? "open",
+          merged: own.merged ?? false,
+          merged_at: own.merged_at ?? null,
+          closed_at: own.closed_at ?? null,
+          head: { ref: `refs/pull/${index}/head`, sha: head },
+        });
+        return;
+      }
+      if (rest === "branches") {
+        answerJson(
+          window(state.branches).map((branch) => ({
+            name: branch.name,
+            commit: { id: branch.sha },
+          })),
+        );
+        return;
+      }
+      const runs = rest === "actions/runs";
+      const oneRun = /^actions\/runs\/(\d+)$/.exec(rest);
+      const runJobs = /^actions\/runs\/(\d+)\/jobs$/.exec(rest);
+      const jobLogs = /^actions\/runs\/(\d+)\/jobs\/(\d+)\/logs$/.exec(rest);
+      if (runs) {
+        const sha = route.searchParams.get("head_sha") ?? "";
+        const matches = [...state.runs.values()]
+          .filter((run) => run.commit_sha === sha)
+          .sort((left, right) => left.id - right.id);
+        answerJson({ workflow_runs: window(matches).map(runRow) });
+        return;
+      }
+      if (oneRun) {
+        const run = state.runs.get(Number(oneRun[1]));
+        if (!run) {
+          reject(
+            404,
+            `failed to get workflow run: run with id ${oneRun[1]}: resource does not exist`,
+          );
+          return;
+        }
+        answerJson(runRow(run));
+        return;
+      }
+      if (runJobs) {
+        const jobs = state.jobs.get(Number(runJobs[1])) ?? [];
+        answerJson(jobs);
+        return;
+      }
+      if (jobLogs) {
+        const log = state.logs.get(Number(jobLogs[2]));
+        if (log === undefined) {
+          reject(404, "the job's log could not be found");
+          return;
+        }
+        answerText(log);
+        return;
+      }
+      reject(404, "no such route");
+    };
+
+    const gate = gateKey ? state.gates.get(gateKey) : undefined;
+    if (gate) {
+      state.held.push(gateKey!);
+      void gate.then(() => {
+        respond();
+      });
+      return;
+    }
+    respond();
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  const address = server.address() as { port: number };
+  return {
+    state,
+    url: `http://127.0.0.1:${address.port}`,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise((done) => server.close(done));
+    },
+  };
+}
+
+// The fixture run as the REST row the API answers.
+export const runRow = (run: RunSpec) => ({
+  id: run.id,
+  title: run.title,
+  status: run.status,
+  run_number: run.index_in_repo,
+  head_sha: run.commit_sha,
+  html_url: run.html_url,
+  duration: run.duration,
+});
+
+export const gated = () => {
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { gate, open: () => open() };
+};
+
+export const TOKEN = "forge-token";
+// The projection's default db path would land in the operator's real
+// state home: this file's syncs open it even when the walk refuses (the
+// sweep's stale read). A sandboxed db keeps the header's
+// no-writes-outside-tmpdir claim true.
+export const DB_PATH = join(
+  mkdtempSync(join(tmpdir(), "mail-watcher-state-")),
+  "pr-state.db",
+);
+export const serverOptions = (url: string) => ({
+  watcher: { forgeUrl: url, forgeToken: TOKEN, dbPath: DB_PATH },
+});
+
+// The watcher's plugins entry with just the environment legs overridden
+// per test.
+export const NAMED = (url: string) => serverOptions(url);
+
+export const ENV_KEYS = [
+  "WATCHER_POLL_SECONDS",
+  "FORGEJO_BASE_URL",
+  "FORGEJO_TOKEN",
+] as const;
+
+export async function withEnv(
+  values: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>,
+  fn: () => Promise<void>,
+) {
+  const previous = new Map(
+    ENV_KEYS.map((key) => [key, process.env[key] ?? undefined]),
+  );
+  try {
+    for (const key of ENV_KEYS) {
+      const value = values[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await fn();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+// Setup as the host runs it: inside the plugin batch, then the batch
+// ends and the host's next read of its mcp state rebuilds it.
+export async function boot(fixture: ReturnType<typeof fakeContext>) {
+  const cleanup = await harnessBoot(fixture.ctx);
+  return cleanup;
+}
+
+export const tool = (
+  fixture: ReturnType<typeof fakeContext>,
+  name: string,
+): ToolDef => fixture.tools.get(name)!;
+
+export const makeRun = (over: Partial<RunSpec>): RunSpec => ({
+  id: 18197,
+  index_in_repo: 62,
+  status: "success",
+  commit_sha: "8945c5b991e63715f176ab7d29b451627a577f92",
+  html_url: "https://example.invalid/acme/widgets/actions/runs/62",
+  title: "watched change",
+  event: "pull_request",
+  duration: "24s",
+  ...over,
+});
+
+export const stampedWatches = (
+  fixture: ReturnType<typeof fakeContext>,
+  sessionID: string,
+): WatchRow[] => {
+  const metadata = fixture.sessions.get(sessionID)?.metadata ?? {};
+  const rows = (metadata as Record<string, any>).chancery?.watches;
+  return Array.isArray(rows) ? rows : [];
+};
+
+export const routeCount = (state: ForgeState, pattern: RegExp): number =>
+  state.calls.filter((call) => pattern.test(call.path)).length;
+
+// The pr watch's per-pass lifecycle read.
+export const prReadCount = (state: ForgeState): number =>
+  routeCount(state, /\/pulls\/\d+$/);

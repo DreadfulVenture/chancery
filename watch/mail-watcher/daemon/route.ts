@@ -101,66 +101,12 @@ export const startRoute = ({
     const inner = http.createServer(async (request, response) => {
       const url = new URL(request.url ?? "/", `http://127.0.0.1`);
       try {
-        if (
-          request.method === "POST" &&
-          (url.pathname === "/register" || url.pathname === "/forget")
-        ) {
-          // The body is read exactly once per request: the stream does
-          // not replay.
-          const body = await bodyOf(request);
-          const sessionID =
-            typeof body.sessionID === "string" ? body.sessionID.trim() : "";
-          if (!sessionID) {
-            json(response, 400, {
-              error: `the ${url.pathname.slice(1)} request carries no session id`,
-            });
-            return;
-          }
-          if (url.pathname === "/register") {
-            const outcome = await register(body, sessionID);
-            json(response, 200, outcome);
-            return;
-          }
-          const id = typeof body.id === "string" ? body.id.trim() : "";
-          if (!id) {
-            json(response, 400, {
-              error: "the forget request carries no watch id",
-            });
-            return;
-          }
-          await forget(id, sessionID);
-          json(response, 200, { ok: true, id });
-          return;
-        }
-        if (request.method === "GET" && url.pathname === "/list") {
-          const sessionID = url.searchParams.get("session")?.trim() ?? "";
-          if (!sessionID) {
-            json(response, 400, {
-              error: "the list request carries no session id",
-            });
-            return;
-          }
-          const rows = await stampsOf(sessionID);
-          json(response, 200, { ok: true, rows: rows ?? [] });
-          return;
-        }
-        if (request.method === "GET" && url.pathname === "/state") {
-          const repo = url.searchParams.get("repo")?.trim() ?? "";
-          const board = await stateOf(repo || null);
-          if (isRecord(board) && typeof board.unavailable === "string") {
-            json(response, 200, { ok: false, error: board.unavailable });
-            return;
-          }
-          json(response, 200, {
-            ok: true,
-            ...(repo ? { repo } : {}),
-            ...board,
-          });
-          return;
-        }
-        json(response, 404, {
-          error: `no route ${request.method} ${url.pathname}`,
-        });
+        await routeRequest(
+          { register, forget, stampsOf, stateOf },
+          request,
+          response,
+          url,
+        );
       } catch (error) {
         // A domain error (a bad kind, a claimed watch, a stamp write
         // that failed) is the caller's to see: the kernel's own error
@@ -188,3 +134,100 @@ export const startRoute = ({
       });
     });
   });
+
+type Incoming = IncomingMessage & { method?: string };
+
+// One request's route: the two register-family posts, the two reads,
+// and the 404 for anything else.
+const routeRequest = async (
+  deps: RouteDeps,
+  request: Incoming,
+  response: ServerResponse,
+  url: URL,
+): Promise<void> => {
+  if (
+    request.method === "POST" &&
+    (url.pathname === "/register" || url.pathname === "/forget")
+  ) {
+    await registerOrForget(deps, request, response, url);
+    return;
+  }
+  if (request.method === "GET" && url.pathname === "/list") {
+    await listStamps(deps, response, url);
+    return;
+  }
+  if (request.method === "GET" && url.pathname === "/state") {
+    await readState(deps, response, url);
+    return;
+  }
+  json(response, 404, {
+    error: `no route ${request.method} ${url.pathname}`,
+  });
+};
+
+// The body is read exactly once per request: the stream does not
+// replay.
+const registerOrForget = async (
+  deps: RouteDeps,
+  request: Incoming,
+  response: ServerResponse,
+  url: URL,
+): Promise<void> => {
+  const body = await bodyOf(request);
+  const sessionID =
+    typeof body.sessionID === "string" ? body.sessionID.trim() : "";
+  if (!sessionID) {
+    json(response, 400, {
+      error: `the ${url.pathname.slice(1)} request carries no session id`,
+    });
+    return;
+  }
+  if (url.pathname === "/register") {
+    const outcome = await deps.register(body, sessionID);
+    json(response, 200, outcome);
+    return;
+  }
+  const id = typeof body.id === "string" ? body.id.trim() : "";
+  if (!id) {
+    json(response, 400, {
+      error: "the forget request carries no watch id",
+    });
+    return;
+  }
+  await deps.forget(id, sessionID);
+  json(response, 200, { ok: true, id });
+};
+
+const listStamps = async (
+  deps: RouteDeps,
+  response: ServerResponse,
+  url: URL,
+): Promise<void> => {
+  const sessionID = url.searchParams.get("session")?.trim() ?? "";
+  if (!sessionID) {
+    json(response, 400, {
+      error: "the list request carries no session id",
+    });
+    return;
+  }
+  const rows = await deps.stampsOf(sessionID);
+  json(response, 200, { ok: true, rows: rows ?? [] });
+};
+
+const readState = async (
+  deps: RouteDeps,
+  response: ServerResponse,
+  url: URL,
+): Promise<void> => {
+  const repo = url.searchParams.get("repo")?.trim() ?? "";
+  const board = await deps.stateOf(repo || null);
+  if (isRecord(board) && typeof board.unavailable === "string") {
+    json(response, 200, { ok: false, error: board.unavailable });
+    return;
+  }
+  json(response, 200, {
+    ok: true,
+    ...(repo ? { repo } : {}),
+    ...board,
+  });
+};

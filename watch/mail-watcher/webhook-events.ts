@@ -197,35 +197,7 @@ export const normalizeForgejoDelivery = (
   // and a PENDING review is an unsubmitted draft — the same drop the
   // REST reader applies.
   if (isRecord(payload.pull_request) && isRecord(payload.review)) {
-    const review = payload.review;
-    if (action !== "submitted") return null;
-    const state = stringOf(review.state)?.trim() ?? "";
-    if (state.toUpperCase() === "PENDING") return null;
-    const index = prIndexOf(payload.pull_request);
-    const reviewId = intOf(review.id);
-    const reviewer =
-      isRecord(review.user) && typeof review.user.login === "string"
-        ? review.user.login.trim()
-        : "";
-    if (index === undefined || reviewId === undefined || !state || !reviewer)
-      return null;
-    const url = stringOf(review.html_url);
-    return {
-      family: "pr-review",
-      repo,
-      index,
-      reviewId,
-      event: {
-        id: reviewDedupeId(repo, index, reviewId),
-        type: "review",
-        fields: [
-          { kind: "id", name: "review", value: String(reviewId) },
-          { kind: "ref", name: "reviewer", value: reviewer },
-          { kind: "status", name: "review-state", value: state },
-          ...(url ? [{ kind: "url", name: "review-url", value: url }] : []),
-        ],
-      },
-    };
+    return reviewDelivery(repo, action, payload.pull_request, payload.review);
   }
 
   // The pr family: the close is the pr watch's one terminal wake. The
@@ -233,32 +205,7 @@ export const normalizeForgejoDelivery = (
   // the how and the timestamp ride the merged flags exactly as the REST
   // lifecycle read maps them.
   if (isRecord(payload.pull_request)) {
-    const pull = payload.pull_request;
-    if (action !== "closed") return null;
-    const index = prIndexOf(pull);
-    if (index === undefined) return null;
-    const merged = pull.merged === true;
-    const at = merged ? stringOf(pull.merged_at) : stringOf(pull.closed_at);
-    const updated = stringOf(pull.updated_at) ?? at ?? "";
-    return {
-      family: "pr-close",
-      repo,
-      index,
-      event: {
-        id: prDedupeId(repo, index, "closed", updated),
-        type: "closed",
-        terminal: true,
-        fields: [
-          { kind: "id", name: "lifecycle", value: "closed" },
-          {
-            kind: "status",
-            name: "how",
-            value: merged ? "merged" : "closed unmerged",
-          },
-          ...(at ? [{ kind: "measure", name: "closed-at", value: at }] : []),
-        ],
-      },
-    };
+    return closeDelivery(repo, action, payload.pull_request);
   }
 
   // The run family: a run that reached a terminal status wakes the run
@@ -269,39 +216,7 @@ export const normalizeForgejoDelivery = (
   // has no content-derived id to carry: nothing is queued, and the REST
   // backstop covers it.
   if (isRecord(payload.workflow_run)) {
-    const run = payload.workflow_run;
-    const runId = intOf(run.id);
-    const status = stringOf(run.status)?.trim().toLowerCase() ?? "";
-    const updated = stringOf(run.updated_at) ?? stringOf(run.updated);
-    if (
-      runId === undefined ||
-      !action ||
-      !updated ||
-      !TERMINAL_STATUSES.has(status)
-    )
-      return null;
-    const url = stringOf(run.html_url);
-    const sha = stringOf(run.head_sha);
-    const indexInRepo = intOf(run.run_number) ?? intOf(run.index_in_repo);
-    return {
-      family: "run",
-      repo,
-      runId,
-      ...(sha !== undefined ? { headSha: sha } : {}),
-      event: {
-        id: runDedupeId(repo, runId, action, updated),
-        type: "run",
-        fields: [
-          { kind: "id", name: "run", value: String(runId) },
-          { kind: "status", name: "run-status", value: status },
-          ...(url ? [{ kind: "url", name: "run-url", value: url }] : []),
-          ...(sha ? [{ kind: "ref", name: "sha", value: sha }] : []),
-          ...(indexInRepo !== undefined
-            ? [{ kind: "measure", name: "index", value: String(indexInRepo) }]
-            : []),
-        ],
-      },
-    };
+    return runDelivery(repo, action, payload.workflow_run);
   }
 
   // The job family (workflow_job): the per-status job events the v17
@@ -309,6 +224,120 @@ export const normalizeForgejoDelivery = (
   // wake this watcher carries — the verdict is the run's — so the
   // delivery answers and nothing is queued.
   return null;
+};
+
+// The review family's ingest entry: the review's id the once-only
+// marker, the reviewer and state and url the mail renders.
+const reviewDelivery = (
+  repo: string,
+  action: unknown,
+  pull: Record<string, unknown>,
+  review: Record<string, unknown>,
+): IngestEntry | null => {
+  if (action !== "submitted") return null;
+  const state = stringOf(review.state)?.trim() ?? "";
+  if (state.toUpperCase() === "PENDING") return null;
+  const index = prIndexOf(pull);
+  const reviewId = intOf(review.id);
+  const reviewer =
+    isRecord(review.user) && typeof review.user.login === "string"
+      ? review.user.login.trim()
+      : "";
+  if (index === undefined || reviewId === undefined || !state || !reviewer)
+    return null;
+  const url = stringOf(review.html_url);
+  return {
+    family: "pr-review",
+    repo,
+    index,
+    reviewId,
+    event: {
+      id: reviewDedupeId(repo, index, reviewId),
+      type: "review",
+      fields: [
+        { kind: "id", name: "review", value: String(reviewId) },
+        { kind: "ref", name: "reviewer", value: reviewer },
+        { kind: "status", name: "review-state", value: state },
+        ...(url ? [{ kind: "url", name: "review-url", value: url }] : []),
+      ],
+    },
+  };
+};
+
+// The pr family's ingest entry: the close, how and closed-at riding the
+// merged flags exactly as the REST lifecycle read maps them.
+const closeDelivery = (
+  repo: string,
+  action: unknown,
+  pull: Record<string, unknown>,
+): IngestEntry | null => {
+  if (action !== "closed") return null;
+  const index = prIndexOf(pull);
+  if (index === undefined) return null;
+  const merged = pull.merged === true;
+  const at = merged ? stringOf(pull.merged_at) : stringOf(pull.closed_at);
+  const updated = stringOf(pull.updated_at) ?? at ?? "";
+  return {
+    family: "pr-close",
+    repo,
+    index,
+    event: {
+      id: prDedupeId(repo, index, "closed", updated),
+      type: "closed",
+      terminal: true,
+      fields: [
+        { kind: "id", name: "lifecycle", value: "closed" },
+        {
+          kind: "status",
+          name: "how",
+          value: merged ? "merged" : "closed unmerged",
+        },
+        ...(at ? [{ kind: "measure", name: "closed-at", value: at }] : []),
+      ],
+    },
+  };
+};
+
+// The run family's ingest entry: a terminal delivery only, its
+// content-derived id from the action and updated_at, the head sha the
+// run watches match by.
+const runDelivery = (
+  repo: string,
+  action: unknown,
+  run: Record<string, unknown>,
+): IngestEntry | null => {
+  const runId = intOf(run.id);
+  const status = stringOf(run.status)?.trim().toLowerCase() ?? "";
+  const updated = stringOf(run.updated_at) ?? stringOf(run.updated);
+  if (
+    runId === undefined ||
+    !action ||
+    !updated ||
+    !TERMINAL_STATUSES.has(status)
+  )
+    return null;
+  const url = stringOf(run.html_url);
+  const sha = stringOf(run.head_sha);
+  const indexInRepo = intOf(run.run_number) ?? intOf(run.index_in_repo);
+  return {
+    family: "run",
+    repo,
+    runId,
+    ...(sha !== undefined ? { headSha: sha } : {}),
+    event: {
+      id: runDedupeId(repo, runId, action, updated),
+      type: "run",
+      fields: [
+        { kind: "id", name: "run", value: String(runId) },
+        { kind: "status", name: "run-status", value: status },
+        ...(url ? [{ kind: "url", name: "run-url", value: url }] : []),
+        ...(sha ? [{ kind: "ref", name: "sha", value: sha }] : []),
+        ...(indexInRepo !== undefined
+          ? [{ kind: "measure", name: "index", value: String(indexInRepo) }]
+          : []),
+      ],
+    },
+  };
 };
 
 // The REST side's webhook-form absorb for the pr family: a close the

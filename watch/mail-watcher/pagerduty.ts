@@ -351,6 +351,90 @@ type ClaimsRow = {
 // marked and nothing was delivered.
 type SettleOutcome = "seen" | "retry" | "gone";
 
+// The config's token field: the plugins entry's token, or the host
+// environment's PAGERDUTY_TOKEN. Null (the source off, the case named
+// on its line) when neither carries a usable one.
+function pdTokenOf(block: Record<string, unknown>): string | null {
+  const env = typeof process === "object" ? process.env : {};
+  const rawToken = block.token ?? env.PAGERDUTY_TOKEN;
+  if (
+    typeof rawToken !== "string" ||
+    rawToken.trim() === "" ||
+    rawToken.trim() === "null"
+  ) {
+    console.error(
+      "[forgejo-watcher] the pagerduty source is off: no api token — set options.watcher.pagerduty.token on the watcher's plugins entry, or PAGERDUTY_TOKEN in the host's environment",
+    );
+    return null;
+  }
+  return rawToken.trim();
+}
+
+// The config's url field: the REST api's http(s) base, trailing slashes
+// trimmed. Null (the source off, the case named) when the url is
+// unusable.
+function pdUrlOf(block: Record<string, unknown>): string | null {
+  const env = typeof process === "object" ? process.env : {};
+  const rawUrl = block.url ?? env.PAGERDUTY_API_URL ?? PD_DEFAULT_URL;
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("not http(s)");
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    console.error(
+      `[forgejo-watcher] the pagerduty source is off: url must be the PagerDuty REST api's http(s) base (got ${JSON.stringify(rawUrl)})`,
+    );
+    return null;
+  }
+}
+
+// The config's services: the watchable entries, dropped individually
+// with their named line; null when nothing watchable survives.
+function pdServicesOf(
+  block: Record<string, unknown>,
+): PagerDutyServiceEntry[] | null {
+  const services: PagerDutyServiceEntry[] = [];
+  const watched = new Set<string>();
+  const rawServices = Array.isArray(block.services) ? block.services : [];
+  for (const raw of rawServices) {
+    const service =
+      isRecord(raw) && typeof raw.service === "string"
+        ? raw.service.trim()
+        : "";
+    const wake =
+      isRecord(raw) && typeof raw.wake === "string" ? raw.wake.trim() : "";
+    const note =
+      isRecord(raw) && typeof raw.note === "string" ? raw.note.trim() : "";
+    if (!service || !wake) {
+      console.error(
+        "[forgejo-watcher] a pagerduty services entry is dropped: its service (the PagerDuty service id) and wake (the director session to wake) must both be non-empty strings",
+      );
+      continue;
+    }
+    if (watched.has(service)) {
+      console.error(
+        `[forgejo-watcher] the pagerduty service ${service} is watched twice; the later entry is dropped`,
+      );
+      continue;
+    }
+    watched.add(service);
+    services.push({
+      service,
+      wake,
+      ...(note ? { note: note.slice(0, 200) } : {}),
+    });
+  }
+  if (services.length === 0) {
+    console.error(
+      "[forgejo-watcher] the pagerduty source is off: no watchable services under options.watcher.pagerduty.services — each entry needs the PagerDuty service id (service) and the session to wake (wake)",
+    );
+    return null;
+  }
+  return services;
+}
+
 export class PagerDutySource {
   /**
    * The PagerDuty side of the watcher config. Null — the source off —
@@ -365,73 +449,13 @@ export class PagerDutySource {
     const watcher = isRecord(options.watcher) ? options.watcher : {};
     const block = isRecord(watcher.pagerduty) ? watcher.pagerduty : null;
     if (!block) return null;
-
-    const env = typeof process === "object" ? process.env : {};
-    const rawToken = block.token ?? env.PAGERDUTY_TOKEN;
-    if (
-      typeof rawToken !== "string" ||
-      rawToken.trim() === "" ||
-      rawToken.trim() === "null"
-    ) {
-      console.error(
-        "[forgejo-watcher] the pagerduty source is off: no api token — set options.watcher.pagerduty.token on the watcher's plugins entry, or PAGERDUTY_TOKEN in the host's environment",
-      );
-      return null;
-    }
-
-    const rawUrl = block.url ?? env.PAGERDUTY_API_URL ?? PD_DEFAULT_URL;
-    let url: string;
-    try {
-      const parsed = new URL(String(rawUrl).trim());
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        throw new Error("not http(s)");
-      }
-      url = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
-    } catch {
-      console.error(
-        `[forgejo-watcher] the pagerduty source is off: url must be the PagerDuty REST api's http(s) base (got ${JSON.stringify(rawUrl)})`,
-      );
-      return null;
-    }
-
-    const services: PagerDutyServiceEntry[] = [];
-    const watched = new Set<string>();
-    const rawServices = Array.isArray(block.services) ? block.services : [];
-    for (const raw of rawServices) {
-      const service =
-        isRecord(raw) && typeof raw.service === "string"
-          ? raw.service.trim()
-          : "";
-      const wake =
-        isRecord(raw) && typeof raw.wake === "string" ? raw.wake.trim() : "";
-      const note =
-        isRecord(raw) && typeof raw.note === "string" ? raw.note.trim() : "";
-      if (!service || !wake) {
-        console.error(
-          "[forgejo-watcher] a pagerduty services entry is dropped: its service (the PagerDuty service id) and wake (the director session to wake) must both be non-empty strings",
-        );
-        continue;
-      }
-      if (watched.has(service)) {
-        console.error(
-          `[forgejo-watcher] the pagerduty service ${service} is watched twice; the later entry is dropped`,
-        );
-        continue;
-      }
-      watched.add(service);
-      services.push({
-        service,
-        wake,
-        ...(note ? { note: note.slice(0, 200) } : {}),
-      });
-    }
-    if (services.length === 0) {
-      console.error(
-        "[forgejo-watcher] the pagerduty source is off: no watchable services under options.watcher.pagerduty.services — each entry needs the PagerDuty service id (service) and the session to wake (wake)",
-      );
-      return null;
-    }
-    return { token: rawToken.trim(), url, services };
+    const token = pdTokenOf(block);
+    if (token === null) return null;
+    const url = pdUrlOf(block);
+    if (url === null) return null;
+    const services = pdServicesOf(block);
+    if (services === null) return null;
+    return { token, url, services };
   }
 
   config: PagerDutyConfig;
@@ -596,63 +620,82 @@ export class PagerDutySource {
     const found = (rows ?? []).find(
       (candidate) => candidate?.id === id && candidate?.kind === PD_KIND,
     );
-    if (found) {
-      const delivered: Record<string, boolean> = isRecord(found.delivered)
-        ? ({ ...found.delivered } as Record<string, boolean>)
-        : {};
-      const markedAt: Record<string, string> = isRecord(found.markedAt)
-        ? ({ ...found.markedAt } as Record<string, string>)
-        : {};
-      const stale = this.staleDelivered(id, delivered, markedAt);
-      if (stale.length > 0) {
-        const pruned = await this.patchStamps(
-          this.ctx,
-          this.debug,
-          entry.wake,
-          (freshRows) => {
-            const row = freshRows.find(
-              (candidate) =>
-                candidate?.id === id && candidate?.kind === PD_KIND,
-            );
-            if (!row) return null;
-            const rowDelivered: Record<string, boolean> = isRecord(
-              row.delivered,
-            )
-              ? ({ ...row.delivered } as Record<string, boolean>)
-              : {};
-            const rowMarkedAt: Record<string, string> = isRecord(row.markedAt)
-              ? ({ ...row.markedAt } as Record<string, string>)
-              : {};
-            const fresh = this.staleDelivered(id, rowDelivered, rowMarkedAt);
-            if (fresh.length === 0) return null;
-            for (const incidentId of fresh) {
-              delete rowDelivered[incidentId];
-              delete rowMarkedAt[incidentId];
-            }
-            row.delivered = rowDelivered;
-            row.markedAt = rowMarkedAt;
-            return freshRows;
-          },
-        );
-        if (pruned === false) {
-          // The write failed: the stamp still owns the stale markers,
-          // so this pass's copy keeps them (they cannot re-wake — the
-          // window keeps their ids out of the read) and the caller
-          // reads false; the next pass re-ensures and re-prunes.
-          return false;
-        }
-        // Null: the patch aborted on the fresh read — another writer
-        // pruned first and nothing was left to drop, or the claims row
-        // left. The stamp is then ahead of this copy or gone with it;
-        // this pass's view prunes either way, and no dropped id can
-        // reappear.
-        for (const incidentId of stale) {
-          delete delivered[incidentId];
-          delete markedAt[incidentId];
-        }
-      }
-      return { id, delivered };
+    if (found) return this.adoptedRow(entry, id, found);
+    return this.stampNewRow(entry, id);
+  }
+
+  // The row found on the target's stamp: the stale markers pruned on a
+  // fresh read through the machinery (never from this pass's copy, so a
+  // marker another writer added in between survives), and the row's
+  // delivered markers carried out.
+  private async adoptedRow(
+    entry: PagerDutyServiceEntry,
+    id: string,
+    found: StampRow,
+  ): Promise<ClaimsRow | false | undefined> {
+    const delivered: Record<string, boolean> = isRecord(found.delivered)
+      ? ({ ...found.delivered } as Record<string, boolean>)
+      : {};
+    const markedAt: Record<string, string> = isRecord(found.markedAt)
+      ? ({ ...found.markedAt } as Record<string, string>)
+      : {};
+    const stale = this.staleDelivered(id, delivered, markedAt);
+    if (stale.length > 0 && (await this.pruneStale(entry, id)) === false) {
+      // The write failed: the stamp still owns the stale markers,
+      // so this pass's copy keeps them (they cannot re-wake — the
+      // window keeps their ids out of the read) and the caller
+      // reads false; the next pass re-ensures and re-prunes.
+      return false;
     }
+    // Null: the patch aborted on the fresh read — another writer
+    // pruned first and nothing was left to drop, or the claims row
+    // left. The stamp is then ahead of this copy or gone with it;
+    // this pass's view prunes either way, and no dropped id can
+    // reappear.
+    for (const incidentId of stale) {
+      delete delivered[incidentId];
+      delete markedAt[incidentId];
+    }
+    return { id, delivered };
+  }
+
+  // The stale markers' prune: the fresh read's rows patched (only the
+  // ids stale there are dropped — a marker another writer added in
+  // between survives). Answers false when the write failed; a null
+  // answer rides as a no-op (the stamp is ahead of this copy or gone).
+  private async pruneStale(
+    entry: PagerDutyServiceEntry,
+    id: string,
+  ): Promise<boolean | null | undefined> {
+    return this.patchStamps(this.ctx, this.debug, entry.wake, (freshRows) => {
+      const row = freshRows.find(
+        (candidate) => candidate?.id === id && candidate?.kind === PD_KIND,
+      );
+      if (!row) return null;
+      const rowDelivered: Record<string, boolean> = isRecord(row.delivered)
+        ? ({ ...row.delivered } as Record<string, boolean>)
+        : {};
+      const rowMarkedAt: Record<string, string> = isRecord(row.markedAt)
+        ? ({ ...row.markedAt } as Record<string, string>)
+        : {};
+      const fresh = this.staleDelivered(id, rowDelivered, rowMarkedAt);
+      if (fresh.length === 0) return null;
+      for (const incidentId of fresh) {
+        delete rowDelivered[incidentId];
+        delete rowMarkedAt[incidentId];
+      }
+      row.delivered = rowDelivered;
+      row.markedAt = rowMarkedAt;
+      return freshRows;
+    });
+  }
+
+  // The fresh registration: the claims row stamped with an empty
+  // delivered map.
+  private async stampNewRow(
+    entry: PagerDutyServiceEntry,
+    id: string,
+  ): Promise<ClaimsRow | false | undefined> {
     const next = await this.patchStamps(
       this.ctx,
       this.debug,
@@ -691,34 +734,8 @@ export class PagerDutySource {
     if (this.isStopped()) return "gone";
     const id = this.rowIdOf(entry);
     const attempt = `${id} ${incident.id}`;
-    let spent = false;
-    const next = await this.patchStamps(
-      this.ctx,
-      this.debug,
-      entry.wake,
-      (rows) => {
-        const row = rows.find(
-          (candidate) => candidate?.id === id && candidate?.kind === PD_KIND,
-        );
-        if (!row) return null;
-        if (isRecord(row.delivered) && row.delivered[incident.id]) {
-          if (this.failedWrites.has(attempt)) return rows;
-          spent = true;
-          return null;
-        }
-        row.delivered = {
-          ...(isRecord(row.delivered) ? row.delivered : {}),
-          [incident.id]: true,
-        };
-        // The marker's write moment: the prune's age key (the read's
-        // date window bounds how long the id can ever reappear).
-        row.markedAt = {
-          ...(isRecord(row.markedAt) ? row.markedAt : {}),
-          [incident.id]: new Date().toISOString(),
-        };
-        return rows;
-      },
-    );
+    const mail = incidentMail(entry, id, incident);
+    const { spent, next } = await this.markIncident(entry, id, incident);
     if (spent) {
       this.debug("incident.already", {
         service: entry.service,
@@ -739,14 +756,60 @@ export class PagerDutySource {
       return "retry";
     }
     this.failedWrites.delete(attempt);
+    await this.sendIncidentMail(entry, incident, mail);
+    return "seen";
+  }
+
+  // The stamp write: the incident's marker rides the row's delivered
+  // map, markedAt carrying the write moment (the prune's age key — the
+  // read's date window bounds how long the id can ever reappear).
+  private async markIncident(
+    entry: PagerDutyServiceEntry,
+    id: string,
+    incident: ParsedIncident,
+  ): Promise<{ spent: boolean; next: unknown }> {
+    let spent = false;
+    const next = await this.patchStamps(
+      this.ctx,
+      this.debug,
+      entry.wake,
+      (rows) => {
+        const row = rows.find(
+          (candidate) => candidate?.id === id && candidate?.kind === PD_KIND,
+        );
+        if (!row) return null;
+        if (isRecord(row.delivered) && row.delivered[incident.id]) {
+          if (this.failedWrites.has(`${id} ${incident.id}`)) return rows;
+          spent = true;
+          return null;
+        }
+        row.delivered = {
+          ...(isRecord(row.delivered) ? row.delivered : {}),
+          [incident.id]: true,
+        };
+        row.markedAt = {
+          ...(isRecord(row.markedAt) ? row.markedAt : {}),
+          [incident.id]: new Date().toISOString(),
+        };
+        return rows;
+      },
+    );
+    return { spent, next };
+  }
+
+  // The mail leg: sent after the marker write committed; a delivery
+  // that throws says its own undelivered op, so a debug trace never
+  // reads a missed wake as landed (review 339's 16312).
+  private async sendIncidentMail(
+    entry: PagerDutyServiceEntry,
+    incident: ParsedIncident,
+    mail: string,
+  ): Promise<void> {
     try {
       await this.ctx.session.synthetic({
         sessionID: entry.wake,
-        text: incidentMail(entry, id, incident),
+        text: mail,
       });
-      // The delivered op only ever names a delivery that did not throw
-      // (review 339's 16312): a failed one logs its own op below the
-      // error, so a debug trace never reads a missed wake as landed.
       this.debug("incident.delivered", {
         service: entry.service,
         incident: incident.id,
@@ -761,7 +824,6 @@ export class PagerDutySource {
         error: String(error),
       });
     }
-    return "seen";
   }
 
   async pollService(
@@ -770,23 +832,13 @@ export class PagerDutySource {
   ): Promise<void> {
     if (this.isStopped()) return;
     const id = this.rowIdOf(entry);
-    let mine = this.held.get(entry.service);
-    if (!mine) {
-      mine = { seen: new Set<string>(), gone: false };
-      this.held.set(entry.service, mine);
-    }
-
+    const mine = this.heldOf(entry);
     // The claims row first: a gone target costs the pass nothing
     // further, and the row's delivered markers seed this pass's skip
     // set.
     const ensured = await this.ensureRow(entry);
     if (ensured === undefined) {
-      if (!mine.gone) {
-        mine.gone = true;
-        console.error(
-          `[forgejo-watcher] the pagerduty wake target ${entry.wake} for service ${entry.service} is not a live session; nothing is delivered to it while it is gone`,
-        );
-      }
+      this.noteGone(mine, entry);
       return;
     }
     if (mine.gone) {
@@ -796,6 +848,56 @@ export class PagerDutySource {
     if (ensured === false) return;
     mine.seen = new Set(Object.keys(ensured.delivered ?? {}));
 
+    const { read, why } = await this.readIncidents(entry, deadline);
+    this.noteWhy(entry.service, why);
+    // A cap or an unreadable answer leaves this pass's rows unwoken —
+    // the next pass reads them again from the walk's start. The budget
+    // is not one of those: what the walk read before it stopped still
+    // settles, so the wake set stays the read's and the bound defers
+    // nothing it read.
+    if (why && !(read !== null && read.budgetSpent)) return;
+    if (read === null) return;
+    await this.settleIncidents(entry, id, mine, read.rows);
+  }
+
+  // The pass's per-service held state, created on first sight.
+  private heldOf(entry: PagerDutyServiceEntry): {
+    seen: Set<string>;
+    gone: boolean;
+  } {
+    let mine = this.held.get(entry.service);
+    if (!mine) {
+      mine = { seen: new Set<string>(), gone: false };
+      this.held.set(entry.service, mine);
+    }
+    return mine;
+  }
+
+  // A gone target is said once, on the transition.
+  private noteGone(
+    mine: { seen: Set<string>; gone: boolean },
+    entry: PagerDutyServiceEntry,
+  ): void {
+    if (mine.gone) return;
+    mine.gone = true;
+    console.error(
+      `[forgejo-watcher] the pagerduty wake target ${entry.wake} for service ${entry.service} is not a live session; nothing is delivered to it while it is gone`,
+    );
+  }
+
+  // The triggered-incidents read for this pass, and the why line its
+  // incompleteness carries (the empty string for a complete read).
+  private async readIncidents(
+    entry: PagerDutyServiceEntry,
+    deadline: number,
+  ): Promise<{
+    read: {
+      rows: ParsedIncident[];
+      capped: boolean;
+      budgetSpent: boolean;
+    } | null;
+    why: string;
+  }> {
     let read: {
       rows: ParsedIncident[];
       capped: boolean;
@@ -816,23 +918,23 @@ export class PagerDutySource {
     if (!why && read !== null && read.budgetSpent) {
       why = `the pagerduty leg ran out its ${this.budgetLabel} pass budget; the walk reads no further this pass`;
     }
-    this.noteWhy(entry.service, why);
-    // A cap or an unreadable answer leaves this pass's rows unwoken —
-    // the next pass reads them again from the walk's start. The budget
-    // is not one of those: what the walk read before it stopped still
-    // settles, so the wake set stays the read's and the bound defers
-    // nothing it read.
-    if (why && !(read !== null && read.budgetSpent)) return;
-    if (read === null) return;
+    return { read, why };
+  }
 
-    for (const incident of read.rows) {
+  // The incidents settled once each: a spent marker skips its incident
+  // — unless this instance's own failed write still owes that id its
+  // mail: the marker then persisted under a failed-reported write, and
+  // only the settle delivers the owed mail (its patch returns the rows
+  // unchanged, the write commits, failedWrites retires).
+  private async settleIncidents(
+    entry: PagerDutyServiceEntry,
+    id: string,
+    mine: { seen: Set<string> },
+    rows: ParsedIncident[],
+  ): Promise<void> {
+    for (const incident of rows) {
       if (this.isStopped()) break;
       const attempt = `${id} ${incident.id}`;
-      // A spent marker skips its incident — unless this instance's own
-      // failed write still owes that id its mail: the marker then
-      // persisted under a failed-reported write, and only the settle
-      // below delivers the owed mail (its patch returns the rows
-      // unchanged, the write commits, failedWrites retires).
       if (mine.seen.has(incident.id) && !this.failedWrites.has(attempt)) {
         continue;
       }

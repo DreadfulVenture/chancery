@@ -211,33 +211,548 @@ interface RunState {
 
 // The pipeline's trigger lives on the contract: runReview takes a forge
 // review re-request, the whole trigger surface.
+
+// The git stage's body: validated refs, the canonical clone fetched
+// current, the per-PR worktree rebuilt at the head SHA (prune-then-add,
+// one deregister-retry on a stale registration), and the checked-out
+// SHA verified against the request. Every ref-controlled value is
+// validated before git runs: the argv must never gain an option.
+async function reviewWorktree(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  shape: {
+    headRef: string;
+    baseRef: string;
+    headSha: string;
+    cloneUrl: string;
+  },
+  state: RunState,
+): Promise<{ dir: string }> {
+  validateGitInputs(shape);
+  const worktreeDir = `${ctx.config.worktreesDir}/${worktreeDirName(event.repo, event.pr)}`;
+  state.worktreeDir = worktreeDir;
+  const cloneDir = await refreshCanonicalClone(ctx, event, shape);
+  await addWorktreeWithRecovery(ctx, event, shape, cloneDir, worktreeDir);
+  await verifyCheckedOutSha(ctx, worktreeDir, shape.headSha);
+  return { dir: worktreeDir };
+}
+
+// The ref/SHA/URL validation the git stage runs before any git argv: the
+// argv must never gain an option, and the URL must parse as a clone url
+// (validation only — the URL itself reaches git, not this parsed value).
+function validateGitInputs(shape: {
+  headRef: string;
+  baseRef: string;
+  headSha: string;
+  cloneUrl: string;
+}): void {
+  if (shape.headRef.startsWith("-") || shape.baseRef.startsWith("-")) {
+    throw new Error(
+      `ref name looks like a git option (head ${shape.headRef}, base ${shape.baseRef})`,
+    );
+  }
+  if (!/^[0-9a-fA-F]{40}$/.test(shape.headSha)) {
+    throw new Error(`head SHA ${shape.headSha} is not a 40-hex commit id`);
+  }
+  parseCloneUrl(shape.cloneUrl);
+}
+
+// The canonical clone, fetched current for this run's refs: ensured, then
+// fetched with the credentialed URL so the clone stays fresh without a
+// persisted remote. The "--" ends option parsing: a ref name can never
+// become an option again.
+async function refreshCanonicalClone(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  shape: { headRef: string; baseRef: string; cloneUrl: string },
+): Promise<string> {
+  const cloneDir = await ensureCanonicalClone({
+    stateDir: ctx.config.stateDir,
+    repo: event.repo,
+    cloneUrl: shape.cloneUrl,
+  });
+  await fetchCanonicalClone({
+    dir: cloneDir,
+    cloneUrl: shape.cloneUrl,
+    refs: [shape.headRef, shape.baseRef],
+  });
+  return cloneDir;
+}
+
+// The per-PR worktree rebuilt at the head SHA: rm the old directory,
+// prune the clone's stale registrations, add, and on a stale-registration
+// refusal deregister through the cleanup helper and retry exactly once.
+async function addWorktreeWithRecovery(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  shape: { headSha: string },
+  cloneDir: string,
+  worktreeDir: string,
+): Promise<void> {
+  await mkdir(ctx.config.worktreesDir, { recursive: true });
+  await rm(worktreeDir, { recursive: true, force: true });
+  // A registration for this path can survive the rm above: a run
+  // that died between add and cleanup, a failed install, or a manual
+  // state-dir tidy leaves the clone holding an entry whose directory
+  // is gone, and `worktree add` then refuses the path. Prune first so
+  // the stale case needs no recovery attempt; if the add still fails,
+  // deregister through the cleanup helper and retry the add exactly
+  // once. A failure after that surfaces as any stage failure does.
+  await pruneCanonicalWorktrees({ canonicalCloneDir: cloneDir });
+  try {
+    await addReviewWorktree({
+      canonicalCloneDir: cloneDir,
+      worktreeDir,
+      sha: shape.headSha,
+    });
+  } catch (error) {
+    ctx.logger.info(
+      `the review worktree add for ${event.repo}#${event.pr} failed; deregistering and retrying once: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    await removeReviewWorktree({
+      worktreesDir: ctx.config.worktreesDir,
+      worktreeDir,
+      canonicalCloneDir: cloneDir,
+    });
+    await addReviewWorktree({
+      canonicalCloneDir: cloneDir,
+      worktreeDir,
+      sha: shape.headSha,
+    });
+  }
+}
+
+// The checked-out SHA verified against the request: a mismatched
+// worktree is a clone fault, never a review input.
+async function verifyCheckedOutSha(
+  ctx: Ctx,
+  worktreeDir: string,
+  headSha: string,
+): Promise<void> {
+  const checkedOut = (
+    await git(["rev-parse", "HEAD"], { cwd: worktreeDir })
+  ).trim();
+  if (checkedOut !== headSha) {
+    throw new Error(
+      `checked-out SHA ${checkedOut} does not match requested ${headSha}`,
+    );
+  }
+}
+
+// The intake guard: the requester's login and the repo allowlists, and
+// the PR must not be a fork. A guard refusal is a GuardSkip — the run
+// settles skipped, and the journal keeps the why.
+async function intakeGuard(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  state: RunState,
+) {
+  const { config, forge } = ctx;
+  if (
+    !config.allowedLogins.some(
+      (login) => login.toLowerCase() === event.requesterLogin.toLowerCase(),
+    )
+  ) {
+    throw new GuardSkip(
+      `requester ${event.requesterLogin} is not in the allowed logins`,
+    );
+  }
+  const fetched = await forge.getPullRequest(event.repo, event.pr);
+  if (fetched.isFork) {
+    throw new GuardSkip(`PR ${event.repo}#${event.pr} is from a fork`);
+  }
+  if (
+    config.allowedRepos.length > 0 &&
+    !config.allowedRepos.includes(event.repo)
+  ) {
+    throw new GuardSkip(`repository ${event.repo} is not in the allowed repos`);
+  }
+  state.headSha = fetched.headSha;
+  return fetched;
+}
+
+// Recall is advisory: stored corrections improve the review, and a
+// memory outage must not fail it. Scope by cwd (the review's worktree
+// checkout) so read and write resolve the same workspace through the
+// daemon's resolver.
+async function recallCorrections(
+  memory: Ctx["memory"],
+  dir: string,
+  logger: Ctx["logger"],
+) {
+  return memory
+    .recall("review corrections", { cwd: dir })
+    .catch((error: unknown) => {
+      logger.error(
+        `memory recall failed, continuing without stored corrections: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return [];
+    });
+}
+
+// The review stage: one prompt, the session's own skill flow, and its
+// posting. The session ends its reply with the status line the
+// bookkeeping stage records.
+async function reviewSession(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  shape: {
+    headRef: string;
+    baseRef: string;
+    headSha: string;
+    title: string;
+    body: string;
+  },
+  dir: string,
+  controller: AbortController,
+  state: RunState,
+): Promise<string | undefined> {
+  const { config, sessions, memory, logger, persona } = ctx;
+  state.sessionId = await sessions.createSession(dir, config.agent, {
+    signal: controller.signal,
+  });
+  // The live row carries the session id from here on (PRJ-538): the
+  // status page reads the session's turn-by-turn log through the
+  // driver with it while the run runs.
+  ctx.tracker.markSession(event.eventId, state.sessionId);
+  const recalls = await recallCorrections(memory, dir, logger);
+  await sessions.prompt(
+    state.sessionId!,
+    reviewPrompt({
+      persona,
+      repo: event.repo,
+      pr: event.pr,
+      headRef: shape.headRef,
+      baseRef: shape.baseRef,
+      headSha: shape.headSha,
+      title: shape.title,
+      body: shape.body,
+      recalls,
+    }),
+    { signal: controller.signal },
+  );
+  return sessions.readOutput(state.sessionId!, { signal: controller.signal });
+}
+
+// The bookkeeping stage: the status line is the run's outcome; the
+// adapter lookup fills the record with what actually landed, so the
+// runs table and the reply index keep their shape.
+async function bookkeep(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  finalReply: string | undefined,
+  lookupPostedReview: () => Promise<boolean>,
+  state: RunState,
+): Promise<void> {
+  const { logger } = ctx;
+  if (finalReply === undefined) {
+    throw new Error("the session produced no reply");
+  }
+  const status = parseStatusReply(finalReply);
+  if (status === undefined) {
+    throw new Error(
+      `the final reply carried no review-status line: ${JSON.stringify(outputHead(finalReply))}`,
+    );
+  }
+  if (status === "posted") {
+    const found = await lookupPostedReview();
+    state.outcome = "posted";
+    if (!found) {
+      logger.info(
+        `bookkeeping for ${event.repo}#${event.pr}: the session reported posted and no landed review matched (repo, pr, head); the record stays thin and the reply index goes unfilled`,
+      );
+    }
+    return;
+  }
+  throw new Error("the session reported the review failed");
+}
+
+// The run's deadline: the race abandons the body on timeout but does not
+// stop it, so every stage after intake checks the cancelled flag at its
+// entry: a timed-out run creates no clone, no session, and no prompt. A
+// failed or timed-out run records itself and reaches for nothing — the
+// journal is the failure surface, and the review the session may have
+// posted is on the forge regardless. The stage name rides the timer so
+// the TimedOutError names the stage in flight.
+
+/**
+ * Bookkeeping's one read: ask the adapter what the session posted for
+ * this (repo, pr, head). The runs table and the reply index want the
+ * review's landed shape — verdict, comment refs, body — and the
+ * adapter is the read surface for what actually landed. Bounded twice
+ * — the signal aborts the fetch at 30s and the race gives up at 30s —
+ * so a hung adapter cannot wedge the run. A lookup that fails or finds
+ * nothing leaves the record thin (outcome stands as the status line
+ * said it; the reply index goes unfilled for that review).
+ */
+async function lookupPostedReview(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  state: RunState,
+): Promise<boolean> {
+  const { forge, logger } = ctx;
+  try {
+    const found = await withTimeout(
+      forge.getPostedReview(event.repo, event.pr, state.headSha ?? "", {
+        signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+      }),
+      LOOKUP_TIMEOUT_MS,
+    );
+    if (found === null) {
+      return false;
+    }
+    state.posted = {
+      reviewCommentId: found.reviewCommentId,
+      commentRefs: found.commentRefs,
+    };
+    state.body = found.body;
+    state.comments = found.comments;
+    state.verdict = found.verdict;
+    state.inlineComments = found.comments.length;
+    return true;
+  } catch (error) {
+    logger.error(
+      `the bookkeeping lookup for ${event.repo}#${event.pr} failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return false;
+  }
+}
+
+// The settled run's counter: the retry policy's gate reads it live here
+// and from the journal at the next boot.
+function recordSettledRun(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  outcome: ReviewRecord["outcome"],
+): void {
+  ctx.index.recordRun({
+    repo: event.repo,
+    pr: event.pr,
+    eventId: event.eventId,
+    outcome,
+  });
+}
+// The race's settlement: a GuardSkip settles the run skipped; anything
+// else names the stage and settles failed. A failed run records itself
+// and reaches for nothing: the journal (with the stage and the failure
+// message) is the operator surface, and the review the session may have
+// posted is on the forge regardless.
+function settleRunFailure(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  error: unknown,
+  currentStage: string,
+  state: RunState,
+): void {
+  const { logger } = ctx;
+  if (error instanceof GuardSkip) {
+    state.outcome = "skipped";
+    logger.info(`skipped ${event.repo}#${event.pr}: ${error.message}`);
+    return;
+  }
+  const stageName = error instanceof TimedOutError ? error.stage : currentStage;
+  const message = error instanceof Error ? error.message : String(error);
+  state.outcome = "failed";
+  state.failure = { stage: stageName, message };
+  logger.error(
+    `review failed for ${event.repo}#${event.pr} in ${stageName}: ${message}`,
+  );
+  logger.info(
+    `failed run for ${event.repo}#${event.pr}; the journal record is the record`,
+  );
+}
+
+// The settlement ledger: the reply index current before the journal
+// append (a reply may target this review's comments moments after the
+// forge post, and the index must already know them), then the journal,
+// the projection row, and the metric. Everything here is settlement
+// bookkeeping: a failure (an index or journal write the disk refuses, a
+// metrics family typo) must settle the run, not crash the process.
+
+// The posted review's reply index, kept current before the journal
+// append: a reply may target this review's comments moments after the
+// forge post, and the index must already know them. A failed index write
+// is said and the run still settles.
+function indexPostedReview(
+  ctx: Ctx,
+  record: ReviewRecord,
+  state: RunState,
+): void {
+  if (
+    state.outcome !== "posted" ||
+    state.posted === undefined ||
+    state.comments === undefined
+  ) {
+    return;
+  }
+  try {
+    ctx.index.addPosted({
+      repo: record.repo,
+      pr: record.pr,
+      reviewId: record.reviewId,
+      body: state.body ?? "",
+      comments: state.comments,
+      posted: state.posted,
+    });
+  } catch (error) {
+    ctx.logger.error(
+      `indexing the posted review failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+async function settleLedger(
+  ctx: Ctx,
+  record: ReviewRecord,
+  state: RunState,
+): Promise<void> {
+  const { config, logger, metrics } = ctx;
+  indexPostedReview(ctx, record, state);
+  try {
+    await appendJournal(journalPath(config.stateDir), record);
+  } catch (error) {
+    logger.error(
+      `appending the review record failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  // The projection row follows the journal line at the same lifecycle
+  // point; the write logs and moves on when it fails.
+  ctx.statusDb.apply(record, "the review record");
+  try {
+    metrics.inc("zenigata_reviews_total", {
+      repo: record.repo,
+      status: state.outcome,
+    });
+  } catch (error) {
+    logger.error(
+      `counting the review failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+// The immediate teardown (window 0): neither cleanup step may await
+// unbounded work, so each races a 15s timeout and logs-and-moves-on when
+// it fires. With the retention window on, the run leaves its session and
+// worktree standing and hands them to the sweep through the journal
+// record (it carries their ids and the finished stamp), which retires
+// them once they are older than the window. The abandoned promise's
+// eventual rejection is handled by the race above.
+async function settleCleanup(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  state: RunState,
+): Promise<void> {
+  const { config, sessions, logger } = ctx;
+  if (config.retentionWindowSeconds !== 0) return;
+  if (state.sessionId !== undefined) {
+    try {
+      await withTimeout(sessions.dispose(state.sessionId), CLEANUP_TIMEOUT_MS);
+    } catch (error) {
+      logger.error(
+        `disposing the review session failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  if (state.worktreeDir !== undefined) {
+    try {
+      await withTimeout(
+        removeReviewWorktree({
+          worktreesDir: config.worktreesDir,
+          worktreeDir: state.worktreeDir,
+          canonicalCloneDir: canonicalCloneDir(config.stateDir, event.repo),
+        }),
+        CLEANUP_TIMEOUT_MS,
+      );
+    } catch (error) {
+      logger.error(
+        `removing the worktree failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+}
+
 export async function runReview(
   ctx: Ctx,
   event: ReviewRequestedEvent,
 ): Promise<RunSummary> {
-  const { config, forge, sessions, memory, logger, clock, metrics, persona } =
-    ctx;
   const state: RunState = {
     phases: [],
     inlineComments: 0,
     outcome: "failed",
   };
-  let currentStage = "intake";
+  const frame = reviewFrame(ctx, event, state);
+  try {
+    // The race abandons the body on timeout, but the body keeps running:
+    // the no-op catch keeps the abandoned body's eventual rejection (the
+    // bookkeeping refusal, a late error) from crashing the process, and
+    // the surviving failure path has already journaled the run.
+    const bodyPromise = reviewBody(ctx, event, frame, state);
+    bodyPromise.catch(() => {});
+    await Promise.race([bodyPromise, frame.timeout]).catch((error) =>
+      settleRunFailure(ctx, event, error, frame.currentStage(), state),
+    );
 
-  const stage = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
-    const started = clock.now();
-    currentStage = name;
+    const record = reviewRecord(
+      event,
+      state,
+      frame.startedAt,
+      ctx.config.retentionWindowSeconds > 0,
+      ctx.clock.now(),
+    );
+    // The retry policy's run counter must see this run whether it settled
+    // in this process or after a restart: the live index counts it here,
+    // and loadIndex counts it from the journal at the next boot.
+    recordSettledRun(ctx, event, state.outcome);
+    await settleLedger(ctx, record, state);
+    return {
+      outcome: state.outcome,
+      verdict: state.verdict,
+      inlineComments: state.inlineComments,
+      headSha: state.headSha,
+      phases: state.phases,
+      failure: state.failure,
+    };
+  } finally {
+    frame.clearTimer();
+    await settleCleanup(ctx, event, state);
+  }
+}
+
+// The stage tracker: one phase's duration rides the histogram at the
+// stage's close, and the live tracker carries the stage name while it
+// runs. A cancelled run already settled elsewhere: the abandoned body's
+// phase durations would distort the histogram, so only the journal
+// record keeps them (via the phases push above).
+function stageTracker(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  state: RunState,
+  stageName: { stage: string },
+  cancelled: () => boolean,
+) {
+  return async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const started = ctx.clock.now();
+    stageName.stage = name;
     ctx.tracker.markStage(event.eventId, name);
     try {
       return await fn();
     } finally {
-      const durationMs = clock.now() - started;
+      const durationMs = ctx.clock.now() - started;
       state.phases.push({ phase: name, durationMs });
-      // A cancelled run already settled elsewhere: the abandoned body's
-      // phase durations would distort the histogram, so only the journal
-      // record keeps them (via the phases push above).
-      if (!cancelled) {
-        metrics.observe(
+      if (!cancelled()) {
+        ctx.metrics.observe(
           "zenigata_review_phase_seconds",
           { phase: name },
           durationMs / 1000,
@@ -245,6 +760,19 @@ export async function runReview(
       }
     }
   };
+}
+
+// The run's frame: the stage tracker (each phase's duration rides the
+// histogram), the deadline and its timer, the cancelled flag the stage
+// bodies check at their entry, the controller whose abort cuts the
+// session calls' in-flight fetches, and the timeout promise the race
+// runs against.
+function reviewFrame(ctx: Ctx, event: ReviewRequestedEvent, state: RunState) {
+  const { config, clock } = ctx;
+  // The in-flight stage's name, written by the stage tracker and read by
+  // the timeout's TimedOutError and the race's failure settlement.
+  const stageName = { stage: "intake" };
+  const stage = stageTracker(ctx, event, state, stageName, () => fired);
 
   const startedAt = clock.now();
   const deadline = startedAt + config.reviewTimeoutSeconds * 1000;
@@ -255,393 +783,70 @@ export async function runReview(
   // A failed or timed-out run records itself and reaches for nothing —
   // the journal is the failure surface, and the review the session may
   // have posted is on the forge regardless.
-  let cancelled = false;
+  let fired = false;
   const controller = new AbortController();
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
       () => {
-        cancelled = true;
+        fired = true;
         controller.abort();
-        reject(new TimedOutError(currentStage));
+        reject(new TimedOutError(stageName.stage));
       },
       Math.max(1, deadline - clock.now()),
     );
   });
-
-  /**
-   * Bookkeeping's one read: ask the adapter what the session posted for
-   * this (repo, pr, head). The runs table and the reply index want the
-   * review's landed shape — verdict, comment refs, body — and the
-   * adapter is the read surface for what actually landed. Bounded twice
-   * — the signal aborts the fetch at 30s and the race gives up at 30s —
-   * so a hung adapter cannot wedge the run. A lookup that fails or finds
-   * nothing leaves the record thin (outcome stands as the status line
-   * said it; the reply index goes unfilled for that review).
-   */
-  const lookupPostedReview = async (): Promise<boolean> => {
-    try {
-      const found = await withTimeout(
-        forge.getPostedReview(event.repo, event.pr, state.headSha ?? "", {
-          signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-        }),
-        LOOKUP_TIMEOUT_MS,
-      );
-      if (found === null) {
-        return false;
-      }
-      state.posted = {
-        reviewCommentId: found.reviewCommentId,
-        commentRefs: found.commentRefs,
-      };
-      state.body = found.body;
-      state.comments = found.comments;
-      state.verdict = found.verdict;
-      state.inlineComments = found.comments.length;
-      return true;
-    } catch (error) {
-      logger.error(
-        `the bookkeeping lookup for ${event.repo}#${event.pr} failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return false;
-    }
+  return {
+    startedAt,
+    stage,
+    currentStage: () => stageName.stage,
+    cancelled: () => fired,
+    controller,
+    timeout,
+    clearTimer: () => timer !== undefined && clearTimeout(timer),
   };
+}
 
-  const body = async (): Promise<void> => {
-    // Guards.
-    const shape = await stage("intake", async () => {
-      if (
-        !config.allowedLogins.some(
-          (login) => login.toLowerCase() === event.requesterLogin.toLowerCase(),
-        )
-      ) {
-        throw new GuardSkip(
-          `requester ${event.requesterLogin} is not in the allowed logins`,
-        );
-      }
-      const fetched = await forge.getPullRequest(event.repo, event.pr);
-      if (fetched.isFork) {
-        throw new GuardSkip(`PR ${event.repo}#${event.pr} is from a fork`);
-      }
-      if (
-        config.allowedRepos.length > 0 &&
-        !config.allowedRepos.includes(event.repo)
-      ) {
-        throw new GuardSkip(
-          `repository ${event.repo} is not in the allowed repos`,
-        );
-      }
-      state.headSha = fetched.headSha;
-      return fetched;
-    });
+// The staged body: intake's guards, the git stage's worktree, the review
+// stage's session, and the bookkeeping stage's status-line read. Each
+// stage after intake checks the frame's cancelled flag at its entry: a
+// timed-out run creates no clone, no session, and no prompt.
+async function reviewBody(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  frame: ReturnType<typeof reviewFrame>,
+  state: RunState,
+): Promise<void> {
+  const shape = await frame.stage("intake", () =>
+    intakeGuard(ctx, event, state),
+  );
 
-    // Git stage: ensure the persistent canonical clone, fetch the requested
-    // refs into it, and build a disposable per-PR worktree at the head SHA.
-    // Every ref-controlled value is validated before git runs: the argv must
-    // never gain an option.
-    const { dir } = await stage("git", async () => {
-      if (cancelled) {
-        throw new Error("run cancelled");
-      }
-      if (shape.headRef.startsWith("-") || shape.baseRef.startsWith("-")) {
-        throw new Error(
-          `ref name looks like a git option (head ${shape.headRef}, base ${shape.baseRef})`,
-        );
-      }
-      if (!/^[0-9a-fA-F]{40}$/.test(shape.headSha)) {
-        throw new Error(`head SHA ${shape.headSha} is not a 40-hex commit id`);
-      }
-      // Validation only: the URL itself reaches git, not this parsed value.
-      parseCloneUrl(shape.cloneUrl);
-      const worktreeDir = `${config.worktreesDir}/${worktreeDirName(event.repo, event.pr)}`;
-      state.worktreeDir = worktreeDir;
-      await mkdir(config.worktreesDir, { recursive: true });
-      await rm(worktreeDir, { recursive: true, force: true });
-      const cloneDir = await ensureCanonicalClone({
-        stateDir: config.stateDir,
-        repo: event.repo,
-        cloneUrl: shape.cloneUrl,
-      });
-      // The "--" ends option parsing: a ref name can never become an
-      // option again. Fetch with the credentialed URL so the canonical clone
-      // stays current without relying on a persisted remote URL.
-      await fetchCanonicalClone({
-        dir: cloneDir,
-        cloneUrl: shape.cloneUrl,
-        refs: [shape.headRef, shape.baseRef],
-      });
-      // A registration for this path can survive the rm above: a run
-      // that died between add and cleanup, a failed install, or a manual
-      // state-dir tidy leaves the clone holding an entry whose directory
-      // is gone, and `worktree add` then refuses the path. Prune first so
-      // the stale case needs no recovery attempt; if the add still fails,
-      // deregister through the cleanup helper and retry the add exactly
-      // once. A failure after that surfaces as any stage failure does.
-      await pruneCanonicalWorktrees({ canonicalCloneDir: cloneDir });
-      try {
-        await addReviewWorktree({
-          canonicalCloneDir: cloneDir,
-          worktreeDir,
-          sha: shape.headSha,
-        });
-      } catch (error) {
-        logger.info(
-          `the review worktree add for ${event.repo}#${event.pr} failed; deregistering and retrying once: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        await removeReviewWorktree({
-          worktreesDir: config.worktreesDir,
-          worktreeDir,
-          canonicalCloneDir: cloneDir,
-        });
-        await addReviewWorktree({
-          canonicalCloneDir: cloneDir,
-          worktreeDir,
-          sha: shape.headSha,
-        });
-      }
-      const checkedOut = (
-        await git(["rev-parse", "HEAD"], { cwd: worktreeDir })
-      ).trim();
-      if (checkedOut !== shape.headSha) {
-        throw new Error(
-          `checked-out SHA ${checkedOut} does not match requested ${shape.headSha}`,
-        );
-      }
-      return { dir: worktreeDir };
-    });
-
-    // Review stage: one prompt, the session's own skill flow, and its
-    // posting. The session ends its reply with the status line the
-    // bookkeeping stage records.
-    let finalReply: string | undefined;
-    await stage("review", async () => {
-      if (cancelled) {
-        throw new Error("run cancelled");
-      }
-      state.sessionId = await sessions.createSession(dir, config.agent, {
-        signal: controller.signal,
-      });
-      // The live row carries the session id from here on (PRJ-538): the
-      // status page reads the session's turn-by-turn log through the
-      // driver with it while the run runs.
-      ctx.tracker.markSession(event.eventId, state.sessionId);
-      // Recall is advisory: stored corrections improve the review, and a
-      // memory outage must not fail it. Scope by cwd (the review's
-      // worktree checkout) so read and write resolve the same workspace
-      // through the daemon's resolver.
-      const recalls = await memory
-        .recall("review corrections", { cwd: dir })
-        .catch((error: unknown) => {
-          logger.error(
-            `memory recall failed, continuing without stored corrections: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-          return [];
-        });
-      await sessions.prompt(
-        state.sessionId,
-        reviewPrompt({
-          persona,
-          repo: event.repo,
-          pr: event.pr,
-          headRef: shape.headRef,
-          baseRef: shape.baseRef,
-          headSha: shape.headSha,
-          title: shape.title,
-          body: shape.body,
-          recalls,
-        }),
-        { signal: controller.signal },
-      );
-      finalReply = await sessions.readOutput(state.sessionId, {
-        signal: controller.signal,
-      });
-    });
-
-    // Bookkeeping stage: the status line is the run's outcome; the
-    // adapter lookup fills the record with what actually landed, so the
-    // runs table and the reply index keep their shape.
-    await stage("bookkeeping", async () => {
-      if (finalReply === undefined) {
-        throw new Error("the session produced no reply");
-      }
-      const status = parseStatusReply(finalReply);
-      if (status === undefined) {
-        throw new Error(
-          `the final reply carried no review-status line: ${JSON.stringify(outputHead(finalReply))}`,
-        );
-      }
-      if (status === "posted") {
-        const found = await lookupPostedReview();
-        state.outcome = "posted";
-        if (!found) {
-          logger.info(
-            `bookkeeping for ${event.repo}#${event.pr}: the session reported posted and no landed review matched (repo, pr, head); the record stays thin and the reply index goes unfilled`,
-          );
-        }
-        return;
-      }
-      throw new Error("the session reported the review failed");
-    });
-  };
-
-  try {
-    // The race abandons the body on timeout, but the body keeps running.
-    // Attach a no-op catch as a second handler so the abandoned body's
-    // eventual rejection (the bookkeeping stage's refusal, a late error)
-    // never surfaces as an unhandled rejection and crashes the process;
-    // the race below still sees the body's rejection while it is live,
-    // and the surviving failure path has already journaled the run.
-    const bodyPromise = body();
-    bodyPromise.catch(() => {});
-    try {
-      await Promise.race([bodyPromise, timeout]);
-    } catch (error) {
-      if (error instanceof GuardSkip) {
-        state.outcome = "skipped";
-        logger.info(`skipped ${event.repo}#${event.pr}: ${error.message}`);
-      } else {
-        const stageName =
-          error instanceof TimedOutError ? error.stage : currentStage;
-        const message = error instanceof Error ? error.message : String(error);
-        state.outcome = "failed";
-        state.failure = { stage: stageName, message };
-        logger.error(
-          `review failed for ${event.repo}#${event.pr} in ${stageName}: ${message}`,
-        );
-        // A failed run records itself and reaches for nothing: the
-        // journal (with the stage and the failure message) is the
-        // operator surface, and the review the session may have posted
-        // is on the forge regardless.
-        logger.info(
-          `failed run for ${event.repo}#${event.pr}; the journal record is the record`,
-        );
-      }
+  // Git stage: ensure the persistent canonical clone, fetch the requested
+  // refs into it, and build a disposable per-PR worktree at the head SHA.
+  // Every ref-controlled value is validated before git runs: the argv must
+  // never gain an option.
+  const { dir } = await frame.stage("git", async () => {
+    if (frame.cancelled()) {
+      throw new Error("run cancelled");
     }
+    return reviewWorktree(ctx, event, shape, state);
+  });
 
-    const record = reviewRecord(
+  // Review stage: one prompt, the session's own skill flow, and its
+  // posting. The session ends its reply with the status line the
+  // bookkeeping stage records.
+  const finalReply = await frame.stage("review", () =>
+    reviewSession(ctx, event, shape, dir, frame.controller, state),
+  );
+
+  await frame.stage("bookkeeping", () =>
+    bookkeep(
+      ctx,
       event,
+      finalReply,
+      () => lookupPostedReview(ctx, event, state),
       state,
-      startedAt,
-      config.retentionWindowSeconds > 0,
-      clock.now(),
-    );
-    // The retry policy's run counter must see this run whether it settled
-    // in this process or after a restart: the live index counts it here
-    // (under the event's identity), and loadIndex counts it from the
-    // journal at the next boot.
-    ctx.index.recordRun({
-      repo: event.repo,
-      pr: event.pr,
-      eventId: event.eventId,
-      outcome: state.outcome,
-    });
-    // Keep the reply index current before the journal append: a reply may
-    // target this review's comments moments after the forge post, and the
-    // index must already know them. Everything here is settlement
-    // bookkeeping: a failure (an index or journal write the disk refuses,
-    // a metrics family typo) must settle the run, not crash the process.
-    if (
-      state.outcome === "posted" &&
-      state.posted !== undefined &&
-      state.comments !== undefined
-    ) {
-      try {
-        ctx.index.addPosted({
-          repo: event.repo,
-          pr: event.pr,
-          reviewId: record.reviewId,
-          body: state.body ?? "",
-          comments: state.comments,
-          posted: state.posted,
-        });
-      } catch (error) {
-        logger.error(
-          `indexing the posted review failed: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
-    try {
-      await appendJournal(journalPath(config.stateDir), record);
-    } catch (error) {
-      logger.error(
-        `appending the review record failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-    // The projection row follows the journal line at the same lifecycle
-    // point; the write logs and moves on when it fails.
-    ctx.statusDb.apply(record, "the review record");
-    try {
-      metrics.inc("zenigata_reviews_total", {
-        repo: event.repo,
-        status: state.outcome,
-      });
-    } catch (error) {
-      logger.error(
-        `counting the review failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-    return {
-      outcome: state.outcome,
-      verdict: state.verdict,
-      inlineComments: state.inlineComments,
-      headSha: state.headSha,
-      phases: state.phases,
-      failure: state.failure,
-    };
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-    // PRJ-382: with the retention window on, the run leaves its session
-    // and worktree standing and hands them to the sweep through the
-    // journal record (it carries their ids and the finished stamp), which
-    // retires them once they are older than the window. At window 0,
-    // today's immediate teardown applies: neither cleanup step may await
-    // unbounded work, so each races a 15s timeout and logs-and-moves-on
-    // when it fires. The abandoned promise's eventual rejection is
-    // handled by the race above.
-    if (config.retentionWindowSeconds === 0) {
-      if (state.sessionId !== undefined) {
-        try {
-          await withTimeout(
-            sessions.dispose(state.sessionId),
-            CLEANUP_TIMEOUT_MS,
-          );
-        } catch (error) {
-          logger.error(
-            `disposing the review session failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-      if (state.worktreeDir !== undefined) {
-        try {
-          await withTimeout(
-            removeReviewWorktree({
-              worktreesDir: config.worktreesDir,
-              worktreeDir: state.worktreeDir,
-              canonicalCloneDir: canonicalCloneDir(config.stateDir, event.repo),
-            }),
-            CLEANUP_TIMEOUT_MS,
-          );
-        } catch (error) {
-          logger.error(
-            `removing the worktree failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-    }
-  }
+    ),
+  );
 }
 
 function reviewRecord(

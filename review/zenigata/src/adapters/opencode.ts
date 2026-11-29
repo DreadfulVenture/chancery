@@ -309,6 +309,87 @@ const toolErrorText = (error: unknown): string | undefined => {
   return typeof message === "string" ? message : undefined;
 };
 
+// The page's log's turns (PRJ-538), walked oldest first: prompts, replies,
+// tool calls, delivered subagent reports. Everything else — idle markers,
+// bookkeeping, shell records — is runtime plumbing the view stays out of.
+function transcriptFromRecords(
+  items: Array<
+    { type: string; time: { created: number } } & Record<string, unknown>
+  >,
+): SessionTurn[] {
+  const turns: SessionTurn[] = [];
+  for (const item of items) {
+    if (item.type === "user") {
+      turns.push({
+        role: "user",
+        at: item.time.created,
+        // The 2.3.0 User record carries the prompt as a top-level
+        // text field; the content-parts read stays as the fallback
+        // so an older wire shape still renders.
+        text: promptText(item as never),
+      });
+    } else if (item.type === "assistant") {
+      transcriptAssistant(turns, item);
+    } else if (item.type === "synthetic") {
+      const record = item as { text?: unknown };
+      turns.push({
+        role: "report",
+        at: item.time.created,
+        text: typeof record.text === "string" ? record.text : "",
+      });
+    }
+  }
+  return turns;
+}
+
+// One assistant record's turns: the reply text, then each tool call the
+// content parts carry (name, status, input, output, error).
+function transcriptAssistant(
+  turns: SessionTurn[],
+  item: { time: { created: number } } & Record<string, unknown>,
+): void {
+  const record = item as {
+    content?: Array<{
+      type: string;
+      text?: string;
+      name?: string;
+      state?: {
+        status?: string;
+        input?: unknown;
+        content?: Array<{ type: string; text?: string }>;
+        error?: { message?: string } | string;
+      };
+    }>;
+  };
+  const text = (record.content ?? [])
+    .filter((part) => part.type === "text")
+    .map((part) => part.text ?? "")
+    .join("\n");
+  if (text !== "") {
+    turns.push({ role: "assistant", at: item.time.created, text });
+  }
+  for (const part of record.content ?? []) {
+    if (part.type !== "tool") {
+      continue;
+    }
+    const timed = part as { time?: { created?: number } };
+    const at =
+      typeof timed.time?.created === "number" &&
+      Number.isFinite(timed.time.created)
+        ? timed.time.created
+        : item.time.created;
+    turns.push({
+      role: "tool",
+      at,
+      name: part.name ?? "unknown tool",
+      status: part.state?.status ?? "unknown",
+      input: serializeToolInput(part.state?.input),
+      output: partsText(part.state?.content),
+      error: toolErrorText(part.state?.error),
+    });
+  }
+}
+
 class OpenCodeSessionDriver implements SessionDriver {
   private readonly client: ReturnType<typeof OpenCode.make>;
 
@@ -405,6 +486,44 @@ class OpenCodeSessionDriver implements SessionDriver {
     await this.awaitTurn(sessionId, userCreatedMs, opts);
   }
 
+  /**
+   * Await the turn queued at `userCreatedMs` with short state reads: a
+   * failed or not-yet-settled read retries on the next tick, one short
+   * HTTP call at a time, bounded by the turn budget. A stuck turn is
+   * interrupted and the prompt fails; the run's cleanup owns the rest.
+   */
+  private async awaitTurn(
+    sessionId: string,
+    userCreatedMs: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<void> {
+    const pollMs = this.turnPollSeconds * 1000;
+    const backoffCapMs = pollMs * 5;
+    const deadline = this.clock() + this.turnBudgetSeconds * 1000;
+    let delayMs = pollMs;
+    this.jobReadFailure = null;
+    this.lastOpenReason = null;
+    for (;;) {
+      opts?.signal?.throwIfAborted();
+      if (await this.awaitTurnTick(sessionId, userCreatedMs, opts)) return;
+      const remaining = deadline - this.clock();
+      if (remaining <= 0) {
+        await this.exhaustTurnBudget(sessionId);
+      }
+      const waited = this.sleep(Math.min(delayMs, remaining));
+      if (opts?.signal) {
+        // The run's deadline may abort during a tick: wake on the abort
+        // instead of finishing the sleep.
+        await Promise.race([waited, whenAborted(opts.signal)]);
+      } else {
+        await waited;
+      }
+      // Mild backoff over a long turn: each tick waits up to twice the
+      // last, capped at five times the base interval.
+      delayMs = Math.min(delayMs * 2, backoffCapMs);
+    }
+  }
+
   async readOutput(
     sessionId: string,
     opts?: { signal?: AbortSignal },
@@ -478,168 +597,85 @@ class OpenCodeSessionDriver implements SessionDriver {
       },
       { signal: opts?.signal },
     );
-    const turns: SessionTurn[] = [];
-    for (const item of [...listed.data].reverse()) {
-      // The records the page's log renders (PRJ-538): prompts, replies,
-      // tool calls, delivered subagent reports. Everything else — idle
-      // markers, bookkeeping, shell records — is runtime plumbing the
-      // view stays out of.
-      if (item.type === "user") {
-        const record = item as {
-          text?: unknown;
-          content?: Array<{ type: string; text?: string }>;
-        };
-        turns.push({
-          role: "user",
-          at: item.time.created,
-          // The 2.3.0 User record carries the prompt as a top-level
-          // text field; the content-parts read stays as the fallback
-          // so an older wire shape still renders.
-          text: promptText(record),
-        });
-      } else if (item.type === "assistant") {
-        const record = item as {
-          content?: Array<{
-            type: string;
-            text?: string;
-            name?: string;
-            state?: {
-              status?: string;
-              input?: unknown;
-              content?: Array<{ type: string; text?: string }>;
-              error?: { message?: string } | string;
-            };
-          }>;
-        };
-        const text = (record.content ?? [])
-          .filter((part) => part.type === "text")
-          .map((part) => part.text ?? "")
-          .join("\n");
-        if (text !== "") {
-          turns.push({ role: "assistant", at: item.time.created, text });
-        }
-        for (const part of record.content ?? []) {
-          if (part.type !== "tool") {
-            continue;
-          }
-          const timed = part as { time?: { created?: number } };
-          const at =
-            typeof timed.time?.created === "number" &&
-            Number.isFinite(timed.time.created)
-              ? timed.time.created
-              : item.time.created;
-          turns.push({
-            role: "tool",
-            at,
-            name: part.name ?? "unknown tool",
-            status: part.state?.status ?? "unknown",
-            input: serializeToolInput(part.state?.input),
-            output: partsText(part.state?.content),
-            error: toolErrorText(part.state?.error),
-          });
-        }
-      } else if (item.type === "synthetic") {
-        const record = item as { text?: unknown };
-        turns.push({
-          role: "report",
-          at: item.time.created,
-          text: typeof record.text === "string" ? record.text : "",
-        });
-      }
-    }
-    return turns;
+    return transcriptFromRecords([...listed.data].reverse());
   }
 
-  /**
-   * Await the turn queued at `userCreatedMs` with short state reads: a
-   * failed or not-yet-settled read retries on the next tick, one short
-   * HTTP call at a time, bounded by the turn budget. A stuck turn is
-   * interrupted and the prompt fails; the run's cleanup owns the rest.
-   */
-  private async awaitTurn(
+  // One settle-candidate tick: the message page's turnOpen read, and on
+  // a settled page the job list read after it — the turn settles only on
+  // a list the serve actually answered, and only when it is empty after
+  // the page (work that appeared between the two reads shows up in the
+  // job list, so the read order leaves nothing to the gap between the
+  // reads). Answers settled; undefined keeps the loop.
+  private async awaitTurnTick(
     sessionId: string,
     userCreatedMs: number,
     opts?: { signal?: AbortSignal },
-  ): Promise<void> {
-    const pollMs = this.turnPollSeconds * 1000;
-    const backoffCapMs = pollMs * 5;
-    const deadline = this.clock() + this.turnBudgetSeconds * 1000;
-    let delayMs = pollMs;
-    this.jobReadFailure = null;
-    this.lastOpenReason = null;
-    for (;;) {
-      opts?.signal?.throwIfAborted();
-      let listed: { data: ListedMessage[] } | undefined;
-      try {
-        listed = await this.client.message.list(
-          { sessionID: sessionId, order: "desc", limit: MESSAGES_WINDOW },
-          { signal: opts?.signal },
-        );
-      } catch (error) {
-        if (isSessionNotFound(error)) {
-          // The session is gone: no turn can ever settle on it. Fail the
-          // prompt now instead of polling out the budget.
-          throw new Error(
-            `session ${sessionId} disappeared while waiting for the turn`,
-          );
-        }
-        // A transport failure on one state read is a retried tick, not a
-        // dead turn: the next read carries the loop. The budget bounds a
-        // runtime that never answers again.
-        listed = undefined;
-      }
-      if (listed !== undefined) {
-        const reason = turnOpen(listed.data, [], userCreatedMs);
-        if (reason !== null) {
-          // The why the budget error carries if this wait runs out: the
-          // last non-null turnOpen reason across polls, kept the way the
-          // job-read failure label is.
-          this.lastOpenReason = reason;
-        } else {
-          // The message page says the turn settled. The job list is read
-          // AFTER the page and is the last read of the tick: a turn may
-          // settle only on a job list the serve actually answered, and
-          // only when it is empty after the page. Work that appeared
-          // between the two reads shows up in the job list — a report
-          // delivered after the page read is a completed-but-unconsumed
-          // job row, and a nested subagent spawned after it is a running
-          // row — so the read order leaves nothing to the gap between
-          // the reads; the page only ever rules out work that predates
-          // it, and the job list rules in anything newer.
-          const jobs = await this.listJobs(sessionId, opts);
-          if (jobs === null) {
-            // A failed read never settles (it would read as empty): the
-            // tick repeats with a fresh job read, exactly like a failed
-            // message read.
-          } else if (jobs.length === 0) {
-            return;
-          } else {
-            this.lastOpenReason = turnOpen([], jobs, userCreatedMs);
-          }
-        }
-      }
-      const remaining = deadline - this.clock();
-      if (remaining <= 0) {
-        await this.stopTurn(sessionId);
-        const jobTrouble = this.jobReadFailure
-          ? `; the background-job read kept failing (${this.jobReadFailure}) — the pairing may be broken`
-          : "";
-        throw new Error(
-          `turn wait exceeded the ${this.turnBudgetSeconds}s budget for session ${sessionId}; the stuck turn was interrupted — last observed: ${this.lastOpenReason ?? "no settle information"}${jobTrouble}`,
-        );
-      }
-      const waited = this.sleep(Math.min(delayMs, remaining));
-      if (opts?.signal) {
-        // The run's deadline may abort during a tick: wake on the abort
-        // instead of finishing the sleep.
-        await Promise.race([waited, whenAborted(opts.signal)]);
-      } else {
-        await waited;
-      }
-      // Mild backoff over a long turn: each tick waits up to twice the
-      // last, capped at five times the base interval.
-      delayMs = Math.min(delayMs * 2, backoffCapMs);
+  ): Promise<boolean | undefined> {
+    const listed = await this.readTurnPage(sessionId, opts);
+    if (listed === undefined) return undefined;
+    const reason = turnOpen(listed.data, [], userCreatedMs);
+    if (reason !== null) {
+      // The why the budget error carries if this wait runs out: the
+      // last non-null turnOpen reason across polls, kept the way the
+      // job-read failure label is.
+      this.lastOpenReason = reason;
+      return undefined;
     }
+    // The message page says the turn settled. The job list is read
+    // AFTER the page and is the last read of the tick: a turn may
+    // settle only on a job list the serve actually answered, and
+    // only when it is empty after the page. Work that appeared
+    // between the two reads shows up in the job list — a report
+    // delivered after the page read is a completed-but-unconsumed
+    // job row, and a nested subagent spawned after it is a running
+    // row — so the read order leaves nothing to the gap between
+    // the reads; the page only ever rules out work that predates
+    // it, and the job list rules in anything newer.
+    const jobs = await this.listJobs(sessionId, opts);
+    if (jobs === null) {
+      // A failed read never settles (it would read as empty): the
+      // tick repeats with a fresh job read, exactly like a failed
+      // message read.
+      return undefined;
+    }
+    if (jobs.length === 0) return true;
+    this.lastOpenReason = turnOpen([], jobs, userCreatedMs);
+    return undefined;
+  }
+
+  // One state read: the message page, or undefined on a transport
+  // failure (a retried tick, not a dead turn — the next read carries
+  // the loop). The session is gone: no turn can ever settle on it, so a
+  // not-found fails the prompt now instead of polling out the budget.
+  private async readTurnPage(
+    sessionId: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<{ data: ListedMessage[] } | undefined> {
+    try {
+      return await this.client.message.list(
+        { sessionID: sessionId, order: "desc", limit: MESSAGES_WINDOW },
+        { signal: opts?.signal },
+      );
+    } catch (error) {
+      if (isSessionNotFound(error)) {
+        throw new Error(
+          `session ${sessionId} disappeared while waiting for the turn`,
+        );
+      }
+      return undefined;
+    }
+  }
+
+  // The budget's exhaustion: the stuck turn is interrupted and the
+  // prompt fails; the run's cleanup owns the rest.
+  private async exhaustTurnBudget(sessionId: string): Promise<never> {
+    await this.stopTurn(sessionId);
+    const jobTrouble = this.jobReadFailure
+      ? `; the background-job read kept failing (${this.jobReadFailure}) — the pairing may be broken`
+      : "";
+    throw new Error(
+      `turn wait exceeded the ${this.turnBudgetSeconds}s budget for session ${sessionId}; the stuck turn was interrupted — last observed: ${this.lastOpenReason ?? "no settle information"}${jobTrouble}`,
+    );
   }
 
   /**

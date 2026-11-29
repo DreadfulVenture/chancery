@@ -130,21 +130,25 @@ export class WebhookReceiver {
     });
   }
 
+  // The fail-closed answer: no secret configured, every delivery
+  // refused with the reason the forge's delivery history will show.
+  private refused(c: Context<{ Bindings: HttpBindings }>): Response {
+    return c.json(
+      {
+        error:
+          "the webhook receiver has no secret configured — set WATCHER_WEBHOOK_SECRET in the daemon's secrets file; the delivery is refused",
+      },
+      403,
+    );
+  }
+
   private async deliver(
     c: Context<{ Bindings: HttpBindings }>,
   ): Promise<Response> {
     // Fail closed: no secret in the daemon's environment, no verified
     // delivery, ever. The 403 keeps the forge's delivery history saying
     // what is wrong instead of silently dropping.
-    if (!this.secret) {
-      return c.json(
-        {
-          error:
-            "the webhook receiver has no secret configured — set WATCHER_WEBHOOK_SECRET in the daemon's secrets file; the delivery is refused",
-        },
-        403,
-      );
-    }
+    if (!this.secret) return this.refused(c);
     const raw = Buffer.from(await c.req.arrayBuffer());
     if (raw.length > BODY_LIMIT_BYTES) {
       return c.json(
@@ -275,41 +279,8 @@ export const startHookDiagnosis = ({
 
   const round = async () => {
     if (stopped) return;
-    const repos = new Set(
-      watches()
-        .filter(
-          (watch) => watch.source === "forgejo" && watch.repo.includes("/"),
-        )
-        .map((watch) => watch.repo),
-    );
-    for (const repo of repos) {
-      if (stopped) return;
-      const [owner, name] = repo.split("/");
-      let rows: unknown;
-      try {
-        rows = await hooksOf(owner, name);
-      } catch (error) {
-        debug("hook.list.unread", { repo, error: String(error) });
-        continue;
-      }
-      if (!Array.isArray(rows)) {
-        debug("hook.list.unparsed", { repo });
-        continue;
-      }
-      const wanted = expectedUrl().replace(/\/+$/, "").toLowerCase();
-      const found = rows.some(
-        (row) =>
-          isRecord(row) &&
-          row.active !== false &&
-          isRecord(row.config) &&
-          typeof row.config.url === "string" &&
-          row.config.url.trim().replace(/\/+$/, "").toLowerCase() === wanted,
-      );
-      if (found) continue;
-      console.error(
-        `[forgejo-watcher] webhook hook missing on ${repo}: no active forge hook names this receiver (${wanted}); events arrive only by the polling backstop — register the repo's webhook by hand: url ${wanted}, the secret in WATCHER_WEBHOOK_SECRET, the workflow_run, workflow_job, pull_request, and pull_request_review events`,
-      );
-    }
+    const wanted = expectedUrl().replace(/\/+$/, "").toLowerCase();
+    await diagnoseRepos({ watches, hooksOf, debug }, wanted, () => stopped);
   };
 
   const schedule = (delay: number) => {
@@ -328,3 +299,56 @@ export const startHookDiagnosis = ({
     },
   };
 };
+
+// One diagnosis round: the watched forge repos' hooks lists, each
+// checked against the receiver's url; a repo without an active hook
+// naming the receiver is said on its line — the hand registration the
+// deployment owns.
+const diagnoseRepos = async (
+  deps: {
+    watches: () => Array<{ source: string; repo: string }>;
+    hooksOf: (owner: string, name: string) => Promise<unknown>;
+    debug: Debug;
+  },
+  wanted: string,
+  isStopped: () => boolean,
+): Promise<void> => {
+  const repos = new Set(
+    deps
+      .watches()
+      .filter((watch) => watch.source === "forgejo" && watch.repo.includes("/"))
+      .map((watch) => watch.repo),
+  );
+  for (const repo of repos) {
+    if (isStopped()) return;
+    const [owner, name] = repo.split("/");
+    let rows: unknown;
+    try {
+      rows = await deps.hooksOf(owner, name);
+    } catch (error) {
+      deps.debug("hook.list.unread", { repo, error: String(error) });
+      continue;
+    }
+    if (!Array.isArray(rows)) {
+      deps.debug("hook.list.unparsed", { repo });
+      continue;
+    }
+    if (hookNamesReceiver(rows, wanted)) continue;
+    console.error(
+      `[forgejo-watcher] webhook hook missing on ${repo}: no active forge hook names this receiver (${wanted}); events arrive only by the polling backstop — register the repo's webhook by hand: url ${wanted}, the secret in WATCHER_WEBHOOK_SECRET, the workflow_run, workflow_job, pull_request, and pull_request_review events`,
+    );
+  }
+};
+
+// One hooks list against the receiver's url: an active hook whose
+// config names the url (trailing slashes and case aside) covers the
+// repo.
+const hookNamesReceiver = (rows: unknown[], wanted: string): boolean =>
+  rows.some(
+    (row) =>
+      isRecord(row) &&
+      row.active !== false &&
+      isRecord(row.config) &&
+      typeof row.config.url === "string" &&
+      row.config.url.trim().replace(/\/+$/, "").toLowerCase() === wanted,
+  );

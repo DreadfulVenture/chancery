@@ -97,22 +97,30 @@ const parseTurns = (text: string): Turn[] => {
       turns.push({ stamp: "", role: "log", sections: [], body: [line] });
       continue;
     }
-    const section = SECTION_HEAD.exec(line);
-    if (section !== null && turn.role === "tool") {
-      turn.sections.push({
-        label: section[1] as SectionLabel,
-        lines: section[2] === "" ? [] : [section[2]],
-      });
-      continue;
-    }
-    const open = turn.sections.at(-1);
-    if (open !== undefined && turn.body.length === 0) {
-      open.lines.push(line);
-    } else {
-      turn.body.push(line);
-    }
+    continueTurn(turn, line);
   }
   return turns;
+};
+
+// One line inside an open turn: a tool turn's labeled section opens or
+// continues, and everything else rides the turn's body. Lines ahead of
+// any open section belong to the body; once a section opened, the body
+// is closed — the composer's rendering depends on that order.
+const continueTurn = (turn: Turn, line: string): void => {
+  const section = SECTION_HEAD.exec(line);
+  if (section !== null && turn.role === "tool") {
+    turn.sections.push({
+      label: section[1] as SectionLabel,
+      lines: section[2] === "" ? [] : [section[2]],
+    });
+    return;
+  }
+  const open = turn.sections.at(-1);
+  if (open !== undefined && turn.body.length === 0) {
+    open.lines.push(line);
+  } else {
+    turn.body.push(line);
+  }
 };
 
 // ---------------------------------------------------------------------------

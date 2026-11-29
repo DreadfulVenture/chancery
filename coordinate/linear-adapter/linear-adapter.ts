@@ -160,54 +160,64 @@ function ticketResolveTool(ctx: HostContext): ToolDefinition {
       required: ["status"],
       additionalProperties: true,
     },
-    execute: async (raw, context) => {
-      // The contract's input, checked here because the gate calls the tool
-      // directly: the host's argument validation sits on the model-call
-      // path, not on a registry execute.
-      const id =
-        typeof (raw as { id?: unknown })?.id === "string"
-          ? (raw as { id: string }).id
-          : undefined;
-      if (id === undefined || id.length < 1)
-        throw new Error(
-          'ticket_resolve: input must be { id: "<ticket id>" }, e.g. { id: "PRJ-577" }',
-        );
-
-      let linear: ToolDefinition | undefined;
-      try {
-        linear = (await ctx.tool.list()).find((tool) =>
-          LINEAR_LOOKUP.test(String(tool?.name ?? "")),
-        );
-      } catch (error) {
-        throw new Error(
-          `ticket_resolve: the tool registry read failed: ${String((error as Error)?.message ?? error)}`,
-        );
-      }
-      if (!linear)
-        throw new Error(
-          "ticket_resolve: no Linear issue-lookup tool is registered on this host (looked for a tool named *_Linear-get_issue) — the id cannot be ruled on here",
-        );
-
-      let result: { output?: unknown; content?: unknown };
-      try {
-        // `title` only: the gate needs the id's existence and its title, and
-        // the narrower selection keeps every lookup a small reply.
-        result = await linear.execute({ id, fields: ["title"] }, context);
-      } catch (error) {
-        // An error result the host surfaced as a rejection still carries the
-        // wording; a transport or permission failure does not rule on the id.
-        const text = String((error as Error)?.message ?? error);
-        if (NOT_FOUND.test(text)) {
-          const reply: ResolveReply = { status: "not-found" };
-          return { content: JSON.stringify(reply), output: reply };
-        }
-        throw error;
-      }
-
-      const reply = classifyLinearReply(replyObject(result) ?? {});
-      return { content: JSON.stringify(reply), output: reply };
-    },
+    execute: async (raw, context) => resolveTicket(ctx, raw, context),
   };
+}
+
+// The tool's execute: the contract's input checked here because the gate
+// calls the tool directly (the host's argument validation sits on the
+// model-call path, not on a registry execute), then the id ruled on
+// through the host's Linear lookup.
+async function resolveTicket(ctx: HostContext, raw: unknown, context: unknown) {
+  const id =
+    typeof (raw as { id?: unknown })?.id === "string"
+      ? (raw as { id: string }).id
+      : undefined;
+  if (id === undefined || id.length < 1)
+    throw new Error(
+      'ticket_resolve: input must be { id: "<ticket id>" }, e.g. { id: "PRJ-577" }',
+    );
+
+  const linear = await linearLookupTool(ctx);
+
+  let result: { output?: unknown; content?: unknown };
+  try {
+    // `title` only: the gate needs the id's existence and its title, and
+    // the narrower selection keeps every lookup a small reply.
+    result = await linear.execute({ id, fields: ["title"] }, context);
+  } catch (error) {
+    // An error result the host surfaced as a rejection still carries the
+    // wording; a transport or permission failure does not rule on the id.
+    const text = String((error as Error)?.message ?? error);
+    if (NOT_FOUND.test(text)) {
+      const reply: ResolveReply = { status: "not-found" };
+      return { content: JSON.stringify(reply), output: reply };
+    }
+    throw error;
+  }
+
+  const reply = classifyLinearReply(replyObject(result) ?? {});
+  return { content: JSON.stringify(reply), output: reply };
+}
+
+// The host's Linear issue-lookup tool, named or refused: with no lookup
+// tool on the host, the id cannot be ruled on here.
+async function linearLookupTool(ctx: HostContext): Promise<ToolDefinition> {
+  let linear: ToolDefinition | undefined;
+  try {
+    linear = (await ctx.tool.list()).find((tool) =>
+      LINEAR_LOOKUP.test(String(tool?.name ?? "")),
+    );
+  } catch (error) {
+    throw new Error(
+      `ticket_resolve: the tool registry read failed: ${String((error as Error)?.message ?? error)}`,
+    );
+  }
+  if (!linear)
+    throw new Error(
+      "ticket_resolve: no Linear issue-lookup tool is registered on this host (looked for a tool named *_Linear-get_issue) — the id cannot be ruled on here",
+    );
+  return linear;
 }
 
 export default {

@@ -89,6 +89,34 @@ function composeCloneUrl(raw: string, token: string): string {
   }
 }
 
+// The forge's review row that matches the head (and, when the
+// authenticated login resolved, the bot's own review): the verdict
+// state must be one the contract carries.
+function matchForgejoReview(
+  reviews: Array<Record<string, any>>,
+  headSha: string,
+  login: string | undefined,
+): Record<string, any> | undefined {
+  return reviews.find((r) => {
+    const commit = String(r.commit_id ?? r.commitId ?? "");
+    if (commit !== headSha) return false;
+    const state = String(r.state ?? r.event ?? "").toUpperCase();
+    if (state !== "APPROVED" && state !== "REQUEST_CHANGES") return false;
+    if (!login) return true;
+    const user = r.user ?? {};
+    return String(user.login ?? user.username ?? "") === login;
+  });
+}
+
+// The matched row's verdict, in the contract's words.
+function verdictOfForgejoReview(
+  match: Record<string, any>,
+): "APPROVE" | "REQUEST_CHANGES" {
+  return String(match.state ?? match.event ?? "").toUpperCase() === "APPROVED"
+    ? "APPROVE"
+    : "REQUEST_CHANGES";
+}
+
 export class ForgejoApiClient implements ForgejoClient {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -206,66 +234,16 @@ export class ForgejoApiClient implements ForgejoClient {
     try {
       const { owner, name } = splitRepo(repo);
       const login = await this.getAuthenticatedLogin();
-      const reviewsRes = await this.apiRequest(
-        `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}/reviews`,
-        { method: "GET" },
-      );
-      const reviews = (await reviewsRes.json().catch(() => [])) as Array<
-        Record<string, any>
-      >;
-      const match = reviews.find((r) => {
-        const commit = String(r.commit_id ?? r.commitId ?? "");
-        if (commit !== headSha) return false;
-        const state = String(r.state ?? r.event ?? "").toUpperCase();
-        if (state !== "APPROVED" && state !== "REQUEST_CHANGES") return false;
-        if (!login) return true;
-        const user = r.user ?? {};
-        const reviewer = String(user.login ?? user.username ?? "");
-        return reviewer === login;
-      });
+      const reviews = await this.readReviewsPage(owner, name, pr);
+      const match = matchForgejoReview(reviews, headSha, login);
       if (!match) return null;
-
-      const reviewId = String(match.id ?? match.ID ?? "");
-      const verdict: "APPROVE" | "REQUEST_CHANGES" =
-        String(match.state ?? match.event ?? "").toUpperCase() === "APPROVED"
-          ? "APPROVE"
-          : "REQUEST_CHANGES";
-      const body = String(match.body ?? "");
-
-      let comments: Array<{ path: string; line: number; body: string }> = [];
-      if (reviewId) {
-        try {
-          const commentsRes = await this.apiRequest(
-            `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}/reviews/${encodeURIComponent(reviewId)}/comments`,
-            { method: "GET" },
-          );
-          const rawComments = (await commentsRes
-            .json()
-            .catch(() => [])) as Array<Record<string, any>>;
-          comments = rawComments.map((c) => ({
-            path: String(c.path ?? c.Path ?? ""),
-            line: Number(c.line ?? c.new_position ?? c.position ?? 0),
-            body: String(c.body ?? ""),
-          }));
-        } catch {
-          comments = [];
-        }
-      }
-
-      const commentRefs = comments.map((_c, index) => {
-        this.commentCounter += 1;
-        return { index, commentId: `comment-${this.commentCounter}` };
-      });
-      const posted = {
-        reviewCommentId: reviewId || `review-forge-${headSha}`,
-        commentRefs,
-      };
-      const lookup: ForgejoPostedReviewLookup = {
-        ...posted,
-        verdict,
-        body,
-        comments,
-      };
+      const { posted, lookup } = this.toPostedLookup(
+        match,
+        headSha,
+        await this.readReviewComments(owner, name, pr, match),
+        verdictOfForgejoReview(match),
+        String(match.body ?? ""),
+      );
       // Cache as idempotency/reconciliation backstop for this process.
       this.posted.set(key, { posted, lookup });
       return lookup;
@@ -274,6 +252,133 @@ export class ForgejoApiClient implements ForgejoClient {
     }
   }
 
+  // One PR's reviews page, empty on a parse refusal.
+  private async readReviewsPage(
+    owner: string,
+    name: string,
+    pr: number,
+  ): Promise<Array<Record<string, any>>> {
+    const reviewsRes = await this.apiRequest(
+      `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}/reviews`,
+      { method: "GET" },
+    );
+    return (await reviewsRes.json().catch(() => [])) as Array<
+      Record<string, any>
+    >;
+  }
+
+  // One review's inline comments page, empty on a parse refusal.
+  private async readReviewComments(
+    owner: string,
+    name: string,
+    pr: number,
+    match: Record<string, any>,
+  ): Promise<Array<{ path: string; line: number; body: string }>> {
+    const reviewId = String(match.id ?? match.ID ?? "");
+    if (!reviewId) return [];
+    try {
+      const commentsRes = await this.apiRequest(
+        `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}/reviews/${encodeURIComponent(reviewId)}/comments`,
+        { method: "GET" },
+      );
+      const rawComments = (await commentsRes.json().catch(() => [])) as Array<
+        Record<string, any>
+      >;
+      return rawComments.map((c) => ({
+        path: String(c.path ?? c.Path ?? ""),
+        line: Number(c.line ?? c.new_position ?? c.position ?? 0),
+        body: String(c.body ?? ""),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  // The matched review's posted shape and lookup, with the process-wide
+  // comment ids the refs carry.
+  private toPostedLookup(
+    match: Record<string, any>,
+    headSha: string,
+    comments: Array<{ path: string; line: number; body: string }>,
+    verdict: "APPROVE" | "REQUEST_CHANGES",
+    body: string,
+  ): {
+    posted: ForgejoPostedReview;
+    lookup: ForgejoPostedReviewLookup;
+  } {
+    const reviewId = String(match.id ?? match.ID ?? "");
+    const commentRefs = comments.map((_c, index) => {
+      this.commentCounter += 1;
+      return { index, commentId: `comment-${this.commentCounter}` };
+    });
+    const posted = {
+      reviewCommentId: reviewId || `review-forge-${headSha}`,
+      commentRefs,
+    };
+    const lookup: ForgejoPostedReviewLookup = {
+      ...posted,
+      verdict,
+      body,
+      comments,
+    };
+    return { posted, lookup };
+  }
+
+  // The forge's review creation: the review (verdict, body, head, inline
+  // comments) posted best-effort, and on a forge refusal of the inline
+  // comment shape one summary-only retry so verdict and body still land.
+  private async createForgejoReview(
+    owner: string,
+    name: string,
+    input: ForgejoReviewInput,
+  ): Promise<{ reviewId: string; inlineCommentsLanded: boolean }> {
+    const forgeEvent =
+      input.verdict === "APPROVE" ? "APPROVED" : "REQUEST_CHANGES";
+    const url = `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${input.pr}/reviews`;
+    try {
+      return await this.postReviewPayload(url, forgeEvent, input, true);
+    } catch (error) {
+      if (error instanceof ForgejoHttpError && input.comments.length > 0) {
+        return await this.postReviewPayload(url, forgeEvent, input, false);
+      }
+      throw error;
+    }
+  }
+
+  // One review-creation post: inline comments ride when asked for; the
+  // forge's id (empty when the reply carried none) and whether the
+  // inline comments landed answer back.
+  private async postReviewPayload(
+    url: string,
+    forgeEvent: string,
+    input: ForgejoReviewInput,
+    withComments: boolean,
+  ): Promise<{ reviewId: string; inlineCommentsLanded: boolean }> {
+    const response = await this.apiRequest(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        event: forgeEvent,
+        body: input.body,
+        commit_id: input.expectedHeadSha,
+        comments: withComments
+          ? input.comments.map((c) => ({
+              path: c.path,
+              new_position: c.line,
+              body: c.body,
+            }))
+          : undefined,
+      }),
+    });
+    const raw = (await response.json().catch(() => ({}))) as Record<
+      string,
+      any
+    >;
+    return {
+      reviewId: String(raw.id ?? raw.ID ?? ""),
+      inlineCommentsLanded: withComments,
+    };
+  }
   async postReview(input: ForgejoReviewInput): Promise<ForgejoPostedReview> {
     const key = `${input.repo}#${input.pr}@${input.expectedHeadSha}`;
     const existing = this.posted.get(key);
@@ -289,60 +394,11 @@ export class ForgejoApiClient implements ForgejoClient {
       );
     }
     const { owner, name } = splitRepo(input.repo);
-    const forgeEvent =
-      input.verdict === "APPROVE" ? "APPROVED" : "REQUEST_CHANGES";
-    // Best-effort Forgejo/Gitea review creation; contract response ids are what matter to zenigata.
-    let reviewId = "";
-    let inlineCommentsLanded = input.comments.length === 0 ? false : true;
-    try {
-      const response = await this.apiRequest(
-        `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${input.pr}/reviews`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            event: forgeEvent,
-            body: input.body,
-            commit_id: input.expectedHeadSha,
-            comments: input.comments.map((c) => ({
-              path: c.path,
-              new_position: c.line,
-              body: c.body,
-            })),
-          }),
-        },
-      );
-      const raw = (await response.json().catch(() => ({}))) as Record<
-        string,
-        any
-      >;
-      reviewId = String(raw.id ?? raw.ID ?? "");
-      inlineCommentsLanded = input.comments.length > 0;
-    } catch (error) {
-      // If Forgejo rejects inline comment shape, fall back to a summary-only review so verdict/body still land.
-      if (error instanceof ForgejoHttpError && input.comments.length > 0) {
-        const response = await this.apiRequest(
-          `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${input.pr}/reviews`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              event: forgeEvent,
-              body: input.body,
-              commit_id: input.expectedHeadSha,
-            }),
-          },
-        );
-        const raw = (await response.json().catch(() => ({}))) as Record<
-          string,
-          any
-        >;
-        reviewId = String(raw.id ?? raw.ID ?? "");
-        inlineCommentsLanded = false;
-      } else {
-        throw error;
-      }
-    }
+    const { reviewId, inlineCommentsLanded } = await this.createForgejoReview(
+      owner,
+      name,
+      input,
+    );
     this.reviewCounter += 1;
     const reviewCommentId = reviewId || `review-${this.reviewCounter}`;
     const landedComments = inlineCommentsLanded ? input.comments : [];
@@ -358,6 +414,7 @@ export class ForgejoApiClient implements ForgejoClient {
       comments: landedComments,
     };
     this.posted.set(key, { posted, lookup });
+
     return posted;
   }
 

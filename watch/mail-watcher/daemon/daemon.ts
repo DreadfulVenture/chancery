@@ -86,60 +86,20 @@ export const startDaemon = async ({
     session: host.session,
     event: host.event,
   };
-
   const composition = await composeWatcher({ ctx });
-
-  // The webhook receiver (PRJ-542): the daemon's second server, the
-  // forge's deliveries in, the verified payloads pushed into the
-  // composition's ingest queue. Fail closed on an empty secret — the
-  // receiver still serves, and every delivery answers the named 403,
-  // so a deployment that forgot WATCHER_WEBHOOK_SECRET sees the reason
-  // in the forge's delivery history instead of silence.
-  const receiver = await startWebhookReceiver({
-    host: webhookBind,
+  const receiver = await startReceiver(composition, {
+    bind: webhookBind,
     port: webhookPort,
     secret: webhookSecret,
-    ingest: composition.ingest,
-    debug: composition.debug,
   });
-
-  // The missing-hook self-diagnosis (PRJ-542): watched forge repos
-  // whose hooks read names no active hook at this receiver's url are
-  // said on their line — the hand registration the deployment owns.
-  // The stated webhookUrl (a non-secret knob in the watcher block)
-  // names the url a tunnel-fronted or LAN-reachable deployment
-  // registered its hooks under; without one, the receiver's own origin.
-  const statedHookUrl =
-    typeof watcherBlock.webhookUrl === "string" &&
-    watcherBlock.webhookUrl.trim() !== ""
-      ? watcherBlock.webhookUrl.trim()
-      : null;
+  const statedHookUrl = statedWebhookUrl(watcherBlock);
   const hookDiagnosis = startHookDiagnosis({
     watches: () => composition.kernel.watches(),
     hooksOf: composition.hooksOf,
     expectedUrl: () => statedHookUrl ?? receiver.url,
     debug: composition.debug,
   });
-
-  const route = await startRoute({
-    port,
-    register: (req, caller) => composition.kernel.register(req, caller),
-    forget: (id, caller) => composition.kernel.forget(id, caller),
-    stampsOf: (sessionID) => readStamps(ctx, composition.debug, sessionID),
-    stateOf: async (repo) => {
-      // The projection's board read: a database that cannot open is the
-      // tool's ok:false answer today, not a thrown tool error — the
-      // unavailable marker keeps that shape through the route.
-      try {
-        const db = composition.projectionSync.projectionDb();
-        return db.board(repo);
-      } catch (error) {
-        return {
-          unavailable: `the pr-state projection is unavailable: ${(error as Error)?.message ?? error}`,
-        };
-      }
-    },
-  });
+  const route = await startDaemonRoute(composition, ctx, port);
   return {
     route,
     receiver,
@@ -153,64 +113,99 @@ export const startDaemon = async ({
   };
 };
 
-export const main = async (argv: string[] = []) => {
-  const configPath = argOf(argv, "--config") ?? process.env.WATCHER_CONFIG;
-  let watcherBlock: Record<string, unknown> = {};
-  if (configPath) {
-    let text: string;
-    try {
-      text = readFileSync(configPath, "utf8");
-    } catch (error) {
-      console.error(
-        `[watcher-daemon] the config file at ${configPath} is unreadable: ${(error as Error)?.message ?? error}`,
-      );
-      process.exit(1);
-    }
-    try {
-      const parsed = JSON.parse(text);
-      if (
-        parsed === null ||
-        typeof parsed !== "object" ||
-        Array.isArray(parsed)
-      ) {
-        throw new Error("the config file is not a JSON record");
+// The webhook receiver (PRJ-542): the daemon's second server, the
+// forge's deliveries in, the verified payloads pushed into the
+// composition's ingest queue. Fail closed on an empty secret — the
+// receiver still serves, and every delivery answers the named 403,
+// so a deployment that forgot WATCHER_WEBHOOK_SECRET sees the reason
+// in the forge's delivery history instead of silence.
+const startReceiver = (
+  composition: { ingest: unknown; debug: unknown },
+  input: { bind: string; port: number; secret: string },
+): Promise<{ url: string; close: () => Promise<void> }> => {
+  return startWebhookReceiver({
+    host: input.bind,
+    port: input.port,
+    secret: input.secret,
+    ingest: composition.ingest as never,
+    debug: composition.debug as never,
+  });
+};
+
+// The missing-hook self-diagnosis (PRJ-542): watched forge repos
+// whose hooks read names no active hook at this receiver's url are
+// said on their line — the hand registration the deployment owns.
+// The stated webhookUrl (a non-secret knob in the watcher block)
+// names the url a tunnel-fronted or LAN-reachable deployment
+// registered its hooks under; without one, the receiver's own origin.
+const statedWebhookUrl = (
+  watcherBlock: Record<string, unknown>,
+): string | null =>
+  typeof watcherBlock.webhookUrl === "string" &&
+  watcherBlock.webhookUrl.trim() !== ""
+    ? watcherBlock.webhookUrl.trim()
+    : null;
+
+// The route the daemon serves: the tool surface over the composition's
+// kernel and stamps, plus the projection's board read. A database that
+// cannot open is the tool's ok:false answer today, not a thrown tool
+// error — the unavailable marker keeps that shape through the route.
+const startDaemonRoute = (
+  composition: {
+    kernel: { register: unknown; forget: unknown };
+    debug: unknown;
+    projectionSync: {
+      projectionDb: () => { board: (repo: string | null) => unknown };
+    };
+  },
+  ctx: { session: unknown; event: unknown },
+  port: number,
+) => {
+  return startRoute({
+    port,
+    register: (req, caller) =>
+      (
+        composition.kernel.register as (
+          r: unknown,
+          c: string,
+        ) => Promise<unknown>
+      )(req, caller),
+    forget: (id, caller) =>
+      (composition.kernel.forget as (i: string, c: string) => Promise<void>)(
+        id,
+        caller,
+      ),
+    stampsOf: (sessionID) =>
+      readStamps(ctx as never, composition.debug as never, sessionID),
+    stateOf: async (repo) => {
+      try {
+        const db = composition.projectionSync.projectionDb();
+        return db.board(repo);
+      } catch (error) {
+        return {
+          unavailable: `the pr-state projection is unavailable: ${(error as Error)?.message ?? error}`,
+        };
       }
-      watcherBlock = parsed as Record<string, unknown>;
-    } catch (error) {
-      console.error(
-        `[watcher-daemon] the config file at ${configPath} is not a usable watcher block: ${(error as Error)?.message ?? error}`,
-      );
-      process.exit(1);
-    }
-  }
+    },
+  });
+};
 
-  const port = Number(
-    argOf(argv, "--port") ??
-      process.env.WATCHER_ROUTE_PORT ??
-      ROUTE_PORT_DEFAULT,
+export const main = async (argv: string[] = []) => {
+  const watcherBlock = configBlockOf(argv);
+  const port = portOf(
+    argv,
+    "--port",
+    "WATCHER_ROUTE_PORT",
+    ROUTE_PORT_DEFAULT,
+    "route",
   );
-  if (!Number.isFinite(port) || port <= 0 || port > 65535) {
-    console.error(
-      `[watcher-daemon] the route port must be 1-65535 (got ${port})`,
-    );
-    process.exit(1);
-  }
-
-  const webhookPort = Number(
-    argOf(argv, "--webhook-port") ??
-      process.env.WATCHER_WEBHOOK_PORT ??
-      WEBHOOK_PORT_DEFAULT,
+  const webhookPort = portOf(
+    argv,
+    "--webhook-port",
+    "WATCHER_WEBHOOK_PORT",
+    WEBHOOK_PORT_DEFAULT,
+    "webhook receiver's",
   );
-  if (
-    !Number.isFinite(webhookPort) ||
-    webhookPort <= 0 ||
-    webhookPort > 65535
-  ) {
-    console.error(
-      `[watcher-daemon] the webhook receiver's port must be 1-65535 (got ${webhookPort})`,
-    );
-    process.exit(1);
-  }
   const webhookBind =
     argOf(argv, "--webhook-bind") ??
     process.env.WATCHER_WEBHOOK_BIND ??
@@ -235,15 +230,23 @@ export const main = async (argv: string[] = []) => {
     );
     process.exit(1);
   }
-  console.error(
-    `[watcher-daemon] the route answers at ${daemon.route.url} (register/list/forget/state); polling every ${Math.round(1000 * Number(watcherBlock.pollSeconds ?? 30))}ms`,
-  );
-  console.error(
-    `[watcher-daemon] the webhook receiver answers at ${daemon.receiver.url} (X-Forgejo-Signature verified deliveries; the secret rides WATCHER_WEBHOOK_SECRET${webhookSecret ? "" : " — unset, so every delivery is refused"})`,
-  );
+  announce(daemon, watcherBlock, webhookSecret);
 
+  const stop = stopHandler(daemon);
+  process.on("SIGTERM", () => void stop());
+  process.on("SIGINT", () => void stop());
+  // The composition's poll timer and subscriptions keep the loop alive;
+  // the explicit hold makes the intent plain and keeps the daemon up
+  // even if a later refactor leaves no live timer.
+  await new Promise(() => {});
+};
+
+// The daemon's stop handler: idempotent — a second signal finds the
+// shutdown already running and stands down — and it exits the process
+// when the composition's stop completes (or fails said).
+const stopHandler = (daemon: Awaited<ReturnType<typeof startDaemon>>) => {
   let stopping = false;
-  const stop = async () => {
+  return async () => {
     if (stopping) return;
     stopping = true;
     try {
@@ -253,10 +256,69 @@ export const main = async (argv: string[] = []) => {
     }
     process.exit(0);
   };
-  process.on("SIGTERM", () => void stop());
-  process.on("SIGINT", () => void stop());
-  // The composition's poll timer and subscriptions keep the loop alive;
-  // the explicit hold makes the intent plain and keeps the daemon up
-  // even if a later refactor leaves no live timer.
-  await new Promise(() => {});
+};
+// The config file's watcher block: the --config path (or the
+// WATCHER_CONFIG file) parsed as a JSON record; an unreadable file or a
+// non-record says so and exits.
+const configBlockOf = (argv: string[]): Record<string, unknown> => {
+  const configPath = argOf(argv, "--config") ?? process.env.WATCHER_CONFIG;
+  if (!configPath) return {};
+  let text: string;
+  try {
+    text = readFileSync(configPath, "utf8");
+  } catch (error) {
+    console.error(
+      `[watcher-daemon] the config file at ${configPath} is unreadable: ${(error as Error)?.message ?? error}`,
+    );
+    process.exit(1);
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      throw new Error("the config file is not a JSON record");
+    }
+    return parsed as Record<string, unknown>;
+  } catch (error) {
+    console.error(
+      `[watcher-daemon] the config file at ${configPath} is not a usable watcher block: ${(error as Error)?.message ?? error}`,
+    );
+    process.exit(1);
+  }
+};
+
+// One port argument, flag- or environment-fed, 1-65535; an unusable
+// port says so and exits.
+const portOf = (
+  argv: string[],
+  flag: string,
+  envName: string,
+  fallback: number,
+  label: string,
+): number => {
+  const port = Number(argOf(argv, flag) ?? process.env[envName] ?? fallback);
+  if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+    console.error(
+      `[watcher-daemon] the ${label} port must be 1-65535 (got ${port})`,
+    );
+    process.exit(1);
+  }
+  return port;
+};
+
+// The two answers' urls, named once at boot.
+const announce = (
+  daemon: { route: { url: string }; receiver: { url: string } },
+  watcherBlock: Record<string, unknown>,
+  webhookSecret: string,
+): void => {
+  console.error(
+    `[watcher-daemon] the route answers at ${daemon.route.url} (register/list/forget/state); polling every ${Math.round(1000 * Number(watcherBlock.pollSeconds ?? 30))}ms`,
+  );
+  console.error(
+    `[watcher-daemon] the webhook receiver answers at ${daemon.receiver.url} (X-Forgejo-Signature verified deliveries; the secret rides WATCHER_WEBHOOK_SECRET${webhookSecret ? "" : " — unset, so every delivery is refused"})`,
+  );
 };

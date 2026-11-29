@@ -600,73 +600,95 @@ export function indexFromJournal(
     // An accepted-start record (type `review-start`) never lands there:
     // it is the intake's accepted-event trail, not a ran/settled record,
     // so a bot restart that dropped a start re-runs the event free.
-    if (probe.type === "review-start") {
-      continue;
-    }
-    if (
-      probe.type === "review" &&
-      typeof probe.repo === "string" &&
-      typeof probe.pr === "number" &&
-      typeof probe.outcome === "string" &&
-      (typeof probe.eventId === "string" || typeof probe.commentId === "string")
-    ) {
-      index.recordRun({
-        repo: probe.repo,
-        pr: probe.pr,
-        eventId:
-          typeof probe.eventId === "string"
-            ? probe.eventId
-            : `legacy-comment-${String(probe.commentId)}`,
-        outcome: probe.outcome,
-      });
-    }
+    if (probe.type === "review-start") continue;
     if (probe.type === "reply") {
-      // A posted reply carries the answer's forge id; index it so a reply
-      // to the bot's own answer still resolves after a restart. Older
-      // records and failed/skipped replies have no id and stay
-      // unconsumed, as legitimate journal lines.
-      if (
-        probe.outcome === "posted" &&
-        typeof probe.postedCommentId === "string"
-      ) {
-        const reply = ZIndexedReplyRecord.safeParse(value);
-        if (!reply.success) {
-          const issue = reply.error.issues[0];
-          log?.info(
-            `${label} skipped: posted reply record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`,
-          );
-          continue;
-        }
-        index.addReply({
-          repo: reply.data.repo,
-          pr: reply.data.pr,
-          commentId: reply.data.postedCommentId,
-          body: reply.data.body ?? "",
-        });
-      }
+      indexReplyRecord(index, label, value, log);
       continue;
     }
-    if (probe.type !== "review" || probe.outcome !== "posted") {
-      // Non-posted reviews are legitimate journal lines the index does
-      // not consume; not a corruption signal.
-      continue;
-    }
-    const record = ZIndexedReviewRecord.safeParse(value);
-    if (!record.success) {
-      const issue = record.error.issues[0];
-      log?.info(
-        `${label} skipped: posted review record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`,
-      );
-      continue;
-    }
-    index.addPosted({
-      repo: record.data.repo,
-      pr: record.data.pr,
-      reviewId: record.data.reviewId,
-      body: record.data.body ?? "",
-      comments: record.data.comments,
-      posted: record.data.posted,
-    });
+    if (probe.type !== "review") continue;
+    indexReviewRecord(index, label, probe, value, log);
   }
   return index;
+}
+
+// A reply line's consumption: a posted reply carries the answer's forge
+// id; index it so a reply to the bot's own answer still resolves after a
+// restart. Older records and failed/skipped replies have no id and stay
+// unconsumed, as legitimate journal lines.
+function indexReplyRecord(
+  index: ReviewIndex,
+  label: string,
+  value: unknown,
+  log?: Logger,
+): void {
+  const probe = value as { outcome?: unknown; postedCommentId?: unknown };
+  if (probe.outcome !== "posted" || typeof probe.postedCommentId !== "string") {
+    return;
+  }
+  const reply = ZIndexedReplyRecord.safeParse(value);
+  if (!reply.success) {
+    const issue = reply.error.issues[0];
+    log?.info(
+      `${label} skipped: posted reply record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`,
+    );
+    return;
+  }
+  index.addReply({
+    repo: reply.data.repo,
+    pr: reply.data.pr,
+    commentId: reply.data.postedCommentId,
+    body: reply.data.body ?? "",
+  });
+}
+
+// A review line's consumption: the run count under the event's identity,
+// and a posted review's landed shape for the reply index. Non-posted
+// reviews are legitimate journal lines the index does not consume; not a
+// corruption signal.
+function indexReviewRecord(
+  index: ReviewIndex,
+  label: string,
+  probe: {
+    repo?: unknown;
+    pr?: unknown;
+    outcome?: unknown;
+    eventId?: unknown;
+    commentId?: unknown;
+  },
+  value: unknown,
+  log?: Logger,
+): void {
+  if (
+    typeof probe.repo === "string" &&
+    typeof probe.pr === "number" &&
+    typeof probe.outcome === "string" &&
+    (typeof probe.eventId === "string" || typeof probe.commentId === "string")
+  ) {
+    index.recordRun({
+      repo: probe.repo,
+      pr: probe.pr,
+      eventId:
+        typeof probe.eventId === "string"
+          ? probe.eventId
+          : `legacy-comment-${String(probe.commentId)}`,
+      outcome: probe.outcome,
+    });
+  }
+  if (probe.outcome !== "posted") return;
+  const record = ZIndexedReviewRecord.safeParse(value);
+  if (!record.success) {
+    const issue = record.error.issues[0];
+    log?.info(
+      `${label} skipped: posted review record failed validation at ${issue?.path.join(".") || "record"}: ${issue?.message ?? "unknown"}`,
+    );
+    return;
+  }
+  index.addPosted({
+    repo: record.data.repo,
+    pr: record.data.pr,
+    reviewId: record.data.reviewId,
+    body: record.data.body ?? "",
+    comments: record.data.comments,
+    posted: record.data.posted,
+  });
 }
