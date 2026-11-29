@@ -21,7 +21,17 @@ import {
 import { epoch, modelText, stateOf } from "./session-state.ts";
 import type { ContextUsage } from "./usage.ts";
 import type { HostContext, ToolContext, ToolDefinition } from "./types.ts";
-import { mainRepoOf, trackWorktree, validateDispatchBase } from "./worktree.ts";
+import {
+  mainRepoOf,
+  trackWorktree,
+  validateDispatchBase,
+  worktreeState,
+} from "./worktree.ts";
+import {
+  branchTicketRefusal,
+  ticketGateStep,
+  type CheckedTicket,
+} from "./ticket-gate.ts";
 
 // The host's session.list is paged; director_sessions walks it. The cap
 // keeps a host that keeps serving cursors from spinning the walk forever.
@@ -150,6 +160,7 @@ function dispatchInput(raw: any): {
   agent: string;
   title: string;
   modelPin: ReturnType<typeof parseModelPin>;
+  base: string | undefined;
 } {
   const directory = String(raw.directory || "").trim();
   if (!directory) throw new Error("director_dispatch: directory is required");
@@ -162,7 +173,11 @@ function dispatchInput(raw: any): {
     throw new Error(
       `director_dispatch: model "${String(raw.model).trim()}" must be an opencode model reference: "provider/model" or "provider/model#variant", the model id may carry slashes and colons (e.g. "example-proxy/auto/example-model", "kilo/baidu/ernie-5.5-preview:free")`,
     );
-  return { directory, brief, agent, title, modelPin };
+  const base =
+    raw.base === undefined || raw.base === null
+      ? undefined
+      : String(raw.base).trim();
+  return { directory, brief, agent, title, modelPin, base };
 }
 
 // The worker session's creation: the unattended permission policy rides
@@ -270,6 +285,7 @@ function dispatchReply(input: {
   modelPin: ReturnType<typeof parseModelPin>;
   validated: { head: string; branch: string; baseCommit: string } | undefined;
   base: string | null;
+  ticket?: CheckedTicket;
 }): Record<string, unknown> {
   return {
     ok: true,
@@ -288,6 +304,7 @@ function dispatchReply(input: {
           },
         }
       : {}),
+    ...(input.ticket ? { ticket: input.ticket } : {}),
     ...(input.modelPin ? { model: input.modelPin.text } : {}),
     delivery:
       "waking prompt queued; the turn end files a report and wakes this session — call report_read",
@@ -343,7 +360,7 @@ function dispatchFailure(
 function makeDispatchTool(ctx: HostContext, debug: DebugLog): ToolDefinition {
   return {
     name: "director_dispatch",
-    description: `Dispatch a worker session: create a new session in \`directory\` running \`agent\` (default "build"), stamp this session as its coordinator, deliver \`brief\` as a waking prompt, pinning \`model\` ("provider/model") to the session first when given, and return immediately with the session id. The worker also gets an unattended permission policy at creation (every action allowed for that session) so its tool calls never wait on a permission ask no headless session could answer; config-level deny rules are overridden for the worker too. Never spawns a subprocess and never streams stdout; each turn end files a report for this session and wakes it with a fixed notice naming the worker session and the unread count — call report_read to read the bodies. Worker text never rides the notice; a long body is cut to its head — to its tail when the text carries no STATUS line — with its last STATUS line, any BLOCKED paragraph, and a pointer to the full text kept. One stored report and at most one notice per turn end (none if the send fails): overlapping plugin activations that see the same turn end are deduped by its event id — in-process by the delivery claim, across restarts by the stored report row, so a replayed terminal event delivers nothing new. A subagent's turns are part of its parent's and never report on their own. A turn interrupted with no recorded reason (a host shutdown) files an interrupted report and wakes you the same way: the host may resume that turn after a restart, and if resumed it reports when it ends. A turn whose final step ended with no text and no tool call — a provider cut mid-execution — files as a truncated report with the same wake. A worker that stays busy across a restart may never report, so check its session (director_worker_status) before re-dispatching or steering it. When \`base\` is given, the target worktree is validated before anything is created: a directory that is not a readable git worktree, a detached HEAD, or a HEAD not exactly at that commit refuses the dispatch at the call with the mismatch named, and the result carries the worktree it validated (path, branch, head, base). The dispatch also registers the mail-watcher's branch watch for the worktree's branch when the watcher family is reachable in this host's registry: every CI run of that branch's head then mails this session unasked, and the reply's \`watch\` field carries the registration (watch id, kind, repo, branch — forget it with watcher_forget when the slice closes; a watch another session already owns carries \`claimed: true, claimedBy\` — its verdict rides mail to that session, not here — and a self-owned re-register carries \`existing: true\`) or, where the watcher family is absent or the registration fails, a named \`{registered: false, reason}\` degrade that never fails the dispatch.`,
+    description: `Dispatch a worker session: create a new session in \`directory\` running \`agent\` (default "build"), stamp this session as its coordinator, deliver \`brief\` as a waking prompt, pinning \`model\` ("provider/model") to the session first when given, and return immediately with the session id. The worker also gets an unattended permission policy at creation (every action allowed for that session) so its tool calls never wait on a permission ask no headless session could answer; config-level deny rules are overridden for the worker too. Never spawns a subprocess and never streams stdout; each turn end files a report for this session and wakes it with a fixed notice naming the worker session and the unread count — call report_read to read the bodies. Worker text never rides the notice; a long body is cut to its head — to its tail when the text carries no STATUS line — with its last STATUS line, any BLOCKED paragraph, and a pointer to the full text kept. One stored report and at most one notice per turn end (none if the send fails): overlapping plugin activations that see the same turn end are deduped by its event id — in-process by the delivery claim, across restarts by the stored report row, so a replayed terminal event delivers nothing new. A subagent's turns are part of its parent's and never report on their own. A turn interrupted with no recorded reason (a host shutdown) files an interrupted report and wakes you the same way: the host may resume that turn after a restart, and if resumed it reports when it ends. A turn whose final step ended with no text and no tool call — a provider cut mid-execution — files as a truncated report with the same wake. A worker that stays busy across a restart may never report, so check its session (director_worker_status) before re-dispatching or steering it. When \`base\` is given, the target worktree is validated before anything is created: a directory that is not a readable git worktree, a detached HEAD, or a HEAD not exactly at that commit refuses the dispatch at the call with the mismatch named, and the result carries the worktree it validated (path, branch, head, base). The worktree's checked-out branch is also gated: a \`prj-###-…\` branch name must resolve to a real ticket in the deployment's injected ticket resolver (\`ticket_resolve\`) before anything is created — an invented or mistyped id refuses the dispatch named, because the branch name is what links the PR to the ticket — and the result carries the checked ticket (\`ticket\`) with the title the resolver returned, or \`checked: false\` with the reason when no resolver is injected or the lookup could not rule on the id. The dispatch also registers the mail-watcher's branch watch for the worktree's branch when the watcher family is reachable in this host's registry: every CI run of that branch's head then mails this session unasked, and the reply's \`watch\` field carries the registration (watch id, kind, repo, branch — forget it with watcher_forget when the slice closes; a watch another session already owns carries \`claimed: true, claimedBy\` — its verdict rides mail to that session, not here — and a self-owned re-register carries \`existing: true\`) or, where the watcher family is absent or the registration fails, a named \`{registered: false, reason}\` degrade that never fails the dispatch.`,
     input: dispatchSchema,
     output: { type: "object", additionalProperties: true },
     execute: (raw, context) => executeDispatch(ctx, debug, raw, context),
@@ -387,6 +404,34 @@ async function startWorker(
   steps.push("brief admitted as waking prompt");
 }
 
+// The branch gate leg (PRJ-576): the worktree's checked-out branch
+// resolved through the injected ticket resolver before anything is
+// created. A directory with no readable HEAD carries no branch to gate,
+// and the base validation refuses those when base is given — but the
+// read reports itself: an unreadable worktree is a degrade the header's
+// rule names, never a silent pass.
+async function dispatchBranchGate(
+  ctx: HostContext,
+  director: string,
+  directory: string,
+  steps: string[],
+): Promise<CheckedTicket | undefined> {
+  let branch: string | null = null;
+  try {
+    branch = (await worktreeState(directory)).branch;
+  } catch (error) {
+    console.error(
+      `[director] the dispatch's branch read for ${directory} failed (${(error as any)?.message ?? error}) — no branch to gate, the dispatch proceeds ungated`,
+    );
+    branch = null;
+  }
+  const gate = await branchTicketRefusal(ctx, director, branch ?? "");
+  if (gate.gate === "refuse")
+    throw new Error(`director_dispatch: ${gate.reason}`);
+  if (gate.ticket) steps.push(ticketGateStep(gate.ticket));
+  return gate.ticket;
+}
+
 async function executeDispatch(
   ctx: HostContext,
   debug: DebugLog,
@@ -396,17 +441,14 @@ async function executeDispatch(
   const director = context?.sessionID;
   if (!director)
     throw new Error("director_dispatch: tool context carried no session id");
-  const { directory, brief, agent, title, modelPin } = dispatchInput(raw);
+  const { directory, brief, agent, title, modelPin, base } = dispatchInput(raw);
 
   // from @sysread/thatch (src/opencode/v2.ts ~784-848, MIT): the failure-narration
   // pattern — a completed-steps log, and a catch that names what completed and
   // any stranded session.
   const steps: string[] = [];
   const progress: { sessionID?: string; pinResolved?: boolean } = {};
-  const base =
-    raw.base === undefined || raw.base === null
-      ? undefined
-      : String(raw.base).trim();
+  const ticket = await dispatchBranchGate(ctx, director, directory, steps);
   const validated = await validatedBase(directory, base, steps);
   try {
     await startWorker(
@@ -425,6 +467,7 @@ async function executeDispatch(
       validated,
       progress,
       steps,
+      ticket,
     });
   } catch (error) {
     throw dispatchFailure(
@@ -435,6 +478,29 @@ async function executeDispatch(
       progress.pinResolved === true,
     );
   }
+}
+
+// The tracking row the validated worktree lands (PRJ-444): the worker
+// session joins the row the dispatch adopted.
+async function recordDispatchWorktree(
+  ctx: HostContext,
+  input: {
+    director: string;
+    directory: string;
+    base: string | null;
+    validated: { head: string; branch: string; baseCommit: string };
+    sessionID: string;
+  },
+): Promise<void> {
+  await recordWorktree(ctx, {
+    directory: input.directory,
+    base: input.base,
+    branch: input.validated.branch,
+    head: input.validated.head,
+    baseCommit: input.validated.baseCommit,
+    owner: input.director,
+    sessionID: input.sessionID,
+  });
 }
 
 // The post-start tail: the validated worktree rides the tracking row,
@@ -454,16 +520,15 @@ async function finishDispatch(
     validated: { head: string; branch: string; baseCommit: string } | undefined;
     progress: { sessionID?: string; pinResolved?: boolean };
     steps: string[];
+    ticket?: CheckedTicket;
   },
 ): Promise<{ content: string; output: unknown }> {
   if (input.validated) {
-    await recordWorktree(ctx, {
+    await recordDispatchWorktree(ctx, {
+      director: input.director,
       directory: input.directory,
       base: input.base,
-      branch: input.validated.branch,
-      head: input.validated.head,
-      baseCommit: input.validated.baseCommit,
-      owner: input.director,
+      validated: input.validated,
       sessionID: input.progress.sessionID!,
     });
   }
@@ -486,6 +551,7 @@ async function finishDispatch(
     modelPin: input.modelPin,
     validated: input.validated,
     base: input.base,
+    ticket: input.ticket,
   });
   reply.watch = watch;
   return { content: JSON.stringify(reply), output: reply };

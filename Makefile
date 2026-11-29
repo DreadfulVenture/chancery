@@ -11,22 +11,33 @@ test-memory: ## Run hermetic memory-store tests
 
 .PHONY: test-plugin
 test-plugin: ## Run the OpenCode memory client tests
+	# The client imports the director module across packages, whose zod import
+	# resolves from coordinate/director/node_modules — install it before the run.
+	@npm ci --prefix coordinate/director --no-audit --prefer-offline
 	@node --test memory/opencode-client/tests/*.test.ts
 
 .PHONY: test-watcher
 test-watcher: ## Run the mail-watcher tests
 	@npm ci --prefix watch/mail-watcher --no-audit --prefer-offline
+	# The watcher's webhook tests reach the director entry across
+	# packages: forgejo-mail.ts imports mailEnvelope from
+	# coordinate/director/director.ts, whose module family pulls zod —
+	# install the director package's dependencies so the cross-package
+	# import resolves.
+	@npm ci --prefix coordinate/director --no-audit --prefer-offline
 	@node --test watch/mail-watcher/tests/*.test.ts
 
 .PHONY: test-director
 test-director: ## Run the director package tests
+	@npm ci --prefix coordinate/director --no-audit --prefer-offline
 	@node --test coordinate/director/tests/*.test.ts
 
 .PHONY: check-director
-check-director: ## Run the director package's checks: tests and the strict tsc gate
+check-director: ## Run the director package's checks: the test suite, the strict tsc gate, and the zod pin agreement
 	@npm ci --prefix coordinate/director --no-audit --prefer-offline
 	@node --test coordinate/director/tests/*.test.ts
 	@npm run typecheck --prefix coordinate/director
+	@node -e "const a=require('./coordinate/director/package-lock.json').packages['node_modules/zod'].version,b=require('./watch/mail-watcher/package-lock.json').packages['node_modules/zod'].version;if(a===undefined||b===undefined||a!==b){console.error('zod pin drift: coordinate/director pins '+a+', watch/mail-watcher pins '+b);process.exit(1)}console.log('zod pins agree: '+a)"
 
 .PHONY: test-linear-adapter
 test-linear-adapter: ## Run the Linear ticket-resolver adapter tests

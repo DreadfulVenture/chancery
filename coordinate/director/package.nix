@@ -7,16 +7,19 @@
 #
 # The artifact is the opencode plugin folder itself: a package.json with a
 # name and exports, so a local directory loads like a published package,
-# with the module at the root as the server part. A deployment adds this
-# directory's path to its opencode config's plugins list (the flake's
-# opencodeConfig export carries the shape), where the runtime resolves the
-# entry through the exports; the plugin registers its agent, skills, and
-# commands in setup, so the deployment doesn't link anything per file. The
-# module doesn't have npm dependencies (node builtins only) and reads its
-# bundled files relative to itself, so the artifact layout must mirror the
-# source layout below.
+# with the module at the root as the server part. A deployment links this
+# directory into its scanned plugins directory (the watched config root,
+# so a rebuild is picked up the way the other scanned plugins are); the
+# plugin registers its agent, skills, and commands in setup, so the
+# deployment doesn't link anything per file. The module family's one
+# runtime dependency (zod, the ticket contract's validation in
+# ticket-gate.ts) ships beside the entry — the import resolves from the
+# folder's own node_modules — and the bundled files resolve relative to
+# the entry, so the artifact layout must mirror the source layout below.
 {
   lib,
+  importNpmLock,
+  nodejs_24,
   runCommand,
   writeText,
 }:
@@ -43,6 +46,23 @@ let
     root = ./.;
     fileset = lib.fileset.difference (lib.fileset.fileFilter (file: file.hasExt "ts") ./.) ./tests;
   };
+  # The two manifests are read explicitly from the unfiltered input tree
+  # (the mail-watcher package's comment carries the why): the content-
+  # addressed source path materializes nothing under a read-only
+  # --no-build evaluation.
+  manifests = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./package.json
+      ./package-lock.json
+    ];
+  };
+  nodeModules = importNpmLock.buildNodeModules {
+    npmRoot = manifests;
+    package = lib.importJSON ./package.json;
+    packageLock = lib.importJSON ./package-lock.json;
+    nodejs = nodejs_24;
+  };
 in
 
 runCommand "director"
@@ -63,6 +83,9 @@ runCommand "director"
     install -m 0644 ${./README.md} "$out/README.md"
     cp -r ${./skills}/. "$out/skills/"
     cat ${packageJson} > "$out/package.json"
+    # The entry's import resolves from the folder it sits in, so the
+    # dependency tree ships beside it.
+    cp -r ${nodeModules}/node_modules "$out/node_modules"
     # The skills are single-client now (the director ships for opencode
     # only): a leftover client marker would load as literal skill prose.
     if grep -rq "@clientBlock@" "$out/skills"; then

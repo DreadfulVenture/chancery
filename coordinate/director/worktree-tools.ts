@@ -45,6 +45,11 @@ import {
   trackWorktree,
   worktreeState,
 } from "./worktree.ts";
+import {
+  branchTicketRefusal,
+  ticketGateStep,
+  type CheckedTicket,
+} from "./ticket-gate.ts";
 
 const worktreeAddSchema = {
   type: "object",
@@ -155,13 +160,27 @@ function validatedAdd(
   return { path, branch, base, repo };
 }
 
+// The branch gate leg (PRJ-576): the branch created here resolved
+// through the injected ticket resolver before anything is created.
+// Outside the execute's try, so the refusal stays bare-named pre-flight,
+// like the base mismatch is.
+async function addBranchGate(
+  ctx: HostContext,
+  owner: string | undefined,
+  branch: string,
+): Promise<CheckedTicket | undefined> {
+  const gate = await branchTicketRefusal(ctx, owner, branch);
+  if (gate.gate === "refuse") throw new Error(`worktree_add: ${gate.reason}`);
+  return gate.ticket;
+}
+
 function makeWorktreeAddTool(
   ctx: HostContext,
   debug: DebugLog,
 ): ToolDefinition {
   return {
     name: "worktree_add",
-    description: `Create a git worktree on a branch and track it. Runs \`git worktree add\` in \`repo\` (this session's directory when omitted): a new branch \`branch\` starting at \`base\` (the repo's HEAD when omitted) is created and checked out at \`path\`; when a local branch named \`branch\` already exists it is checked out instead, and a given \`base\` must then be exactly its tip. The tracking row (worktree_list's source) records the path, branch, head, base, and this session as owner. Fails named — never silently — when git refuses: a path that already exists, a branch already checked out in another worktree, a base that does not resolve.`,
+    description: `Create a git worktree on a branch and track it. Runs \`git worktree add\` in \`repo\` (this session's directory when omitted): a new branch \`branch\` starting at \`base\` (the repo's HEAD when omitted) is created and checked out at \`path\`; when a local branch named \`branch\` already exists it is checked out instead, and a given \`base\` must then be exactly its tip. The tracking row (worktree_list's source) records the path, branch, head, base, and this session as owner. A \`prj-###-…\` branch name is gated the way the dispatch gates one: the name must resolve to a real ticket in the deployment's injected ticket resolver before anything is created, and the result carries the checked ticket. Fails named — never silently — when git refuses: a path that already exists, a branch already checked out in another worktree, a base that does not resolve.`,
     input: worktreeAddSchema,
     output: { type: "object", additionalProperties: true },
     execute: (raw, context) => executeAdd(ctx, debug, raw, context),
@@ -183,7 +202,9 @@ async function executeAdd(
     raw,
     ctx.location?.directory,
   );
+  const ticket = await addBranchGate(ctx, owner, branch);
   const steps: string[] = [];
+  if (ticket) steps.push(ticketGateStep(ticket));
   try {
     // The repo resolves first, so a path that is no repository at
     // all refuses before the branch logic runs — a show-ref failure
@@ -211,6 +232,7 @@ async function executeAdd(
       base,
       baseCommit,
       steps,
+      ticket,
     });
   } catch (error) {
     throw failWithSteps("worktree_add", error, steps);
@@ -229,6 +251,7 @@ async function addReply(
     base: string | undefined;
     baseCommit: string | null;
     steps: string[];
+    ticket?: CheckedTicket;
   },
 ): Promise<{ content: string; output: unknown }> {
   const state = await worktreeState(input.path);
@@ -256,6 +279,7 @@ async function addReply(
     head: state.head,
     base: input.base ?? null,
     repo: mainRepo,
+    ...(input.ticket ? { ticket: input.ticket } : {}),
   };
   return { content: JSON.stringify(reply), output: reply };
 }

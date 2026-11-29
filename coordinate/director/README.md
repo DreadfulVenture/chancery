@@ -8,9 +8,10 @@ The coordination plugin for OpenCode: one folder that gives a director session i
 - the **tools**: `director_dispatch`, `director_steer`, `director_worker_status`, `director_sessions`, `report_read`,
   `manifest_write`, `manifest_read`, `manifest_drop`, `worktree_add`, `worktree_remove`, `worktree_list`.
 
-The module (`director.ts`) is the server part and has no npm dependencies — node builtins only. It is also the mail leg
-the mail-watcher imports; one envelope definition for the family, never a fork. The files it reads at load time resolve
-beside itself, so the packaged layout mirrors the source layout: `agent/`, `skills/`, `commands/` at the artifact root.
+The module (`director.ts`) is the server part. Its one runtime dependency is `zod` (the ticket contract's validation),
+shipped beside the entry; it is also the mail leg the mail-watcher imports — one envelope definition for the family,
+never a fork. The files it reads at load time resolve beside itself, so the packaged layout mirrors the source layout:
+`agent/`, `skills/`, `commands/` at the artifact root.
 
 `director_dispatch` also registers the mail-watcher's branch watch for the dispatched worktree's branch (PRJ-581), when
 the watcher family is reachable in the host's tool registry: every CI run of that branch's head then mails the
@@ -75,6 +76,17 @@ The one option today is `logLevel`: set it to `debug` to make the module emit po
 steering, registrations, wake notices). The environment is not read — a client runs with whatever its editor was
 launched from, so settings ride the config entry or nothing.
 
+## Ticket resolver
+
+`director_dispatch` and `worktree_add` gate a `prj-###-…` branch name against a ticket resolver the deployment injects
+in its own MCP or plugin config: a tool named `ticket_resolve`, answering the contract declared in `ticket-gate.ts`
+(`TicketResolveInput`, `TicketResolveReply`). Without one the gate degrades to a named log and proceeds. The deployment
+ships the resolver by putting the linear-adapter into the plugins list beside the director in its own opencode config
+(its README carries the shape), with the resolver's read-only permission allows riding the flake's `opencodeConfig`
+export; a config without it gets the named degrade. Residual: the host's own worktree-create tool mints a `prj-###`
+branch without passing this gate, and the tracker links whatever that name carries — the gate covers the plugin's two
+binding surfaces by design.
+
 ## The agent definition
 
 `agent/director.md` is the source of truth for the agent, in the frontmatter-plus-body form. The plugin parses it
@@ -92,8 +104,9 @@ counterpart allow here strips a tool from the director agent.
 
 ## Checks
 
-- `make test-director` runs the tests, including the shipped-file parse and the registration assertions;
-  `make check-director` adds the package's own strict tsc gate (`npm run typecheck` in `coordinate/director`).
+- `make test-director` runs the tests (it installs the package's dependencies first), including the shipped-file parse
+  and the registration assertions; `make check-director` adds the package's own strict tsc gate (`npm run typecheck` in
+  `coordinate/director`) and the zod pin agreement the mail-watcher's lockfile must carry.
 - The package build refuses skills that still carry a client-split marker.
 - The root flake's `director-loads` check imports the packaged entry and parses the packaged agent definition, so a
   layout slip or a malformed file is a build failure instead of a plugin OpenCode silently skips.

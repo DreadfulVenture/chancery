@@ -8,25 +8,15 @@ __pycache__/
 result*
 .pre-commit-config.yaml
 
+# Installed dependencies at any level (npm ci at test time; the nix
+# packages build their own from the lockfiles).
+node_modules/
+
 # Zenigata artifacts
 .context/compound-engineering/
 artifacts/
-review/zenigata/node_modules/
 review/zenigata/dist/
-review/zenigata-ui/node_modules/
 review/zenigata-ui/dist/
-
-# The mail-watcher plugin's installed dependencies (npm ci at test
-# time; the nix package builds its own from the lockfile).
-watch/mail-watcher/node_modules/
-
-# The linear-adapter package's installed dependencies (npm ci at test
-# time; the nix package ships the plugin file alone).
-coordinate/linear-adapter/node_modules/
-
-# The director package's installed dependencies (npm ci at check time;
-# the nix package ships the plugin folder alone).
-coordinate/director/node_modules/
 
 # Local tooling caches
 .pytest_cache/

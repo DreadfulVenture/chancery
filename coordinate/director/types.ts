@@ -246,10 +246,10 @@ export interface HostContext {
     transform(
       callback: (editor: { add: (tool: ToolDefinition) => void }) => unknown,
     ): Promise<{ dispose?: () => unknown } | undefined>;
-    // PRJ-581: the registry read the dispatch's auto-watch probes — the
-    // same surface the branch gate (PRJ-576) probes to reach the
-    // daemon-hosted tools through the registry. Absent: the watch
-    // degrades, no watcher family to find.
+    // The stateless registry read two features probe: the branch gate
+    // (PRJ-576) reaches the injected ticket resolver through it, the
+    // dispatch's auto-watch (PRJ-581) reaches the watcher family.
+    // Absent: each degrades named, nothing to find.
     list?: () => Promise<ToolDefinition[]>;
   };
   // The promise adapter's event surface (packages/plugin/src/promise/

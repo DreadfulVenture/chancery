@@ -152,6 +152,15 @@ import { makeWorktreeTools } from "./worktree.ts";
 export { originRecord, mailEnvelope } from "./stamps.ts";
 export { autoWatchBranch } from "./auto-watch.ts";
 export type { WatchReply } from "./auto-watch.ts";
+export {
+  BranchTicketId,
+  branchTicketRefusal,
+  TicketResolveInput,
+  TicketResolveReply,
+  ticketGateStep,
+  type BranchTicketGate,
+  type CheckedTicket,
+} from "./ticket-gate.ts";
 export { parseFrontmatter, FrontmatterError } from "./frontmatter.ts";
 export type { FrontmatterValue } from "./frontmatter.ts";
 export {

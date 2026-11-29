@@ -93,6 +93,11 @@ runCommand "mail-watcher"
     cp -r ${directorModules}/. "$out/coordinate/director/"
     # buildNodeModules lands the tree at <out>/node_modules.
     cp -r ${nodeModules}/node_modules "$out/lib/node_modules"
+    # The materialized director module imports zod too, and node resolves
+    # its imports upward from coordinate/director/ — so the same
+    # dependency tree (the watcher's lockfile pins the same zod) also
+    # lands at <out>/node_modules, where that upward walk finds it.
+    cp -r ${nodeModules}/node_modules "$out/node_modules"
     # The daemon's bin, wrapped with the pinned nodejs: ExecStart needs
     # no PATH, the forgejo-adapter's rule.
     cat > "$out/bin/watcher-daemon" <<EOF
