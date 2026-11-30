@@ -51,8 +51,8 @@ jobs:
 
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
-      - name: Run pre-commit hooks
-        run: nix develop -c pre-commit run --all-files
+      - name: Run prek hooks
+        run: nix develop -c prek run --all-files
 
       # Covers this runner's system only, which is the point: the systemd
       # service path in the home-manager module has no one exercising it by

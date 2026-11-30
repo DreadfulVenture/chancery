@@ -7,11 +7,6 @@
       url = "github:hercules-ci/flake-parts";
       inputs.nixpkgs-lib.follows = "nixpkgs";
     };
-    git-hooks-nix = {
-      url = "github:cachix/git-hooks.nix/26f3f17f0d64137a569aa30ad953a59ab6662be2";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.flake-compat.follows = "";
-    };
     # The zenigata runtime's opencode serve source, tracking nixpkgs-
     # unstable — where the runtime's opencode line lives. Chancery's own
     # nixpkgs input tracks a nixos release that does not carry this
@@ -33,8 +28,6 @@
   outputs =
     inputs@{ self, flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
-      imports = [ inputs.git-hooks-nix.flakeModule ];
-
       flake = {
         # The deployment belongs to the thing being deployed: the launchd agent,
         # the Cursor hook events, and the MCP entry are all memory-store's own
@@ -180,159 +173,9 @@
           ...
         }:
         let
-          pch = pkgs.python3Packages.pre-commit-hooks;
-
-          yamllintDefaultConfig = pkgs.writeText "yamllint-default-config" ''
-            rules:
-              document-start: disable
-          '';
-
-          yamllintWrapper = pkgs.writeShellApplication {
-            name = "yamllint-wrapper";
-            text = ''
-              if [ -z "''${YAMLLINT_CONFIG_FILE:-}" ]; then
-                export YAMLLINT_CONFIG_FILE="${yamllintDefaultConfig}"
-              fi
-              exec ${pkgs.yamllint}/bin/yamllint "$@"
-            '';
-          };
-
           rev = if self ? rev then "rev:${self.rev}" else "dirty:${self.dirtyShortRev or "unknown"}";
         in
         {
-          pre-commit.check.enable = false;
-          pre-commit.settings.hooks = {
-            nixfmt.enable = true;
-            prettier = {
-              enable = true;
-              excludes = [
-                "\\.lock"
-                # persona.md ships byte-exact from the ticket; prettier's
-                # proseWrap would reflow it.
-                "review/zenigata/persona.md"
-              ];
-            };
-            end-of-file-fixer = {
-              enable = true;
-              entry = "${pch}/bin/end-of-file-fixer";
-              types = [ "text" ];
-            };
-            trim-trailing-whitespace = {
-              enable = true;
-              entry = "${pch}/bin/trailing-whitespace-fixer";
-              types = [ "text" ];
-            };
-            mixed-line-ending = {
-              enable = true;
-              entry = "${pch}/bin/mixed-line-ending";
-              types = [ "text" ];
-            };
-            fix-byte-order-marker = {
-              enable = true;
-              entry = "${pch}/bin/fix-byte-order-marker";
-              types = [ "text" ];
-            };
-            ruff-format = {
-              enable = true;
-              # The ruff config lives in memory/store/pyproject.toml (the
-              # app's project root); the hook's args carry the line length so
-              # the one python file outside that tree (nix/cursor-config.py)
-              # keeps the same width instead of the 88-char default.
-              args = [
-                "--line-length"
-                "100"
-              ];
-            };
-
-            nil.enable = true;
-            statix = {
-              enable = true;
-              settings.ignore = [ ".direnv" ];
-            };
-            shellcheck = {
-              enable = true;
-              excludes = [ "\\.envrc" ];
-            };
-            check-json.enable = true;
-            check-toml.enable = true;
-            check-yaml.enable = true;
-            yamllint = {
-              enable = true;
-              entry = lib.mkForce "${yamllintWrapper}/bin/yamllint-wrapper";
-              excludes = [ "\\.lock" ];
-            };
-            check-merge-conflict = {
-              enable = true;
-              entry = "${pch}/bin/check-merge-conflict";
-              types = [ "text" ];
-            };
-            check-symlinks.enable = true;
-            check-case-conflicts.enable = true;
-            check-executables-have-shebangs.enable = true;
-            check-shebang-scripts-are-executable = {
-              enable = true;
-              excludes = [ "\\.envrc" ];
-            };
-            ruff = {
-              enable = true;
-              # Same width as ruff-format's args, for the same reason.
-              args = [
-                "--line-length"
-                "100"
-              ];
-            };
-
-            forbid-binary = {
-              enable = true;
-              entry = "${config.packages.forbid-binary}/bin/forbid-binary";
-              types = [ "binary" ];
-              # The house marks live in assets/: logos are images on purpose.
-              excludes = [ "^assets/" ];
-              language = "system";
-            };
-            script-must-have-extension = {
-              enable = true;
-              entry = "${config.packages.script-must-have-extension}/bin/script-must-have-extension";
-              types = [ "shell" ];
-              exclude_types = [ "executable" ];
-              excludes = [ "\\.envrc" ];
-              language = "system";
-            };
-            script-must-not-have-extension = {
-              enable = true;
-              entry = "${config.packages.script-must-not-have-extension}/bin/script-must-not-have-extension";
-              types = [
-                "shell"
-                "executable"
-              ];
-              language = "system";
-            };
-            oxlint = {
-              enable = true;
-              # nixpkgs's oxlint (1.65.0 at the nixpkgs pin this flake
-              # locks). The rule, the ban message, and the rule-scoped
-              # tests exemption live in the repo-root .oxlintrc.json; the
-              # entry runs oxlint with no filenames, so it walks the repo
-              # itself.
-              #
-              # Scoping outside the config is banned. The two pre-ruling
-              # surfaces carry their exemption inline, in their own files:
-              # an oxlint-disable-next-line on the http.createServer line
-              # with the why-comment — watch/mail-watcher/daemon/route.ts
-              # (conversion undecided) and
-              # watch/mail-watcher/daemon/webhook-receiver.ts (conversion
-              # in flight on PR #209). Each suppression drops when that
-              # surface converts. Tests stay exempt by the config's
-              # overrides entry, which turns off only this rule for
-              # **/tests/** — fakes are the sanctioned pattern there,
-              # product surfaces are not exempt.
-              entry = "${pkgs.oxlint}/bin/oxlint";
-              pass_filenames = false;
-              always_run = true;
-              language = "system";
-            };
-          };
-
           packages = {
             default = pkgs.callPackage ./memory/store/package.nix { inherit rev; };
             memory-store = pkgs.callPackage ./memory/store/package.nix { inherit rev; };
@@ -359,8 +202,9 @@
             oc-wake = pkgs.callPackage ./wake/oc-wake/package.nix { };
             agenix-secrets-helper = pkgs.callPackage ./tool/agenix-secrets/package.nix { };
 
-            # The custom hook checks (PRJ-583): the pre-commit entries
-            # above reference these packages' bins, so the definitions
+            # The custom hook checks (PRJ-583): the checked-in
+            # .pre-commit-config.yaml's local entries name these packages'
+            # bins, which the dev shell puts on PATH, so the definitions
             # live once in nix/pre-commit-hooks.nix and export here.
             inherit (pkgs.callPackages ./nix/pre-commit-hooks.nix { })
               forbid-binary
@@ -744,12 +588,28 @@
           };
 
           devShells.default = pkgs.mkShell {
-            inputsFrom = [ config.pre-commit.devShell ];
             packages = [
               pkgs.nodejs_24
               pkgs.python312
               pkgs.uv
               pkgs.jq
+              # The prek runner and every binary the checked-in
+              # .pre-commit-config.yaml's system entries name: the entries
+              # resolve through PATH, so this shell is what makes the
+              # gates runnable on a host and in CI. The three hook
+              # packages are the flake's PRJ-583 exports.
+              pkgs.prek
+              pkgs.nixfmt
+              pkgs.prettier
+              pkgs.ruff
+              pkgs.nil
+              pkgs.statix
+              pkgs.shellcheck
+              pkgs.yamllint
+              pkgs.oxlint
+              config.packages.forbid-binary
+              config.packages.script-must-have-extension
+              config.packages.script-must-not-have-extension
             ];
             # The uv-managed interpreter is an upstream standalone build, not
             # nix-patched, and wheels like numpy/onnxruntime need libz and
@@ -764,6 +624,10 @@
               # off the checkout's own root, not $PWD.
               uvRoot="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
               uv sync --frozen --project "$uvRoot/memory/store"
+              # Mint/refresh the prek git shims (pre-commit and pre-push)
+              # in the hooks dir that linked worktrees share, so the first
+              # commit in this tree already fires the gates.
+              prek install -f --hook-type pre-commit --hook-type pre-push
             '';
           };
         };

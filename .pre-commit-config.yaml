@@ -1,0 +1,139 @@
+# The repo's hook gates, run by prek (https://prek.j178.dev), checked in as
+# of PRJ-586 in place of the config git-hooks.nix generated into the store.
+#
+# Design: zero managed hook repos, per the operator ruling on PRJ-586. Every
+# hook is either a prek builtin implemented in Rust (repo: builtin) or a local
+# hook whose binary ships in nixpkgs or in the flake's exported hook packages
+# (nix/pre-commit-hooks.nix). System entries resolve through PATH, which the
+# dev shell provides, so the gates run offline on nix-pinned binaries:
+# `nix develop -c prek run --all-files`.
+
+default_stages: [pre-commit]
+
+repos:
+  - repo: builtin
+    hooks:
+      - id: trailing-whitespace
+        name: trim-trailing-whitespace
+        types: [text]
+        stages: [pre-commit, pre-push, manual]
+      - id: end-of-file-fixer
+        types: [text]
+      - id: mixed-line-ending
+        types: [text]
+      - id: fix-byte-order-marker
+        types: [text]
+      - id: check-json
+      - id: check-toml
+      - id: check-yaml
+        args: [--multi]
+      - id: check-merge-conflict
+        types: [text]
+      - id: check-symlinks
+        types: [symlink]
+      - id: check-case-conflict
+      - id: check-executables-have-shebangs
+        types: [text, executable]
+        stages: [pre-commit, pre-push, manual]
+      - id: check-shebang-scripts-are-executable
+        types: [text]
+        exclude: \.envrc
+        stages: [pre-commit, pre-push, manual]
+
+  - repo: local
+    hooks:
+      - id: forbid-binary
+        name: forbid-binary
+        language: system
+        entry: forbid-binary
+        types: [binary]
+        exclude: ^assets/
+
+      - id: script-must-have-extension
+        name: script-must-have-extension
+        language: system
+        entry: script-must-have-extension
+        types: [shell]
+        exclude_types: [executable]
+        exclude: \.envrc
+
+      - id: script-must-not-have-extension
+        name: script-must-not-have-extension
+        language: system
+        entry: script-must-not-have-extension
+        types: [shell, executable]
+
+      # The rule, the ban message, and the rule-scoped tests exemption live
+      # in the repo-root .oxlintrc.json — nothing scopes outside it. The
+      # entry runs oxlint with no filenames, so it walks the repo itself.
+      - id: oxlint
+        name: oxlint
+        language: system
+        entry: oxlint
+        pass_filenames: false
+        always_run: true
+
+      # persona.md ships byte-exact from the ticket; prettier's proseWrap
+      # would reflow it.
+      - id: prettier
+        name: prettier
+        language: system
+        entry: prettier
+        args: [--ignore-unknown, --list-different, --write]
+        types: [text]
+        exclude: \.lock|review/zenigata/persona\.md
+
+      # The ruff config lives in memory/store/pyproject.toml (the app's
+      # project root); the line-length args carry the width so the one
+      # python file outside that tree (nix/cursor-config.py) keeps the
+      # same 100-char width instead of the 88-char default.
+      - id: ruff
+        name: ruff
+        language: system
+        entry: ruff
+        args: [check, --fix, --line-length, "100"]
+        types: [python]
+
+      - id: ruff-format
+        name: ruff-format
+        language: system
+        entry: ruff
+        args: [format, --line-length, "100"]
+        types: [python]
+
+      - id: nil
+        name: nil
+        language: system
+        entry: nil
+        args: [diagnostics]
+        files: \.nix$
+
+      - id: statix
+        name: statix
+        language: system
+        entry: statix
+        args: [check, --format, errfmt, --ignore, .direnv]
+        pass_filenames: false
+        files: \.nix$
+
+      - id: shellcheck
+        name: shellcheck
+        language: system
+        entry: shellcheck
+        types: [shell]
+        exclude: \.envrc
+
+      - id: nixfmt
+        name: nixfmt
+        language: system
+        entry: nixfmt
+        files: \.nix$
+
+      # The checked-in .yamllint.yaml is the same bytes the retired nix
+      # wrapper set through YAMLLINT_CONFIG_FILE.
+      - id: yamllint
+        name: yamllint
+        language: system
+        entry: yamllint
+        types: [yaml]
+        exclude: \.lock

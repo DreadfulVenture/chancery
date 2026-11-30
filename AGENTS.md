@@ -23,10 +23,11 @@ failures inside that product.
 
 ## Gates and hooks
 
-Gates run under `nix develop`, and one invocation writes the untracked `.pre-commit-config.yaml` (a symlink into the
-store config) plus the `.git/hooks` pre-commit and pre-push files that linked worktrees share through the common gitdir.
-A fresh worktree needs one `nix develop` run before its first push, or the shared pre-push hook refuses it ("No
-.pre-commit-config.yaml file was found"). The hooks are never silenced or bypassed.
+The hook set lives in the checked-in `.pre-commit-config.yaml`, run by prek. Gates run under `nix develop`, whose shell
+hook keeps the `.git/hooks` pre-commit and pre-push shims fresh — files linked worktrees share through the common
+gitdir. A brand-new clone needs one `nix develop` run before its first commit in a bare shell, so those shims exist;
+linked worktrees already have them. `nix develop -c prek run --all-files` and `nix flake check` are the verification
+pass. The hooks are never silenced or bypassed.
 
 ## A pull request is ready to merge
 

@@ -6,7 +6,6 @@ __pycache__/
 *.db-wal
 .direnv/
 result*
-.pre-commit-config.yaml
 
 # Installed dependencies at any level (npm ci at test time; the nix
 # packages build their own from the lockfiles).
