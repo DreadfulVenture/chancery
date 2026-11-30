@@ -6,13 +6,13 @@
 // deployment's convention resolves before anything links the PR to an
 // invented or wrong ticket.
 //
-// The convention is the deployment's (DV-607): which Linear team keys
-// bind branch names rides the plugin entry's options (`teamKeys`), and
-// the id shape is Linear's own issue identifier, <TeamKey>-<number> with
-// any team key. The whole pattern — boundary rules included — lives in
-// the one schema below, never as fragments elsewhere. An entry without
-// configured keys keeps the tool but its consults throw, named: an
-// unconfigured deployment rules nothing instead of guessing a key.
+// The convention is the deployment's (DV-607): the id shape is Linear's
+// own issue identifier, <TeamKey>-<number>, and the team keys that bind
+// branch names are the workspace's real teams, read from Linear's own
+// team list — so a team added in Linear counts without a config edit.
+// The entry's options may narrow them (`teamKeys`): only keys both in
+// Linear and in that list count. The whole pattern — boundary rules
+// included — lives in the one scan below, never as fragments elsewhere.
 //
 // The contract's reply is constructed here, never parsed, so the
 // adapter carries one schema dependency (the branch convention) and
@@ -20,11 +20,11 @@
 // anything this returns either parses or the gate degrades.
 //
 // Linear access rides the host's own Linear MCP surface — the adapter
-// looks the issue-lookup tool up in the tool registry per call (MCP
-// tools register lazily as their servers connect, so the read cannot be
-// hoisted to setup) and calls it through the registry, reusing the
-// host's existing connection and credential. It names no endpoint and
-// mints no credential of its own.
+// looks the issue-lookup and team-list tools up in the tool registry per
+// call (MCP tools register lazily as their servers connect, so the read
+// cannot be hoisted to setup) and calls them through the registry,
+// reusing the host's existing connection and credential. It names no
+// endpoint and mints no credential of its own.
 //
 // The degrade discipline is the gate's own: "an outage invents nothing".
 // A definitive not-found is the only not-found — a missing Linear
@@ -42,6 +42,9 @@ interface ToolContext {
 // host: the tool domain is the load requirement; a host without it (or
 // the tests' fake) has nothing to register into and nothing to look up.
 interface ToolDefinition {
+  // The registry id a listed tool carries (an MCP tool's is
+  // `<server key>_<tool name>`); a definition being added has none.
+  id?: string;
   name: string;
   description: string;
   input: unknown;
@@ -59,18 +62,47 @@ interface HostContext {
     ): Promise<unknown>;
     list(): Promise<ToolDefinition[]>;
   };
-  // The entry's options ride the object-form config entry; the
-  // deployment's team keys arrive here.
-  options?: { teamKeys?: unknown };
+  // The entry's options ride the object-form config entry: an optional
+  // team-key restriction and an optional Linear server key.
+  options?: { teamKeys?: unknown; server?: unknown };
 }
 
-// The registry spelling of the host's Linear issue lookup: an MCP tool
-// namespaced under its configured server key (e.g. an `llmProxy` server
-// registers `llmProxy_Linear-get_issue`), so the match is on the tool-name
-// suffix and survives a differently spelled server key. The gateway's own
-// tool name carries the product prefix; that prefix is what the suffix
-// matches.
-const LINEAR_LOOKUP = /(^|_)linear-get_issue$/i;
+// The registry spellings of the host's Linear tools. The host ids an MCP
+// tool `<server key>_<tool name>`, so a direct Linear server keyed
+// `linear` registers `linear_get_issue`, and a gateway that prefixes its
+// tools with the product registers `<its key>_Linear-get_issue`. Those two
+// are the defaults; the entry's `server` option names any other key, and
+// then only `<server>_<tool>` matches. A bare `get_issue` suffix never
+// matches: other trackers' MCP servers expose the same tool name.
+type LinearTool = "get_issue" | "list_teams";
+
+// The host's own normalization of a server key into its id namespace.
+const serverNamespace = (server: string) =>
+  server.replace(/[^a-zA-Z0-9_-]/g, "_");
+
+const escapeRegExp = (text: string) =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function linearToolPattern(tool: LinearTool, server?: string): RegExp {
+  if (server !== undefined)
+    return new RegExp(
+      `^${escapeRegExp(serverNamespace(server))}_${tool}$`,
+      "i",
+    );
+  return new RegExp(`^(?:linear_${tool}|.+_linear-${tool})$`, "i");
+}
+
+function serverFromOptions(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
+// Team keys are cached for the process and refreshed on a miss, but no
+// sooner than this after the last read: a branch whose candidate key is
+// no team (fix-utf-8) must not cost a team-list call on every resolve.
+const TEAM_REFRESH_MIN_MS = 60_000;
+// Linear's page ceiling, and a bound on how far a paged list is followed.
+const TEAM_PAGE_LIMIT = 250;
+const TEAM_PAGE_MAX = 20;
 
 // Linear's own wording for a lookup that named no issue (captured from the
 // deployment's Linear surface, 2026-11-28: a missing id answers
@@ -85,11 +117,9 @@ type ResolveReply =
   | { status: "not-found"; id: string }
   | { status: "no-ticket" };
 
-type BranchConvention = ReturnType<typeof branchTicketId>;
-
-// The deployment's team keys, from the entry's options: a nonempty list
-// of Linear team keys, matched case-insensitively and normalized to
-// Linear's uppercase identifier form. Anything else is unconfigured.
+// The entry's team-key restriction: a nonempty list of Linear team keys,
+// matched case-insensitively and normalized to Linear's uppercase
+// identifier form. Anything else restricts nothing.
 function teamKeysFromOptions(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const keys = raw
@@ -103,25 +133,108 @@ function teamKeysFromOptions(raw: unknown): string[] | undefined {
 // boundary rules included — lives here, never as fragments elsewhere.
 // Linear issue identifiers are <TeamKey>-<number> with any team key; in
 // a branch name the key runs from a boundary character (`/`, `_`, `-`)
-// or the name's end, and the number ends at the next boundary or the
+// or the name's start, and the number ends at the next boundary or the
 // name's end. The lookarounds keep the boundaries unconsumed, so tokens
 // meeting back to back (`dv-607-eng-123`) each read as their own
-// candidate and the leftmost candidate under a configured key wins.
-const branchTicketId = (keys: readonly string[]) =>
-  z.string().transform((branch, ctx) => {
-    const candidates = branch.matchAll(
-      /(?:^|(?<=[/_-]))([a-z][a-z0-9]*)-(\d+)(?=[-_/]|$)/gi,
+// candidate; the leftmost candidate under a real team key wins.
+const branchCandidates = z.string().transform((branch) =>
+  [
+    ...branch.matchAll(/(?:^|(?<=[/_-]))([a-z][a-z0-9]*)-(\d+)(?=[-_/]|$)/gi),
+  ].map((candidate) => ({
+    key: candidate[1].toUpperCase(),
+    id: `${candidate[1].toUpperCase()}-${candidate[2]}`,
+  })),
+);
+
+// The workspace's team keys, read from the host's Linear team list and
+// held for the process. A read happens on first use, and again when a
+// branch candidate's key is not among them — at most once per refresh
+// interval — so a team added in Linear counts on its first branch. A
+// failed read throws; it never reads as a workspace without that team.
+function teamKeyCache(ctx: HostContext, server: string | undefined) {
+  let keys: Set<string> | undefined;
+  let readAt = -Infinity;
+  let inFlight: Promise<Set<string>> | undefined;
+
+  const read = (context: ToolContext | undefined) => {
+    inFlight ??= (async () => {
+      readAt = Date.now();
+      try {
+        keys = await readTeamKeys(ctx, server, context);
+        return keys;
+      } finally {
+        inFlight = undefined;
+      }
+    })();
+    return inFlight;
+  };
+
+  return {
+    // The keys, with a refresh when any of `wanted` is missing and the
+    // last read is old enough.
+    async get(
+      wanted: readonly string[],
+      context: ToolContext | undefined,
+    ): Promise<Set<string>> {
+      if (!keys) return read(context);
+      const missing = wanted.some((key) => !keys!.has(key));
+      if (missing && Date.now() - readAt >= TEAM_REFRESH_MIN_MS)
+        return read(context);
+      return keys;
+    },
+  };
+}
+
+type TeamKeyCache = ReturnType<typeof teamKeyCache>;
+
+// One read of the workspace's team list, every page of it. The reply is
+// read the way the issue lookup's is: structured output or JSON text,
+// `{ teams: [{ key, ... }], hasNextPage, cursor }`. An error reply, a
+// shape without a team array, or an empty workspace throws.
+async function readTeamKeys(
+  ctx: HostContext,
+  server: string | undefined,
+  context: ToolContext | undefined,
+): Promise<Set<string>> {
+  const teams = await linearTool(ctx, "list_teams", server);
+  const keys = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < TEAM_PAGE_MAX; page++) {
+    const result = await teams.execute(
+      cursor === undefined
+        ? { limit: TEAM_PAGE_LIMIT }
+        : { limit: TEAM_PAGE_LIMIT, cursor },
+      context,
     );
-    for (const candidate of candidates) {
-      const key = candidate[1].toUpperCase();
-      if (keys.includes(key)) return `${key}-${candidate[2]}`;
+    const reply = replyObject(result) ?? {};
+    if (reply.error !== undefined)
+      throw new Error(
+        `ticket_resolve: the Linear team list failed: ${JSON.stringify(reply).slice(0, 300)}`,
+      );
+    if (!Array.isArray(reply.teams))
+      throw new Error(
+        `ticket_resolve: the Linear team list returned a reply the resolver cannot read: ${JSON.stringify(reply).slice(0, 300)}`,
+      );
+    for (const team of reply.teams)
+      if (isRecord(team) && typeof team.key === "string" && team.key.trim())
+        keys.add(team.key.trim().toUpperCase());
+    if (reply.hasNextPage !== true) {
+      if (!keys.size)
+        throw new Error(
+          "ticket_resolve: the Linear team list named no teams — which branch names bind tickets is unknown, so nothing can be ruled on here",
+        );
+      return keys;
     }
-    ctx.addIssue({
-      code: "custom",
-      message: "the branch name binds no configured team key",
-    });
-    return z.NEVER;
-  });
+    if (typeof reply.cursor !== "string" || !reply.cursor)
+      throw new Error(
+        "ticket_resolve: the Linear team list has a next page but no cursor to reach it",
+      );
+    cursor = reply.cursor;
+  }
+  throw new Error(
+    `ticket_resolve: the Linear team list ran past ${TEAM_PAGE_MAX} pages — the read stops here rather than rule on part of it`,
+  );
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -193,13 +306,22 @@ function classifyLinearReply(
   );
 }
 
+// What one adapter instance resolves against: the host's Linear server
+// key when the entry names one, the entry's team-key restriction, and
+// the workspace's team keys as last read.
+interface Resolver {
+  server: string | undefined;
+  restriction: readonly string[] | undefined;
+  teams: TeamKeyCache;
+}
+
 function ticketResolveTool(
   ctx: HostContext,
-  convention: BranchConvention | undefined,
+  resolver: Resolver,
 ): ToolDefinition {
   return {
     name: "ticket_resolve",
-    description: `Interpret a branch name against this deployment's configured Linear team keys and resolve the binding: replies {status: "no-ticket"} when the name binds no ticket under the deployment's convention, {status: "found", id, title} when it binds a real Linear issue, and {status: "not-found", id} when the bound id does not exist. Read-only. The director plugin's dispatch and worktree gates call it with the branch name before creating anything — the id shape is the deployment's own convention, configured on this plugin entry — and any session can call it directly. It refuses to invent: with no Linear lookup tool on the host, an auth or transport failure, an unconfigured entry, or a reply it cannot read, it throws instead of replying, and the gates degrade to a named log.`,
+    description: `Interpret a branch name against the Linear workspace's team keys and resolve the binding: replies {status: "no-ticket"} when the name binds no ticket under the deployment's convention, {status: "found", id, title} when it binds a real Linear issue, and {status: "not-found", id} when the bound id does not exist. Read-only. The director plugin's dispatch and worktree gates call it with the branch name before creating anything — a <TeamKey>-<number> token under a real Linear team key, optionally narrowed on this plugin entry — and any session can call it directly. It refuses to invent: with no Linear lookup or team-list tool on the host, an auth or transport failure, or a reply it cannot read, it throws instead of replying, and the gates degrade to a named log.`,
     input: {
       type: "object",
       properties: {
@@ -224,8 +346,7 @@ function ticketResolveTool(
       required: ["status"],
       additionalProperties: true,
     },
-    execute: async (raw, context) =>
-      resolveTicket(ctx, convention, raw, context),
+    execute: async (raw, context) => resolveTicket(ctx, resolver, raw, context),
   };
 }
 
@@ -236,7 +357,7 @@ function ticketResolveTool(
 // on through the host's Linear lookup.
 async function resolveTicket(
   ctx: HostContext,
-  convention: BranchConvention | undefined,
+  resolver: Resolver,
   raw: unknown,
   context: ToolContext | undefined,
 ) {
@@ -248,19 +369,13 @@ async function resolveTicket(
     throw new Error(
       'ticket_resolve: input must be { branch: "<branch name>" }',
     );
-  if (!convention)
-    throw new Error(
-      "ticket_resolve: the deployment's Linear team keys are not configured on this plugin entry (options.teamKeys) — which branch names bind tickets is unknown, so nothing can be ruled on here",
-    );
-
-  const checked = convention.safeParse(branch);
-  if (!checked.success) {
+  const id = await boundId(resolver, branch, context);
+  if (!id) {
     const reply: ResolveReply = { status: "no-ticket" };
     return { content: JSON.stringify(reply), output: reply };
   }
-  const id = checked.data;
 
-  const linear = await linearLookupTool(ctx);
+  const linear = await linearTool(ctx, "get_issue", resolver.server);
 
   let result: { output?: unknown; content?: unknown };
   try {
@@ -282,33 +397,69 @@ async function resolveTicket(
   return { content: JSON.stringify(reply), output: reply };
 }
 
-// The host's Linear issue-lookup tool, named or refused: with no lookup
-// tool on the host, the id cannot be ruled on here.
-async function linearLookupTool(ctx: HostContext): Promise<ToolDefinition> {
+// The id a branch name binds: its leftmost candidate under a Linear team
+// key the entry counts, or none. Candidates outside the entry's
+// restriction never count, so they never cost a team-list read either.
+async function boundId(
+  resolver: Resolver,
+  branch: string,
+  context: ToolContext | undefined,
+): Promise<string | undefined> {
+  const candidates = branchCandidates
+    .parse(branch)
+    .filter(
+      ({ key }) => !resolver.restriction || resolver.restriction.includes(key),
+    );
+  if (!candidates.length) return undefined;
+  const teams = await resolver.teams.get(
+    candidates.map(({ key }) => key),
+    context,
+  );
+  return candidates.find(({ key }) => teams.has(key))?.id;
+}
+
+// One of the host's Linear tools, found by registry id (the name when a
+// listing carries no id) or refused: with no such tool on the host,
+// nothing can be ruled on here.
+async function linearTool(
+  ctx: HostContext,
+  tool: LinearTool,
+  server: string | undefined,
+): Promise<ToolDefinition> {
+  const pattern = linearToolPattern(tool, server);
   let linear: ToolDefinition | undefined;
   try {
-    linear = (await ctx.tool.list()).find((tool) =>
-      LINEAR_LOOKUP.test(String(tool?.name ?? "")),
+    linear = (await ctx.tool.list()).find((entry) =>
+      pattern.test(String(entry?.id ?? entry?.name ?? "")),
     );
   } catch (error) {
     throw new Error(
       `ticket_resolve: the tool registry read failed: ${String((error as Error)?.message ?? error)}`,
     );
   }
-  if (!linear)
+  if (!linear) {
+    const spellings =
+      server === undefined
+        ? `linear_${tool} or *_Linear-${tool}`
+        : `${serverNamespace(server)}_${tool}`;
     throw new Error(
-      "ticket_resolve: no Linear issue-lookup tool is registered on this host (looked for a tool named *_Linear-get_issue) — the id cannot be ruled on here",
+      `ticket_resolve: no Linear ${tool} tool is registered on this host (looked for ${spellings}) — nothing can be ruled on here`,
     );
+  }
   return linear;
 }
 
 export default {
   id: "linear-adapter",
   setup: async (ctx: HostContext) => {
-    const keys = teamKeysFromOptions(ctx.options?.teamKeys);
-    const convention = keys ? branchTicketId(keys) : undefined;
+    const server = serverFromOptions(ctx.options?.server);
+    const resolver: Resolver = {
+      server,
+      restriction: teamKeysFromOptions(ctx.options?.teamKeys),
+      teams: teamKeyCache(ctx, server),
+    };
     await ctx.tool.transform((editor) => {
-      editor.add(ticketResolveTool(ctx, convention));
+      editor.add(ticketResolveTool(ctx, resolver));
     });
   },
 };

@@ -4,24 +4,27 @@ import plugin from "../linear-adapter.ts";
 
 // The adapter through its host surface: setup registers one tool through a
 // ToolEditor, and the tool's execute applies the deployment's branch
-// convention (the entry's teamKeys options) and looks the host's Linear
-// issue lookup up in the tool registry, calling it there. The tests fake
+// convention (team keys read from Linear's team list, optionally narrowed
+// by the entry's teamKeys option) and looks the host's Linear tools up in
+// the tool registry by registry id, calling them there. The tests fake
 // that registry the way the director's tests fake the tool domain — the
 // fake answers the shapes the deployment's Linear surface is observed to
-// carry, replayed as fixtures, never the live service. The convention's
-// configured keys here are ENG, a stand-in team key: the deployment's own
-// key is its config story, not the tests'.
+// carry, replayed as fixtures, never the live service. The workspace's
+// teams here are ENG and DV, stand-in keys.
 //
 // Captured from the deployment's Linear MCP surface (the llm-proxy gateway),
 // read-only, 2026-11-28: a found issue answers {id, title} (the test asks
 // the title field only), and a missing id answers
 // {error: "invalid_request", message: "Could not find referenced Issue.",
-// status: 400, requestId}. The data shapes are the fixture; the resolver
-// under test is the adapter.
+// status: 400, requestId}. The team list, read 2026-11-30, answers
+// {teams: [{id, key, name, ...}], hasNextPage, cursor}. The data shapes
+// are the fixture; the resolver under test is the adapter.
 
 const ENG = { teamKeys: ["ENG"] };
+const TEAMS = ["ENG", "DV"];
 
 type ToolDef = {
+  id?: string;
   name: string;
   description: string;
   input: unknown;
@@ -38,11 +41,12 @@ type InnerCall = { input: unknown; context: unknown };
 
 function fakeLinearTool(
   reply: { output?: unknown; content?: unknown } | undefined,
-  options: { name?: string; throw?: unknown } = {},
+  options: { id?: string; name?: string; throw?: unknown } = {},
   calls: InnerCall[] = [],
 ): ToolDef {
   return {
-    name: options.name ?? "llmProxy_Linear-get_issue",
+    id: options.id ?? "llmProxy_Linear-get_issue",
+    name: options.name ?? "Linear-get_issue",
     description: "the host's Linear issue lookup",
     input: {},
     execute: async (input: unknown, context: unknown) => {
@@ -57,7 +61,45 @@ function fakeLinearTool(
   };
 }
 
-function fakeHost(linearTool?: ToolDef, options?: unknown) {
+// The host's team list: `teams` is read per call, so a test can add a team
+// between reads; `pages` splits the keys into paged replies.
+function fakeTeamsTool(
+  teams: () => string[] | { throw: unknown } | { output: unknown },
+  options: { id?: string; name?: string; pages?: number } = {},
+  calls: InnerCall[] = [],
+): ToolDef {
+  return {
+    id: options.id ?? "llmProxy_Linear-list_teams",
+    name: options.name ?? "Linear-list_teams",
+    description: "the host's Linear team list",
+    input: {},
+    execute: async (input: unknown, context: unknown) => {
+      calls.push({ input, context });
+      const answer = teams();
+      if (!Array.isArray(answer)) {
+        if ("throw" in answer) throw answer.throw;
+        return { content: [], output: answer.output };
+      }
+      const pages = options.pages ?? 1;
+      const cursor = (input as { cursor?: string }).cursor;
+      const page = cursor === undefined ? 0 : Number(cursor);
+      const size = Math.ceil(answer.length / pages);
+      const output = {
+        teams: answer
+          .slice(page * size, (page + 1) * size)
+          .map((key) => ({ id: `team-${key}`, key, name: key })),
+        hasNextPage: page + 1 < pages,
+        ...(page + 1 < pages ? { cursor: String(page + 1) } : {}),
+      };
+      return {
+        content: [{ type: "text", text: JSON.stringify(output) }],
+        output,
+      };
+    },
+  };
+}
+
+function fakeHost(tools: ToolDef[], options?: unknown) {
   const registered: ToolDef[] = [];
   const ctx = {
     tool: {
@@ -67,7 +109,7 @@ function fakeHost(linearTool?: ToolDef, options?: unknown) {
         callback({ add: (tool) => registered.push(tool) });
         return { dispose: async () => {} };
       },
-      list: async () => (linearTool ? [linearTool] : []),
+      list: async () => tools,
     },
     options,
   };
@@ -109,15 +151,28 @@ function assertReplyShape(reply: unknown): void {
   throw new Error(`off-contract status: ${JSON.stringify(reply)}`);
 }
 
-async function adapterTool(linearTool?: ToolDef, options?: unknown) {
-  const { ctx, registered } = fakeHost(linearTool, options);
+async function registryTool(tools: ToolDef[], options?: unknown) {
+  const { ctx, registered } = fakeHost(tools, options);
   await plugin.setup(ctx as never);
   assert.equal(registered.length, 1);
   return registered[0];
 }
 
+// The common host: the given issue lookup beside a team list naming the
+// workspace's teams.
+async function adapterTool(
+  linearTool?: ToolDef,
+  options?: unknown,
+  teams: string[] = TEAMS,
+) {
+  return registryTool(
+    [...(linearTool ? [linearTool] : []), fakeTeamsTool(() => teams)],
+    options,
+  );
+}
+
 test("the plugin registers one tool named ticket_resolve with the contract's shapes", async () => {
-  const tool = await adapterTool(undefined, ENG);
+  const tool = await adapterTool(undefined);
   assert.equal(tool.name, "ticket_resolve");
   // The director's gate finds the resolver by this spelling: bare on a
   // direct registration, server-namespaced otherwise.
@@ -204,14 +259,16 @@ test("the convention reads the boundaries the way the director's gate did", asyn
   }
 });
 
-test("a name binding no configured key answers no-ticket, and asks Linear nothing", async () => {
+test("a name binding no team key answers no-ticket, and looks no issue up", async () => {
   for (const branch of [
     "web-456-fix",
-    // The candidate key here is "fix", not a configured team key.
+    // The candidate key here is "fix", not a Linear team key.
     "fix-2-things",
+    // The candidate is UTF-8, and UTF is no team.
+    "fix-utf-8",
     // No boundary tail: the digits run into the slug.
     "eng-123x-slug",
-    // Its own candidate key is XENG, not the configured ENG.
+    // Its own candidate key is XENG, not the team ENG.
     "xeng-123",
     "feature/u",
   ]) {
@@ -229,9 +286,10 @@ test("a name binding no configured key answers no-ticket, and asks Linear nothin
   }
 });
 
-test("back-to-back candidates each read as their own, and the leftmost configured key wins", async () => {
-  // dv-607 sits ahead of eng-123: with DV unconfigured the scan reaches
-  // the ENG candidate; with both configured the leftmost wins.
+test("back-to-back candidates each read as their own, and the leftmost counted key wins", async () => {
+  // dv-607 sits ahead of eng-123, and both are Linear teams: with the
+  // entry restricted to ENG the scan reaches the ENG candidate; with both
+  // allowed the leftmost wins.
   const eng = fakeLinearTool({ output: { id: "ENG-123", title: "t" } });
   const engTool = await adapterTool(eng, ENG);
   const engResult = await engTool.execute({ branch: "dv-607-eng-123" }, {});
@@ -325,7 +383,7 @@ test("no Linear surface on the host throws — never a not-found", async () => {
   const tool = await adapterTool(undefined, ENG);
   await assert.rejects(
     tool.execute({ branch: "eng-123" }, {}),
-    /no Linear issue-lookup tool is registered/,
+    /no Linear get_issue tool is registered/,
   );
 });
 
@@ -398,27 +456,303 @@ test("off-contract input is refused named, and reaches no lookup", async () => {
   assert.deepEqual(calls, []);
 });
 
-test("an entry without configured team keys throws named — it rules nothing, and asks nothing", async () => {
-  for (const options of [
-    undefined,
-    {},
-    { teamKeys: [] },
-    { teamKeys: ["", "  "] },
+const statusOf = (result: { output?: unknown }) =>
+  (result.output as { status?: unknown }).status;
+
+// A decoy another tracker's MCP server registers: the same bare tool name,
+// never a Linear tool.
+const decoy = (tool: string, calls: InnerCall[]): ToolDef => ({
+  id: `github_${tool}`,
+  name: tool,
+  description: "another tracker's tool",
+  input: {},
+  execute: async (input, context) => {
+    calls.push({ input, context });
+    return { content: [], output: { id: "ENG-123", title: "decoy" } };
+  },
+});
+
+test("the Linear tools are found by registry id under the direct and the gateway spellings", async () => {
+  for (const [issueId, teamsId] of [
+    ["linear_get_issue", "linear_list_teams"],
+    ["llmProxy_Linear-get_issue", "llmProxy_Linear-list_teams"],
+    ["LINEAR_GET_ISSUE", "Linear_List_Teams"],
   ]) {
+    const decoyCalls: InnerCall[] = [];
     const calls: InnerCall[] = [];
-    const linear = fakeLinearTool(
-      { output: { id: "ENG-123", title: "x" } },
-      {},
-      calls,
+    const tool = await registryTool([
+      decoy("get_issue", decoyCalls),
+      decoy("list_teams", decoyCalls),
+      fakeLinearTool(
+        { output: { id: "ENG-123", title: "t" } },
+        { id: issueId, name: issueId.replace(/^[^_]*_/, "") },
+        calls,
+      ),
+      fakeTeamsTool(() => TEAMS, {
+        id: teamsId,
+        name: teamsId.replace(/^[^_]*_/, ""),
+      }),
+    ]);
+    const result = await tool.execute({ branch: "eng-123" }, {});
+    assert.deepEqual(
+      result.output,
+      { status: "found", id: "ENG-123", title: "t" },
+      issueId,
     );
-    const tool = await adapterTool(linear, options);
-    await assert.rejects(
-      tool.execute({ branch: "eng-123" }, {}),
-      /not configured/,
+    assert.equal(calls.length, 1, issueId);
+    assert.deepEqual(decoyCalls, [], issueId);
+  }
+});
+
+test("a bare get_issue from another server is never picked, so the lookup throws named", async () => {
+  const decoyCalls: InnerCall[] = [];
+  const tool = await registryTool([
+    decoy("get_issue", decoyCalls),
+    fakeTeamsTool(() => TEAMS, { id: "linear_list_teams", name: "list_teams" }),
+  ]);
+  await assert.rejects(
+    tool.execute({ branch: "eng-123" }, {}),
+    /no Linear get_issue tool is registered.*linear_get_issue or \*_Linear-get_issue/,
+  );
+  assert.deepEqual(decoyCalls, []);
+});
+
+test("a listing without ids matches on the name, and a bare name stays unmatched", async () => {
+  const gateway = fakeLinearTool({ output: { id: "ENG-123", title: "t" } });
+  delete gateway.id;
+  gateway.name = "llmProxy_Linear-get_issue";
+  const teams = fakeTeamsTool(() => TEAMS);
+  delete teams.id;
+  teams.name = "llmProxy_Linear-list_teams";
+  const found = await registryTool([gateway, teams]);
+  assert.equal(
+    statusOf(await found.execute({ branch: "eng-123" }, {})),
+    "found",
+  );
+
+  const bare = fakeLinearTool({ output: { id: "ENG-123", title: "t" } });
+  delete bare.id;
+  bare.name = "get_issue";
+  const refused = await registryTool([bare, teams]);
+  await assert.rejects(
+    refused.execute({ branch: "eng-123" }, {}),
+    /no Linear get_issue tool is registered/,
+  );
+});
+
+test("the server option names a different key, normalized the way the host normalizes it, and only that key matches", async () => {
+  const calls: InnerCall[] = [];
+  const tool = await registryTool(
+    [
+      fakeLinearTool({ output: { id: "ENG-1", title: "default" } }, {}),
+      fakeLinearTool(
+        { output: { id: "ENG-1", title: "custom" } },
+        { id: "work_linear_get_issue", name: "get_issue" },
+        calls,
+      ),
+      fakeTeamsTool(() => TEAMS, {
+        id: "work_linear_list_teams",
+        name: "list_teams",
+      }),
+    ],
+    { server: "work.linear" },
+  );
+  const result = await tool.execute({ branch: "eng-1" }, {});
+  assert.deepEqual(result.output, {
+    status: "found",
+    id: "ENG-1",
+    title: "custom",
+  });
+  assert.equal(calls.length, 1);
+
+  const elsewhere = await registryTool(
+    [
+      fakeLinearTool({ output: { id: "ENG-1", title: "default" } }, {}),
+      fakeTeamsTool(() => TEAMS),
+    ],
+    { server: "work.linear" },
+  );
+  await assert.rejects(
+    elsewhere.execute({ branch: "eng-1" }, {}),
+    /no Linear list_teams tool is registered.*work_linear_list_teams/,
+  );
+});
+
+test("team keys come from Linear's team list, every page of it, read once and cached", async () => {
+  const teamCalls: InnerCall[] = [];
+  const tool = await registryTool([
+    fakeLinearTool({ output: { id: "X-1", title: "t" } }),
+    fakeTeamsTool(() => ["ENG", "DV", "OPS", "WEB"], { pages: 3 }, teamCalls),
+  ]);
+  for (const [branch, id] of [
+    ["ops-1", "OPS-1"],
+    ["web-2", "WEB-2"],
+    ["eng-3", "ENG-3"],
+  ]) {
+    const result = await tool.execute({ branch }, { sessionID: "ses-a" });
+    assert.deepEqual(
+      result.output,
+      { status: "found", id, title: "t" },
+      branch,
+    );
+  }
+  assert.deepEqual(
+    teamCalls.map(({ input }) => input),
+    [{ limit: 250 }, { limit: 250, cursor: "1" }, { limit: 250, cursor: "2" }],
+  );
+  assert.deepEqual(teamCalls[0].context, { sessionID: "ses-a" });
+});
+
+test("a name with no candidate token asks Linear nothing at all", async () => {
+  const teamCalls: InnerCall[] = [];
+  const tool = await registryTool([
+    fakeLinearTool({ output: { id: "ENG-1", title: "t" } }),
+    fakeTeamsTool(() => TEAMS, {}, teamCalls),
+  ]);
+  const result = await tool.execute({ branch: "feature/u" }, {});
+  assert.deepEqual(result.output, { status: "no-ticket" });
+  assert.deepEqual(teamCalls, []);
+});
+
+test("a team added in Linear is picked up by a refresh on a miss, and refreshes are rate limited", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const teams = ["ENG"];
+  const teamCalls: InnerCall[] = [];
+  const tool = await registryTool([
+    fakeLinearTool({ output: { id: "NEW-1", title: "t" } }),
+    fakeTeamsTool(() => [...teams], {}, teamCalls),
+  ]);
+
+  assert.equal(statusOf(await tool.execute({ branch: "eng-1" }, {})), "found");
+  assert.equal(teamCalls.length, 1);
+
+  // A miss right after a read does not read again, so a key that is no
+  // team cannot turn every resolve into a team-list call.
+  teams.push("NEW");
+  for (const branch of ["new-1", "fix-utf-8", "fix-utf-8"])
+    assert.deepEqual(
+      (await tool.execute({ branch }, {})).output,
+      { status: "no-ticket" },
+      branch,
+    );
+  assert.equal(teamCalls.length, 1);
+
+  // Once the interval passes, the next miss reads again and the new team
+  // counts.
+  t.mock.timers.tick(60_000);
+  assert.deepEqual((await tool.execute({ branch: "new-1" }, {})).output, {
+    status: "found",
+    id: "NEW-1",
+    title: "t",
+  });
+  assert.equal(teamCalls.length, 2);
+
+  // A hit reads nothing, and a miss inside the new interval reads nothing.
+  await tool.execute({ branch: "eng-1" }, {});
+  await tool.execute({ branch: "fix-utf-8" }, {});
+  assert.equal(teamCalls.length, 2);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual((await tool.execute({ branch: "fix-utf-8" }, {})).output, {
+    status: "no-ticket",
+  });
+  assert.equal(teamCalls.length, 3);
+});
+
+test("the teamKeys option restricts the counted keys to those also in Linear", async () => {
+  const teamCalls: InnerCall[] = [];
+  const calls: InnerCall[] = [];
+  const tool = await registryTool(
+    [
+      fakeLinearTool({ output: { id: "ENG-1", title: "t" } }, {}, calls),
+      fakeTeamsTool(() => ["ENG", "DV"], {}, teamCalls),
+    ],
+    // GONE is no Linear team; DV is a team outside the restriction.
+    { teamKeys: ["eng", "gone"] },
+  );
+  assert.equal(statusOf(await tool.execute({ branch: "eng-1" }, {})), "found");
+  for (const branch of ["dv-1", "gone-1"])
+    assert.deepEqual(
+      (await tool.execute({ branch }, {})).output,
+      { status: "no-ticket" },
+      branch,
+    );
+  assert.equal(calls.length, 1);
+  // A candidate outside the restriction is not a miss, so it reads
+  // nothing; GONE is a miss inside the interval.
+  assert.equal(teamCalls.length, 1);
+});
+
+test("an empty or blank teamKeys option restricts nothing", async () => {
+  for (const options of [{}, { teamKeys: [] }, { teamKeys: ["", "  "] }]) {
+    const tool = await adapterTool(
+      fakeLinearTool({ output: { id: "DV-1", title: "t" } }),
+      options,
+    );
+    assert.equal(
+      statusOf(await tool.execute({ branch: "dv-1" }, {})),
+      "found",
       JSON.stringify(options),
     );
-    assert.deepEqual(calls, [], JSON.stringify(options));
   }
+});
+
+test("a team-list failure throws named — never a no-ticket", async () => {
+  for (const [answer, pattern] of [
+    [
+      { throw: new Error('MCP server "linear" is not available') },
+      /is not available/,
+    ],
+    [
+      {
+        output: { error: "unauthorized", message: "Unauthorized", status: 401 },
+      },
+      /the Linear team list failed/,
+    ],
+    [
+      { output: "gateway maintenance" },
+      /team list returned a reply the resolver cannot read/,
+    ],
+    [
+      { output: { teams: "ENG" } },
+      /team list returned a reply the resolver cannot read/,
+    ],
+    [{ output: { teams: [] } }, /team list named no teams/],
+  ] as const) {
+    const calls: InnerCall[] = [];
+    const tool = await registryTool([
+      fakeLinearTool({ output: { id: "ENG-1", title: "t" } }, {}, calls),
+      fakeTeamsTool(() => answer as never),
+    ]);
+    await assert.rejects(
+      tool.execute({ branch: "eng-1" }, {}),
+      pattern,
+      JSON.stringify(answer),
+    );
+    assert.deepEqual(calls, [], JSON.stringify(answer));
+  }
+});
+
+test("a missing team-list tool throws named — never a no-ticket", async () => {
+  const tool = await registryTool([
+    fakeLinearTool({ output: { id: "ENG-1", title: "t" } }),
+  ]);
+  await assert.rejects(
+    tool.execute({ branch: "eng-1" }, {}),
+    /no Linear list_teams tool is registered/,
+  );
+});
+
+test("a paged team list without a cursor to its next page throws named", async () => {
+  const tool = await registryTool([
+    fakeLinearTool({ output: { id: "ENG-1", title: "t" } }),
+    fakeTeamsTool(() => ({
+      output: { teams: [{ key: "ENG" }], hasNextPage: true },
+    })),
+  ]);
+  await assert.rejects(
+    tool.execute({ branch: "eng-1" }, {}),
+    /next page but no cursor/,
+  );
 });
 
 test("the registry read failing throws — never a not-found", async () => {

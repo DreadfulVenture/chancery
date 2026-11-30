@@ -91,11 +91,11 @@ off-contract reply, a thrown lookup — degrades to a named log naming the consu
 is the ordinary ungated branch and stays silent.
 
 The deployment wires the resolver either by putting the linear-adapter into the plugins list beside the director in its
-own opencode config (its README carries the shape and the team-key options), or by implementing the same contract in its
-own MCP server — both answers are first-class, and the contract is the only thing the gate depends on. The resolver's
-read-only permission allow rides the flake's `opencodeConfig` export; a config without it gets the named degrade.
-Residual: a branch name minted outside these two surfaces never passes this gate, and the tracker links whatever that
-name carries — the gate covers the plugin's two binding surfaces by design.
+own opencode config (its README carries the shape and the options), or by implementing the same contract in its own MCP
+server — both answers are first-class, and the contract is the only thing the gate depends on. The resolver's read-only
+permission allow rides the flake's `opencodeConfig` export; a config without it gets the named degrade. Residual: a
+branch name minted outside these two surfaces never passes this gate, and the tracker links whatever that name carries —
+the gate covers the plugin's two binding surfaces by design.
 
 ## The agent definition
 

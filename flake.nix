@@ -127,14 +127,21 @@
                 # The Linear ticket resolver (coordinate/linear-adapter)
                 # rides the director's dispatch and worktree gates, and those
                 # calls evaluate permissions in the calling session: the
-                # resolver tool, and the host's Linear issue lookup it wraps,
-                # are unlisted actions otherwise, and an unlisted action
-                # asks — a headless session has nobody to answer. Both are
-                # read-only lookups, so the allows are safe to carry for
-                # every agent; they are inert on a host that links neither
-                # tool.
+                # resolver tool, and the host's Linear issue lookup and team
+                # list it wraps, are unlisted actions otherwise, and an
+                # unlisted action asks — a headless session has nobody to
+                # answer. The Linear tools carry two spellings: a gateway's
+                # product-prefixed `<key>_Linear-<tool>`, and a direct
+                # server keyed `linear`. A server keyed otherwise (the
+                # adapter's `server` option) needs its own two allows. All
+                # are read-only lookups, so the allows are safe to carry for
+                # every agent; they are inert on a host that links none of
+                # the tools.
                 ticket_resolve."*" = "allow";
                 "*_Linear-get_issue"."*" = "allow";
+                "*_Linear-list_teams"."*" = "allow";
+                linear_get_issue."*" = "allow";
+                linear_list_teams."*" = "allow";
               };
               # The director plugin and its Linear ticket resolver, loaded
               # from the packages' store paths as configured plugins. A
@@ -142,17 +149,14 @@
               # file target with a warning — and both packages are folder
               # artifacts the runtime resolves through their package.json.
               # The entry's path changes with every rebuild; how a deployment
-              # keeps it stable is the deployment's own call. The ticket
-              # convention is the deployment's too (DV-607): the adapter's
-              # teamKeys below are this deployment's own key, and a consumer
-              # overwrites the entry's options with its own keys — this
-              # option carry is the only place the repo states a team key.
+              # keeps it stable is the deployment's own call. The adapter
+              # reads the workspace's team keys from Linear itself, so the
+              # entry ships no options; a consumer that wants to narrow the
+              # keys (teamKeys) or name another Linear server key (server)
+              # replaces the entry with the object form.
               plugins = [
                 "${self.packages.${system}.director}"
-                {
-                  package = "${self.packages.${system}.linear-adapter}";
-                  options.teamKeys = [ "DV" ];
-                }
+                "${self.packages.${system}.linear-adapter}"
               ];
             };
           in
