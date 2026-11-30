@@ -29,10 +29,15 @@
 //
 // The route is transport only: every rule (claim groups, owner checks,
 // the stamp discipline, the batched wait's per-PR outcomes) stays in the
-// kernel this file calls.
+// kernel this file calls. The HTTP surface is a hono app served through
+// the node adapter (the house shape for product servers): routing, the
+// 404, and the thrown-error answer sit on the framework; the handlers
+// below are the kernel's and the projection's reads and writes,
+// carried verbatim.
 
-import http from "node:http";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Server } from "node:http";
+import { createAdaptorServer } from "@hono/node-server";
+import { Hono, type Context } from "hono";
 import { isRecord } from "../kernel.ts";
 import type {
   RegisterOutcome,
@@ -59,29 +64,13 @@ export type RouteServer = {
   url: string;
   port: number;
   /** The node server itself; a test attaches its request capture here. */
-  server: http.Server;
+  server: Server;
   close: () => Promise<void>;
-};
-
-const readBody = (request: IncomingMessage): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    request.on("data", (chunk: Buffer) => chunks.push(chunk));
-    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    request.on("error", reject);
-  });
-
-const json = (response: ServerResponse, status: number, body: unknown) => {
-  response.writeHead(status, { "Content-Type": "application/json" });
-  response.end(JSON.stringify(body));
 };
 
 // The POST body's record: an empty body is an empty record; anything
 // else must parse to a JSON record.
-const bodyOf = async (
-  request: IncomingMessage,
-): Promise<Record<string, unknown>> => {
-  const text = await readBody(request);
+const bodyOf = async (text: string): Promise<Record<string, unknown>> => {
   if (text.trim() === "") return {};
   let parsed: unknown;
   try {
@@ -93,6 +82,98 @@ const bodyOf = async (
     throw new Error("the request body is not a JSON record");
   }
   return parsed as Record<string, unknown>;
+};
+
+// The caller a request acts for: the body names the session id, trimmed.
+const sessionOf = (body: Record<string, unknown>): string =>
+  typeof body.sessionID === "string" ? body.sessionID.trim() : "";
+
+const registerPost = async (deps: RouteDeps, c: Context): Promise<Response> => {
+  const body = await bodyOf(await c.req.text());
+  const sessionID = sessionOf(body);
+  if (!sessionID) {
+    return c.json({ error: "the register request carries no session id" }, 400);
+  }
+  return c.json(await deps.register(body, sessionID), 200);
+};
+
+const forgetPost = async (deps: RouteDeps, c: Context): Promise<Response> => {
+  const body = await bodyOf(await c.req.text());
+  const sessionID = sessionOf(body);
+  if (!sessionID) {
+    return c.json({ error: "the forget request carries no session id" }, 400);
+  }
+  const id = typeof body.id === "string" ? body.id.trim() : "";
+  if (!id) {
+    return c.json({ error: "the forget request carries no watch id" }, 400);
+  }
+  await deps.forget(id, sessionID);
+  return c.json({ ok: true, id }, 200);
+};
+
+const waitReviewsPost = async (
+  deps: RouteDeps,
+  c: Context,
+): Promise<Response> => {
+  const body = await bodyOf(await c.req.text());
+  const sessionID = sessionOf(body);
+  if (!sessionID) {
+    return c.json(
+      { error: "the wait-reviews request carries no session id" },
+      400,
+    );
+  }
+  if (!Array.isArray(body.prs)) {
+    return c.json(
+      { error: "the wait-reviews request carries no prs batch" },
+      400,
+    );
+  }
+  const prs = await deps.waitReviews(body as WaitBatchRequest, sessionID);
+  return c.json({ ok: true, prs }, 200);
+};
+
+const listStamps = async (deps: RouteDeps, c: Context): Promise<Response> => {
+  const sessionID = c.req.query("session")?.trim() ?? "";
+  if (!sessionID) {
+    return c.json({ error: "the list request carries no session id" }, 400);
+  }
+  const rows = await deps.stampsOf(sessionID);
+  return c.json({ ok: true, rows: rows ?? [] }, 200);
+};
+
+const readState = async (deps: RouteDeps, c: Context): Promise<Response> => {
+  const repo = c.req.query("repo")?.trim() ?? "";
+  const board = await deps.stateOf(repo || null);
+  if (isRecord(board) && typeof board.unavailable === "string") {
+    return c.json({ ok: false, error: board.unavailable }, 200);
+  }
+  return c.json({ ok: true, ...(repo ? { repo } : {}), ...board }, 200);
+};
+
+// The route's wiring: the five handlers on the framework, the 404 for
+// anything they do not cover, and the thrown-error answer — a domain
+// error (a bad kind, a claimed watch, a stamp write that failed) is the
+// caller's to see as the kernel's own error text, unchanged; anything
+// else is the same answer, so the route never leaks a stack, and it has
+// no credential to leak.
+const routeApp = (deps: RouteDeps): Hono => {
+  const app = new Hono();
+  app.post("/register", (c) => registerPost(deps, c));
+  app.post("/forget", (c) => forgetPost(deps, c));
+  app.post("/wait-reviews", (c) => waitReviewsPost(deps, c));
+  app.get("/list", (c) => listStamps(deps, c));
+  app.get("/state", (c) => readState(deps, c));
+  app.notFound((c) =>
+    c.json({ error: `no route ${c.req.method} ${c.req.path}` }, 404),
+  );
+  app.onError((error, c) =>
+    c.json(
+      { error: error instanceof Error ? error.message : String(error) },
+      400,
+    ),
+  );
+  return app;
 };
 
 // The route's start: binds the loopback address (never a wildcard —
@@ -107,27 +188,10 @@ export const startRoute = ({
   waitReviews,
   stampsOf,
   stateOf,
-}: RouteDeps & { host?: string; port: number }): Promise<RouteServer> =>
-  new Promise((resolve, reject) => {
-    // Pre-ruling surface, still on its raw server. Pending the hono
-    // conversion, which is undecided for this file.
-    // oxlint-disable-next-line no-restricted-properties
-    const inner = http.createServer(async (request, response) => {
-      const url = new URL(request.url ?? "/", `http://127.0.0.1`);
-      const deps = { register, forget, waitReviews, stampsOf, stateOf };
-      try {
-        await routeRequest(deps, request, response, url);
-      } catch (error) {
-        // A domain error (a bad kind, a claimed watch, a stamp write
-        // that failed) is the caller's to see: the kernel's own error
-        // text, unchanged. Anything else is the same answer — the route
-        // never leaks a stack, and it has no credential to leak.
-        json(response, 400, {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    });
-
+}: RouteDeps & { host?: string; port: number }): Promise<RouteServer> => {
+  const deps = { register, forget, waitReviews, stampsOf, stateOf };
+  const inner = createAdaptorServer({ fetch: routeApp(deps).fetch }) as Server;
+  return new Promise((resolve, reject) => {
     inner.on("error", reject);
     inner.listen(port, host, () => {
       const address = inner.address();
@@ -143,114 +207,5 @@ export const startRoute = ({
           }),
       });
     });
-  });
-
-type Incoming = IncomingMessage & { method?: string };
-
-// One request's route: the three register-family posts, the two reads,
-// and the 404 for anything else.
-const routeRequest = async (
-  deps: RouteDeps,
-  request: Incoming,
-  response: ServerResponse,
-  url: URL,
-): Promise<void> => {
-  if (
-    request.method === "POST" &&
-    (url.pathname === "/register" ||
-      url.pathname === "/forget" ||
-      url.pathname === "/wait-reviews")
-  ) {
-    await registerOrForget(deps, request, response, url);
-    return;
-  }
-  if (request.method === "GET" && url.pathname === "/list") {
-    await listStamps(deps, response, url);
-    return;
-  }
-  if (request.method === "GET" && url.pathname === "/state") {
-    await readState(deps, response, url);
-    return;
-  }
-  json(response, 404, {
-    error: `no route ${request.method} ${url.pathname}`,
-  });
-};
-
-// The body is read exactly once per request: the stream does not
-// replay.
-const registerOrForget = async (
-  deps: RouteDeps,
-  request: Incoming,
-  response: ServerResponse,
-  url: URL,
-): Promise<void> => {
-  const body = await bodyOf(request);
-  const sessionID =
-    typeof body.sessionID === "string" ? body.sessionID.trim() : "";
-  if (!sessionID) {
-    json(response, 400, {
-      error: `the ${url.pathname.slice(1)} request carries no session id`,
-    });
-    return;
-  }
-  if (url.pathname === "/register") {
-    const outcome = await deps.register(body, sessionID);
-    json(response, 200, outcome);
-    return;
-  }
-  if (url.pathname === "/wait-reviews") {
-    if (!Array.isArray(body.prs)) {
-      json(response, 400, {
-        error: "the wait-reviews request carries no prs batch",
-      });
-      return;
-    }
-    const prs = await deps.waitReviews(body as WaitBatchRequest, sessionID);
-    json(response, 200, { ok: true, prs });
-    return;
-  }
-  const id = typeof body.id === "string" ? body.id.trim() : "";
-  if (!id) {
-    json(response, 400, {
-      error: "the forget request carries no watch id",
-    });
-    return;
-  }
-  await deps.forget(id, sessionID);
-  json(response, 200, { ok: true, id });
-};
-
-const listStamps = async (
-  deps: RouteDeps,
-  response: ServerResponse,
-  url: URL,
-): Promise<void> => {
-  const sessionID = url.searchParams.get("session")?.trim() ?? "";
-  if (!sessionID) {
-    json(response, 400, {
-      error: "the list request carries no session id",
-    });
-    return;
-  }
-  const rows = await deps.stampsOf(sessionID);
-  json(response, 200, { ok: true, rows: rows ?? [] });
-};
-
-const readState = async (
-  deps: RouteDeps,
-  response: ServerResponse,
-  url: URL,
-): Promise<void> => {
-  const repo = url.searchParams.get("repo")?.trim() ?? "";
-  const board = await deps.stateOf(repo || null);
-  if (isRecord(board) && typeof board.unavailable === "string") {
-    json(response, 200, { ok: false, error: board.unavailable });
-    return;
-  }
-  json(response, 200, {
-    ok: true,
-    ...(repo ? { repo } : {}),
-    ...board,
   });
 };

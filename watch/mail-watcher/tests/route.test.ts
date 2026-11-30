@@ -211,6 +211,11 @@ test("the route answers register/forget/list/state as the kernel and projection 
     assert.equal(call.headers.cookie, undefined);
   }
 
+  // The count pins the capture: the credential assertions read the
+  // recorded requests, so a transport that stops emitting the request
+  // event fails here loudly rather than passing them vacuously.
+  assert.equal(captured.length, 11);
+
   await route.close();
 });
 
