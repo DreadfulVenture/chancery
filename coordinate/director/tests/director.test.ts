@@ -305,10 +305,10 @@ test("dispatch derives the title from the brief and defaults the agent to build"
   try {
     await dispatchWorker(fixture, {
       directory: "/tmp/worktree-b",
-      brief: "prj-3xx slice\n\nrest of the brief",
+      brief: "dv-3xx slice\n\nrest of the brief",
     });
     assert.equal(fixture.created[0].agent, "build");
-    assert.equal(fixture.created[0].title, "prj-3xx slice");
+    assert.equal(fixture.created[0].title, "dv-3xx slice");
   } finally {
     await cleanup?.();
   }

@@ -78,14 +78,24 @@ launched from, so settings ride the config entry or nothing.
 
 ## Ticket resolver
 
-`director_dispatch` and `worktree_add` gate a `prj-###-…` branch name against a ticket resolver the deployment injects
-in its own MCP or plugin config: a tool named `ticket_resolve`, answering the contract declared in `ticket-gate.ts`
-(`TicketResolveInput`, `TicketResolveReply`). Without one the gate degrades to a named log and proceeds. The deployment
-ships the resolver by putting the linear-adapter into the plugins list beside the director in its own opencode config
-(its README carries the shape), with the resolver's read-only permission allows riding the flake's `opencodeConfig`
-export; a config without it gets the named degrade. Residual: the host's own worktree-create tool mints a `prj-###`
-branch without passing this gate, and the tracker links whatever that name carries — the gate covers the plugin's two
-binding surfaces by design.
+`director_dispatch` and `worktree_add` gate a branch name through the deployment's ticket resolver — a tool named
+`ticket_resolve` in the host's tool registry, answering the contract declared in `ticket-gate.ts` (`TicketResolveInput`,
+`TicketResolveReply`). The gate hands the whole branch name over; the resolver owns the deployment's ticket convention —
+which names bind a ticket, and which id they bind — and replies `no-ticket` when the name binds none under its
+convention, `not-found` with the id when it binds one that does not exist, and `found` with the id and title when it
+does. The runtime ships no id pattern of its own: which branch names carry ticket ids is the deployment's convention,
+not the product's.
+
+Without a resolver wired the gate does not fire, and every consult that cannot be ruled — a missing registry read, an
+off-contract reply, a thrown lookup — degrades to a named log naming the consulted surface. A definitive no-ticket reply
+is the ordinary ungated branch and stays silent.
+
+The deployment wires the resolver either by putting the linear-adapter into the plugins list beside the director in its
+own opencode config (its README carries the shape and the team-key options), or by implementing the same contract in its
+own MCP server — both answers are first-class, and the contract is the only thing the gate depends on. The resolver's
+read-only permission allow rides the flake's `opencodeConfig` export; a config without it gets the named degrade.
+Residual: a branch name minted outside these two surfaces never passes this gate, and the tracker links whatever that
+name carries — the gate covers the plugin's two binding surfaces by design.
 
 ## The agent definition
 

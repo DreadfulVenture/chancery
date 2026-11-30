@@ -128,20 +128,20 @@ test("manifest_write stores one whole row under the caller's own namespace", asy
       fixture,
       "manifest_write",
       {
-        key: "prj-393-slice",
+        key: "dv-393-slice",
         fact: "the worker is dispatched and pinned to the flash model",
       },
       "ses-a",
     );
 
     assert.equal(result.ok, true);
-    assert.equal(result.key, "prj-393-slice");
+    assert.equal(result.key, "dv-393-slice");
     assert.equal(result.owner, "ses-a");
     assert.match(result.id, /^man-/);
     const rows = storedRows(kv);
     assert.equal(rows.length, 1);
     assert.match(rows[0].key, /^manifest\/ses-a\//);
-    assert.equal(rows[0].row.key, "prj-393-slice");
+    assert.equal(rows[0].row.key, "dv-393-slice");
     assert.equal(
       rows[0].row.fact,
       "the worker is dispatched and pinned to the flash model",

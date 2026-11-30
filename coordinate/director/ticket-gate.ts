@@ -1,84 +1,81 @@
-// The branch-name ticket gate (PRJ-576): a branch whose name carries a
-// ticket identifier binds the work on it to a ticket, and the two
-// surfaces that create that binding — the dispatch (its worktree's
-// checked-out branch) and the worktree creation (its `branch`
-// argument) — resolve the id before anything is created. There is no
-// earlier single point covering both: dispatch validates a worktree
-// that already exists, worktree creation is a separate call, so both
-// call the gate, and each refusal is bare-named pre-flight like the
-// base-commit check beside it.
+// The branch-name ticket gate (DV-576, redesigned in DV-607): a branch
+// name that binds a ticket under the deployment's convention links the
+// work on it to that ticket, and the two surfaces that create that
+// binding — the dispatch (its worktree's checked-out branch) and the
+// worktree creation (its `branch` argument) — consult the deployment's
+// ticket surface before anything is created. There is no earlier single
+// point covering both: dispatch validates a worktree that already
+// exists, worktree creation is a separate call, so both call the gate,
+// and each refusal is bare-named pre-flight like the base-commit check
+// beside it.
 //
-// The resolver is a deployment-injected surface, on the PRJ-501
-// precedent: the runtime ships no client and no product name, the
-// deployment injects whichever ticket system resolves ids, and the
-// contract below is what the injected surface answers. Nothing here
-// names a product; the adapter that turns a real tracker's client into
-// this contract belongs to the deployment that wired it. A definitive
-// not-found refuses, and only that: an outage invents nothing, so what
-// the resolver could not rule on degrades to a named log instead.
+// The interpretation is the deployment's (Nik's round-one review on
+// DV-607): the runtime ships no id pattern and no tracker assumption.
+// The gate hands the whole branch name to whichever registered tool
+// implements this contract — an enabled adapter or the deployment's own
+// MCP tool — and the surface's reply carries both the ruling and the id
+// its convention extracted. Which names bind tickets is the
+// deployment's convention, and nothing here matches an id shape. A
+// definitive no-ticket reply is the gate ruling "binds no ticket" and
+// passing, silently — the ordinary ungated branch. What cannot be ruled
+// — no surface wired, a registry read failure, an off-contract reply, a
+// throw — degrades to a named log naming the consulted surface, and
+// only that: an outage invents nothing, so nothing rides the reply's
+// ticket record and the narration stays as any ungated branch's.
 
 import { z } from "zod";
 import type { HostContext, ToolContext, ToolDefinition } from "./types.ts";
 
-// The contract's input and reply, as an injected resolver implements
-// them. Default-stripping reply objects, so an implementer's extra
-// fields ride through the parse.
+// The contract's input and reply, as an implementing surface answers
+// them. The input is strict (the gate is its only caller); the reply
+// objects strip nothing, so an implementer's extra fields ride through
+// the parse. The id on found and not-found is the id the surface's own
+// convention extracted — the gate never derives an id, so the reply is
+// the contract's only way to name what it ruled on.
 export const TicketResolveInput = z.strictObject({
-  id: z.string().min(1),
+  branch: z.string().min(1),
 });
 
 export const TicketResolveReply = z.union([
   z.object({
     status: z.literal("found"),
+    id: z.string().min(1),
     title: z.string().nullish(),
   }),
-  z.object({ status: z.literal("not-found") }),
+  z.object({
+    status: z.literal("not-found"),
+    id: z.string().min(1),
+  }),
+  z.object({ status: z.literal("no-ticket") }),
 ]);
 
-// The branch shape the gate binds: the identifier between boundary
-// characters (`/`, `_`, `-`) or the name's ends. Exported for the tests.
-export const BranchTicketId = z
-  .string()
-  .regex(/(?:^|[/_-])prj-(\d+)(?:[-_/]|$)/i, "no prj-### ticket identifier")
-  .transform((branch, ctx) => {
-    const digits = /(?:^|[/_-])prj-(\d+)(?:[-_/]|$)/i.exec(branch)?.[1];
-    if (digits === undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "the prj-### match carried no ticket number",
-      });
-      return z.NEVER;
-    }
-    return `PRJ-${digits}`;
-  });
-
 // The contract name as registered: bare on a direct MCP server, or
-// server-namespaced.
+// server-namespaced. Naming the contract is not naming a convention —
+// every tracker surface answers under this one name.
 const TICKET_RESOLVE = /(^|_)ticket_resolve$/;
 
-export type CheckedTicket =
-  | { id: string; checked: true; title: string | null }
-  | { id: string; checked: false; note: string };
+export type CheckedTicket = { checked: true; id: string; title: string | null };
 
 export type BranchTicketGate =
   | { gate: "pass"; ticket?: CheckedTicket }
   | { gate: "refuse"; ticket: string; reason: string };
 
-// What the lookup concluded, kept apart so the callers fail open only on
-// what the resolver did not rule on.
+// What the lookup concluded, kept apart so the callers fail open only
+// on what the surface did not rule on.
 type TicketLookup =
-  | { state: "found"; title: string | null }
-  | { state: "absent" }
+  | { state: "found"; id: string; title: string | null }
+  | { state: "absent"; id: string }
+  | { state: "no-ticket" }
   | { state: "unavailable"; reason: string };
 
-async function resolveTicketId(
+async function resolveBranchTicket(
   tool: ToolDefinition,
-  id: string,
+  branch: string,
   context: ToolContext,
 ): Promise<TicketLookup> {
   let result: { output?: unknown };
   try {
-    result = await tool.execute({ id }, context);
+    result = await tool.execute({ branch }, context);
   } catch (error) {
     return {
       state: "unavailable",
@@ -101,16 +98,22 @@ async function resolveTicketId(
   if (!parsed.success) {
     return {
       state: "unavailable",
-      reason: `the injected ticket resolver's reply did not match the ticket_resolve contract: ${shape.slice(0, 200)}`,
+      reason: `the ticket resolver's reply did not match the ticket_resolve contract: ${shape.slice(0, 200)}`,
     };
   }
-  if (parsed.data.status === "not-found") return { state: "absent" };
-  return { state: "found", title: parsed.data.title ?? null };
+  if (parsed.data.status === "no-ticket") return { state: "no-ticket" };
+  if (parsed.data.status === "not-found")
+    return { state: "absent", id: parsed.data.id };
+  return {
+    state: "found",
+    id: parsed.data.id,
+    title: parsed.data.title ?? null,
+  };
 }
 
 // What the registry read returned. The four unresolved shapes are kept
 // apart so each reports itself to the model as what it is, never as a
-// deployment choice: `absent` is the genuine no-resolver-injected case,
+// deployment choice: `absent` is the genuine no-surface-wired case,
 // `no-list` a host without a registry read at all, `list-failed` a
 // throwing read, `malformed-list` a read that came back non-array.
 type ResolverSurface =
@@ -147,7 +150,7 @@ function unresolvedResolverNote(
 ): string {
   switch (surface.state) {
     case "absent":
-      return "no ticket resolver is injected on this host";
+      return "no ticket resolver is wired on this host (an adapter or the deployment's own ticket_resolve tool)";
     case "no-list":
       return "the host exposes no tool registry list, so no resolver can be looked up";
     case "list-failed":
@@ -157,14 +160,13 @@ function unresolvedResolverNote(
   }
 }
 
-// The step line a passing gate leaves in the dispatch narration, and the
-// reply's ticket record.
+// The step line a passing gate leaves in the dispatch narration, and
+// the reply's ticket record. A consult that could not rule does not
+// reach here — its degrade rides the log only.
 export function ticketGateStep(ticket: CheckedTicket): string {
-  if (!ticket.checked)
-    return `ticket ${ticket.id} was not checked against the injected ticket resolver: ${ticket.note}`;
   return ticket.title
-    ? `validated branch ticket ${ticket.id} against the injected ticket resolver: "${ticket.title}"`
-    : `validated branch ticket ${ticket.id} against the injected ticket resolver`;
+    ? `validated branch ticket ${ticket.id} against the deployment's ticket resolver: "${ticket.title}"`
+    : `validated branch ticket ${ticket.id} against the deployment's ticket resolver`;
 }
 
 // `sessionID` is the calling session's id, so the lookup's permission
@@ -174,40 +176,37 @@ export async function branchTicketRefusal(
   sessionID: string | undefined,
   branch: string,
 ): Promise<BranchTicketGate> {
-  const parsed = BranchTicketId.safeParse(branch);
-  if (!parsed.success) return { gate: "pass" };
-  const ticket = parsed.data;
+  // A branch name the gate never saw — an unreadable worktree reads as
+  // none — carries nothing for any convention to interpret, so the gate
+  // passes before any surface is consulted.
+  if (!branch) return { gate: "pass" };
   const surface = await ticketResolverTool(ctx);
   if (surface.state !== "resolved") {
-    const note = unresolvedResolverNote(surface);
+    // Not a ruling: the degrade rides the log only, and the reply
+    // carries no ticket record — the narration stays as any ungated
+    // branch's.
     console.error(
-      `[director] branch ${branch} names ticket ${ticket}, but ${note} — the gate cannot check it and the dispatch proceeds`,
+      `[director] branch "${branch}" is ungated: ${unresolvedResolverNote(surface)} — the gate cannot interpret the name and the dispatch proceeds`,
     );
-    return { gate: "pass", ticket: { id: ticket, checked: false, note } };
+    return { gate: "pass" };
   }
-  const lookup = await resolveTicketId(surface.tool, ticket, { sessionID });
+  const lookup = await resolveBranchTicket(surface.tool, branch, { sessionID });
+  if (lookup.state === "no-ticket") return { gate: "pass" };
   if (lookup.state === "absent") {
     return {
       gate: "refuse",
-      ticket,
-      reason: `branch "${branch}" names ticket ${ticket}, which the injected ticket resolver reported as not-found — an invented or mistyped ticket id in a branch name links the PR to the wrong ticket and the merge can close it. Create the ticket or fix the branch name.`,
+      ticket: lookup.id,
+      reason: `branch "${branch}" names ticket ${lookup.id}, which the deployment's ticket resolver reported as not-found — an invented or mistyped ticket id in a branch name links the PR to the wrong ticket and the merge can close it. Create the ticket or fix the branch name.`,
     };
   }
   if (lookup.state === "unavailable") {
     console.error(
-      `[director] branch ${branch} names ticket ${ticket}, but the ticket resolver lookup failed (${lookup.reason}) — the gate cannot confirm the ticket and the dispatch proceeds`,
+      `[director] branch "${branch}" consults the deployment's ticket resolver \`${surface.tool.name}\`, but the lookup failed (${lookup.reason}) — the gate cannot confirm a binding and the dispatch proceeds`,
     );
-    return {
-      gate: "pass",
-      ticket: {
-        id: ticket,
-        checked: false,
-        note: `ticket resolver lookup failed: ${lookup.reason}`,
-      },
-    };
+    return { gate: "pass" };
   }
   return {
     gate: "pass",
-    ticket: { id: ticket, checked: true, title: lookup.title },
+    ticket: { checked: true, id: lookup.id, title: lookup.title },
   };
 }

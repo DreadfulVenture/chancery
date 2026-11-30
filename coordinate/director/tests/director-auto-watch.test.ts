@@ -404,7 +404,7 @@ test("a hinted branch rides verbatim: the base-validated branch short-circuits t
         fixture.ctx,
         "ses-worker-1",
         repo,
-        "prj-581-auto-watch",
+        "dv-581-auto-watch",
         { sessionID: "ses-director" },
         () => {},
       );
@@ -413,7 +413,7 @@ test("a hinted branch rides verbatim: the base-validated branch short-circuits t
         id: "watch-1",
         kind: "branch",
         repo: "acme/widgets",
-        branch: "prj-581-auto-watch",
+        branch: "dv-581-auto-watch",
         claimed: false,
         existing: false,
       });

@@ -142,10 +142,17 @@
               # file target with a warning — and both packages are folder
               # artifacts the runtime resolves through their package.json.
               # The entry's path changes with every rebuild; how a deployment
-              # keeps it stable is the deployment's own call.
+              # keeps it stable is the deployment's own call. The ticket
+              # convention is the deployment's too (DV-607): the adapter's
+              # teamKeys below are this deployment's own key, and a consumer
+              # overwrites the entry's options with its own keys — this
+              # option carry is the only place the repo states a team key.
               plugins = [
                 "${self.packages.${system}.director}"
-                "${self.packages.${system}.linear-adapter}"
+                {
+                  package = "${self.packages.${system}.linear-adapter}";
+                  options.teamKeys = [ "DV" ];
+                }
               ];
             };
           in

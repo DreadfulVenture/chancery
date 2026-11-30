@@ -1,14 +1,14 @@
-// The director suite's branch-name ticket gate (PRJ-576, ported from the
-// pre-decomposition suite): the contract faked at the resolver surface,
-// the git legs real against throwaway repos, so the branch names the
-// gate reads are git's own answers.
+// The director suite's branch-name ticket gate (DV-576, redesigned in
+// DV-607): the contract faked at the surface, the git legs real against
+// throwaway repos, so the branch names the gate reads are git's own
+// answers.
 
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { existsSync, rmSync } from "node:fs";
 import plugin, {
-  BranchTicketId,
   branchTicketRefusal,
+  TicketResolveInput,
   TicketResolveReply,
 } from "../director.ts";
 import {
@@ -28,136 +28,159 @@ after(() => {
   removeRepoRoots();
 });
 
-// The fakes below are the adopter shapes, not a Linear fake: a fictional
-// tracker's resolver through a namespaced registration, the same
-// contract through a direct MCP server's bare name, a deployment with no
-// resolver injected, and a resolver whose reply is off-contract. The one
-// real row the "found" fakes carry is PRJ-576's own, read live from
-// Linear (this deployment's tracker) when the test was written — the
-// data is real, the resolver under test is the contract.
-const REAL_PRJ_576 = {
-  id: "PRJ-576",
-  title:
-    "director: dispatch and worktree creation validate a prj-### branch name's ticket id against Linear and refuse invented ids",
-};
+// The fakes below are deployment-provided surfaces, not one tracker's
+// fake: a Jira-style deployment's surface whose convention binds
+// WEB-<digits> branch names, and a Linear deployment of another team's
+// whose convention binds ENG-<digits>, both answering the gate's one
+// contract (namespaced and bare registrations both). Each surface
+// carries its own branch convention — the boundary regex is that
+// deployment's, not the director's — and the gate under test reads only
+// the reply.
+const WEB_BOUNDARY = /(?:^|(?<=[/_-]))web-(\d+)(?=[-_/]|$)/i;
+const ENG_BOUNDARY = /(?:^|(?<=[/_-]))eng-(\d+)(?=[-_/]|$)/i;
 
-function contractResolver(
+function conventionSurface(
+  tag: "web" | "eng",
   known: Record<string, { title?: string }>,
   options: { name?: string; reply?: unknown } = {},
   calls: string[] = [],
 ): ToolDef {
+  const prefix = tag === "web" ? "WEB" : "ENG";
   return {
-    name: options.name ?? "acme-tracker_ticket_resolve",
-    description:
-      "the deployment's injected ticket resolver (contract: ticket_resolve)",
+    name: options.name ?? `acme-${tag}_ticket_resolve`,
+    description: "the deployment's ticket surface (contract: ticket_resolve)",
     input: {},
     execute: async (input: any) => {
-      const id = String(input?.id ?? "").toUpperCase();
-      calls.push(id);
+      const branch = String(input?.branch ?? "");
+      calls.push(branch);
       if (options.reply !== undefined)
         return { content: "", output: options.reply };
+      const digits = (tag === "web" ? WEB_BOUNDARY : ENG_BOUNDARY).exec(
+        branch,
+      )?.[1];
+      if (digits === undefined)
+        return { content: "", output: { status: "no-ticket" } };
+      const id = `${prefix}-${digits}`;
       const row = known[id];
-      if (!row) return { content: "", output: { status: "not-found" } };
+      if (!row) return { content: "", output: { status: "not-found", id } };
       return {
-        content: JSON.stringify({ status: "found", title: row.title ?? null }),
-        output: { status: "found", title: row.title ?? null },
+        content: JSON.stringify({
+          status: "found",
+          id,
+          title: row.title ?? null,
+        }),
+        output: { status: "found", id, title: row.title ?? null },
       };
     },
   };
 }
 
-test("the branch shape is a zod schema: it validates the prj-### name wherever the tracker would link it and extracts the id", () => {
-  assert.deepEqual(BranchTicketId.safeParse("prj-576-slug"), {
-    success: true,
-    data: "PRJ-576",
-  });
-  assert.deepEqual(BranchTicketId.safeParse("PRJ-576-slug"), {
-    success: true,
-    data: "PRJ-576",
-  });
-  assert.deepEqual(BranchTicketId.safeParse("prj-576"), {
-    success: true,
-    data: "PRJ-576",
-  });
-  // The identifier anywhere a boundary precedes it: a tracker links
-  // fix/prj-999-typo the same way it links prj-999-x.
-  assert.deepEqual(BranchTicketId.safeParse("fix/prj-999-typo"), {
-    success: true,
-    data: "PRJ-999",
-  });
-  assert.deepEqual(BranchTicketId.safeParse("feat_prj-576-a"), {
-    success: true,
-    data: "PRJ-576",
-  });
-  // The tail boundary set mirrors the head's: an underscore tail binds
-  // the same way a dash does.
-  assert.deepEqual(BranchTicketId.safeParse("prj-576_lint"), {
-    success: true,
-    data: "PRJ-576",
-  });
-  for (const offShape of [
-    "feat/x",
-    "prj-slug",
-    "prj-576x-slug",
-    "xprj-576-slug",
-  ])
-    assert.equal(BranchTicketId.safeParse(offShape).success, false, offShape);
-});
+const WEB_456 = {
+  title: "director: dispatch refuses invented ticket ids in branch names",
+};
 
-test("the resolver contract is zod-typed: the reply parses, extra fields ride through, and off-contract replies do not", () => {
+test("the contract's input is the branch name and the reply names what the convention ruled", () => {
+  assert.deepEqual(
+    TicketResolveInput.safeParse({ branch: "jody/eng-123-slug" }),
+    {
+      success: true,
+      data: { branch: "jody/eng-123-slug" },
+    },
+  );
+  for (const offInput of [
+    {},
+    { id: "ENG-123" },
+    { branch: "" },
+    { branch: "eng-123", extra: 1 },
+    { branch: 42 },
+    undefined,
+  ])
+    assert.equal(
+      TicketResolveInput.safeParse(offInput as never).success,
+      false,
+      JSON.stringify(offInput),
+    );
   const found = TicketResolveReply.safeParse({
     status: "found",
+    id: "ENG-123",
     title: "the slice",
     extra: 1,
   });
   assert.equal(found.success, true);
-  assert.deepEqual(found.data, { status: "found", title: "the slice" });
-  const bare = TicketResolveReply.safeParse({ status: "found" });
-  assert.equal(bare.success, true);
-  const absent = TicketResolveReply.safeParse({ status: "not-found" });
+  assert.deepEqual(found.data, {
+    status: "found",
+    id: "ENG-123",
+    title: "the slice",
+  });
+  assert.equal(
+    TicketResolveReply.safeParse({ status: "found", id: "ENG-123" }).success,
+    true,
+  );
+  assert.equal(
+    TicketResolveReply.safeParse({
+      status: "found",
+      id: "ENG-123",
+      title: null,
+    }).success,
+    true,
+  );
+  const absent = TicketResolveReply.safeParse({
+    status: "not-found",
+    id: "WEB-456",
+  });
   assert.equal(absent.success, true);
-  assert.deepEqual(absent.data, { status: "not-found" });
+  assert.deepEqual(absent.data, { status: "not-found", id: "WEB-456" });
+  assert.equal(
+    TicketResolveReply.safeParse({ status: "no-ticket" }).success,
+    true,
+  );
   for (const off of [
     null,
     "found",
     {},
     { title: "no status" },
     { status: "unknown" },
-  ]) {
+    { status: "found", title: "no id" },
+    { status: "found", id: "" },
+    { status: "not-found" },
+  ])
     assert.equal(
-      TicketResolveReply.safeParse(off).success,
+      TicketResolveReply.safeParse(off as never).success,
       false,
       JSON.stringify(off),
     );
-  }
 });
 
-test("the gate is the contract: a minimal host context with an injected resolver is the whole check", async () => {
+test("the gate is the contract: a minimal host context with a wired surface is the whole check", async () => {
   const calls: string[] = [];
   const refusal = await branchTicketRefusal(
     {
       tool: {
         list: async () =>
-          [contractResolver({}, { name: "ticket_resolve" }, calls)] as never,
+          [
+            conventionSurface("web", {}, { name: "ticket_resolve" }, calls),
+          ] as never,
       },
     } as never,
     "ses-director",
-    "prj-999999-invented",
+    "web-999999-invented",
   );
   assert.equal(refusal.gate, "refuse");
-  assert.equal(refusal.ticket, "PRJ-999999");
+  assert.equal(refusal.ticket, "WEB-999999");
   assert.match(refusal.reason, /reported as not-found/);
-  assert.deepEqual(calls, ["PRJ-999999"]);
+  // The gate handed the whole branch name over; the id in the refusal is
+  // the surface's own extraction.
+  assert.deepEqual(calls, ["web-999999-invented"]);
 });
 
-test("a dispatch on a prj-### branch whose ticket id does not resolve refuses named, and creates nothing", async () => {
+test("a dispatch on a branch binding an id the surface rules out refuses named, and creates nothing", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-invented");
+  const path = sibling(repo, "wt-web-invented");
   try {
     const calls: string[] = [];
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [contractResolver({}, {}, calls)],
+      registry: [conventionSurface("web", {}, {}, calls)],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
@@ -165,7 +188,7 @@ test("a dispatch on a prj-### branch whose ticket id does not resolve refuses na
         "worktree",
         "add",
         "-b",
-        "prj-999999-invented",
+        "web-999999-invented",
         path,
         "main",
       ]);
@@ -177,7 +200,7 @@ test("a dispatch on a prj-### branch whose ticket id does not resolve refuses na
         (error: Error) => {
           assert.match(
             error.message,
-            /branch "prj-999999-invented" names ticket PRJ-999999/,
+            /branch "web-999999-invented" names ticket WEB-999999/,
           );
           assert.match(error.message, /reported as not-found/);
           assert.match(
@@ -190,8 +213,8 @@ test("a dispatch on a prj-### branch whose ticket id does not resolve refuses na
       // Nothing was created and the brief never went out.
       assert.equal(fixture.created.length, 0);
       assert.equal(fixture.prompts.length, 0);
-      // The lookup asked the resolver about exactly the branch's id.
-      assert.deepEqual(calls, ["PRJ-999999"]);
+      // The lookup asked the surface about exactly the branch name.
+      assert.deepEqual(calls, ["web-999999-invented"]);
     } finally {
       await cleanup?.();
     }
@@ -200,15 +223,13 @@ test("a dispatch on a prj-### branch whose ticket id does not resolve refuses na
   }
 });
 
-test("a dispatch on a prj-### branch whose ticket id resolves proceeds, and carries the ticket", async () => {
+test("a dispatch on a branch whose bound id resolves proceeds, and carries the ticket", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-real");
+  const path = sibling(repo, "wt-web-real");
   try {
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [
-        contractResolver({ "PRJ-576": { title: REAL_PRJ_576.title } }),
-      ],
+      registry: [conventionSurface("web", { "WEB-456": WEB_456 })],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
@@ -216,7 +237,7 @@ test("a dispatch on a prj-### branch whose ticket id resolves proceeds, and carr
         "worktree",
         "add",
         "-b",
-        "prj-576-gate",
+        "web-456-gate",
         path,
         "main",
       ]);
@@ -226,9 +247,9 @@ test("a dispatch on a prj-### branch whose ticket id resolves proceeds, and carr
       });
       assert.equal(dispatch.ok, true);
       assert.deepEqual(dispatch.ticket, {
-        id: "PRJ-576",
+        id: "WEB-456",
         checked: true,
-        title: REAL_PRJ_576.title,
+        title: WEB_456.title,
       });
       assert.equal(fixture.created.length, 1);
       assert.equal(fixture.prompts.length, 1);
@@ -240,16 +261,17 @@ test("a dispatch on a prj-### branch whose ticket id resolves proceeds, and carr
   }
 });
 
-test("a session whose tools arrive by direct MCP, not a namespaced proxy, matches the contract by the bare name", async () => {
+test("a second convention through a bare-name registration: the same gate binds ENG ids", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-direct");
+  const path = sibling(repo, "wt-eng-direct");
   try {
     const calls: string[] = [];
     const fixture = fakeContext([], {
       directory: repo,
       registry: [
-        contractResolver(
-          { "PRJ-576": { title: REAL_PRJ_576.title } },
+        conventionSurface(
+          "eng",
+          { "ENG-123": { title: "the other team's live slice" } },
           { name: "ticket_resolve" },
           calls,
         ),
@@ -261,7 +283,7 @@ test("a session whose tools arrive by direct MCP, not a namespaced proxy, matche
         "worktree",
         "add",
         "-b",
-        "prj-576-direct",
+        "eng-123-direct",
         path,
         "main",
       ]);
@@ -271,11 +293,11 @@ test("a session whose tools arrive by direct MCP, not a namespaced proxy, matche
       });
       assert.equal(dispatch.ok, true);
       assert.deepEqual(dispatch.ticket, {
-        id: "PRJ-576",
+        id: "ENG-123",
         checked: true,
-        title: REAL_PRJ_576.title,
+        title: "the other team's live slice",
       });
-      assert.deepEqual(calls, ["PRJ-576"]);
+      assert.deepEqual(calls, ["eng-123-direct"]);
     } finally {
       await cleanup?.();
     }
@@ -284,62 +306,31 @@ test("a session whose tools arrive by direct MCP, not a namespaced proxy, matche
   }
 });
 
-test("a branch with no prj-### name is ungated — the resolver is never asked", async () => {
+test("a branch binding no ticket under the wired convention stays ungated, silently", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-unprefixed");
+  const path = sibling(repo, "wt-no-binding");
   try {
     const calls: string[] = [];
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [contractResolver({}, {}, calls)],
+      registry: [conventionSurface("web", {}, {}, calls)],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
       await gitIn(repo, ["worktree", "add", "-b", "feat/u", path, "main"]);
-      const dispatch = await dispatchWorker(fixture, {
-        directory: path,
-        brief: "do the slice work",
-      });
-      assert.equal(dispatch.ok, true);
-      assert.equal(dispatch.ticket, undefined);
-      assert.deepEqual(calls, []);
-    } finally {
-      await cleanup?.();
-    }
-  } finally {
-    rmSync(repo, { recursive: true, force: true });
-  }
-});
-
-test("a deployment with no resolver injected degrades the gate: the dispatch proceeds, named as unchecked", async () => {
-  const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-degraded");
-  try {
-    const fixture = fakeContext([], { directory: repo });
-    const cleanup = await plugin.setup(fixture.ctx);
-    try {
-      await gitIn(repo, [
-        "worktree",
-        "add",
-        "-b",
-        "prj-999999-invented",
-        path,
-        "main",
-      ]);
       let dispatch: any;
       await captureErrorLogs(async (logs) => {
         dispatch = await dispatchWorker(fixture, {
           directory: path,
           brief: "do the slice work",
         });
-        assert.match(logs.join("\n"), /no ticket resolver is injected/);
+        // The surface was consulted, ruled no-ticket, and the gate
+        // passed silently: no named-skip line on a definitive ruling.
+        assert.doesNotMatch(logs.join("\n"), /ticket resolver|is ungated/);
       });
       assert.equal(dispatch.ok, true);
-      assert.deepEqual(dispatch.ticket, {
-        id: "PRJ-999999",
-        checked: false,
-        note: "no ticket resolver is injected on this host",
-      });
+      assert.equal(dispatch.ticket, undefined);
+      assert.deepEqual(calls, ["feat/u"]);
     } finally {
       await cleanup?.();
     }
@@ -348,13 +339,44 @@ test("a deployment with no resolver injected degrades the gate: the dispatch pro
   }
 });
 
-test("a resolver whose reply is off-contract cannot rule on the id: the gate degrades, named as unchecked", async () => {
+test("a deployment with no resolver wired: the gate does not fire, and the skip names it", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-offcontract");
+  const path = sibling(repo, "wt-no-surface");
+  try {
+    const fixture = fakeContext([], { directory: repo });
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      await gitIn(repo, ["worktree", "add", "-b", "feat/u", path, "main"]);
+      let dispatch: any;
+      await captureErrorLogs(async (logs) => {
+        dispatch = await dispatchWorker(fixture, {
+          directory: path,
+          brief: "do the slice work",
+        });
+        assert.match(
+          logs.join("\n"),
+          /feat\/u" is ungated: no ticket resolver is wired/,
+        );
+      });
+      assert.equal(dispatch.ok, true);
+      // A consult that could not rule logs its degrade and carries no
+      // ticket record.
+      assert.equal(dispatch.ticket, undefined);
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("a resolver whose reply is off-contract cannot rule on the branch: the gate degrades, named with the surface", async () => {
+  const repo = await seedRepo();
+  const path = sibling(repo, "wt-web-offcontract");
   try {
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [contractResolver({}, { reply: { ok: true } })],
+      registry: [conventionSurface("web", {}, { reply: { ok: true } })],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
@@ -362,7 +384,7 @@ test("a resolver whose reply is off-contract cannot rule on the id: the gate deg
         "worktree",
         "add",
         "-b",
-        "prj-576-gate",
+        "web-456-gate",
         path,
         "main",
       ]);
@@ -372,18 +394,15 @@ test("a resolver whose reply is off-contract cannot rule on the id: the gate deg
           directory: path,
           brief: "do the slice work",
         });
-        assert.match(logs.join("\n"), /the ticket resolver lookup failed/);
+        // The skip names the consulted surface, not just the fault.
+        assert.match(logs.join("\n"), /acme-web_ticket_resolve/);
         assert.match(
           logs.join("\n"),
-          /did not match the ticket_resolve contract/,
+          /the ticket resolver's reply did not match the ticket_resolve contract/,
         );
       });
       assert.equal(dispatch.ok, true);
-      assert.equal(dispatch.ticket.checked, false);
-      assert.match(
-        dispatch.ticket.note,
-        /ticket resolver lookup failed: the injected ticket resolver's reply did not match the ticket_resolve contract/,
-      );
+      assert.equal(dispatch.ticket, undefined);
     } finally {
       await cleanup?.();
     }
@@ -392,15 +411,15 @@ test("a resolver whose reply is off-contract cannot rule on the id: the gate deg
   }
 });
 
-test("a resolver whose execute throws cannot rule on the id: the gate degrades, named with the fault", async () => {
+test("a resolver whose execute throws cannot rule on the branch: the gate degrades, named with the fault", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-throws");
+  const path = sibling(repo, "wt-web-throws");
   try {
     const fixture = fakeContext([], {
       directory: repo,
       registry: [
         {
-          name: "acme-tracker_ticket_resolve",
+          name: "acme-web_ticket_resolve",
           description: "a resolver whose server is unreachable",
           input: {},
           execute: async () => {
@@ -415,7 +434,7 @@ test("a resolver whose execute throws cannot rule on the id: the gate degrades, 
         "worktree",
         "add",
         "-b",
-        "prj-576-gate",
+        "web-456-gate",
         path,
         "main",
       ]);
@@ -425,14 +444,10 @@ test("a resolver whose execute throws cannot rule on the id: the gate degrades, 
           directory: path,
           brief: "do the slice work",
         });
-        assert.match(logs.join("\n"), /the ticket resolver lookup failed/);
+        assert.match(logs.join("\n"), /the connection dropped/);
       });
       assert.equal(dispatch.ok, true);
-      assert.equal(dispatch.ticket.checked, false);
-      assert.match(
-        dispatch.ticket.note,
-        /ticket resolver lookup failed: the connection dropped/,
-      );
+      assert.equal(dispatch.ticket, undefined);
     } finally {
       await cleanup?.();
     }
@@ -443,7 +458,7 @@ test("a resolver whose execute throws cannot rule on the id: the gate degrades, 
 
 test("a throwing registry read reports itself, not a missing resolver", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-listthrows");
+  const path = sibling(repo, "wt-web-listthrows");
   try {
     const fixture = fakeContext([], { directory: repo });
     const cleanup = await plugin.setup(fixture.ctx);
@@ -455,7 +470,7 @@ test("a throwing registry read reports itself, not a missing resolver", async ()
         "worktree",
         "add",
         "-b",
-        "prj-576-gate",
+        "web-456-gate",
         path,
         "main",
       ]);
@@ -468,11 +483,7 @@ test("a throwing registry read reports itself, not a missing resolver", async ()
         assert.match(logs.join("\n"), /the tool registry read failed/);
       });
       assert.equal(dispatch.ok, true);
-      assert.equal(dispatch.ticket.checked, false);
-      assert.match(
-        dispatch.ticket.note,
-        /the tool registry read failed: the registry is wedged/,
-      );
+      assert.equal(dispatch.ticket, undefined);
     } finally {
       await cleanup?.();
     }
@@ -483,7 +494,7 @@ test("a throwing registry read reports itself, not a missing resolver", async ()
 
 test("a non-array registry read reports itself, not a missing resolver", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-nonarray");
+  const path = sibling(repo, "wt-web-nonarray");
   try {
     const fixture = fakeContext([], { directory: repo });
     const cleanup = await plugin.setup(fixture.ctx);
@@ -493,7 +504,7 @@ test("a non-array registry read reports itself, not a missing resolver", async (
         "worktree",
         "add",
         "-b",
-        "prj-576-gate",
+        "web-456-gate",
         path,
         "main",
       ]);
@@ -509,11 +520,7 @@ test("a non-array registry read reports itself, not a missing resolver", async (
         );
       });
       assert.equal(dispatch.ok, true);
-      assert.equal(dispatch.ticket.checked, false);
-      assert.match(
-        dispatch.ticket.note,
-        /the tool registry read returned no list of tools/,
-      );
+      assert.equal(dispatch.ticket, undefined);
     } finally {
       await cleanup?.();
     }
@@ -524,7 +531,7 @@ test("a non-array registry read reports itself, not a missing resolver", async (
 
 test("a host without a tool registry list reports itself, not a missing resolver", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-nolist");
+  const path = sibling(repo, "wt-web-nolist");
   try {
     const fixture = fakeContext([], { directory: repo });
     const cleanup = await plugin.setup(fixture.ctx);
@@ -534,7 +541,7 @@ test("a host without a tool registry list reports itself, not a missing resolver
         "worktree",
         "add",
         "-b",
-        "prj-576-gate",
+        "web-456-gate",
         path,
         "main",
       ]);
@@ -547,11 +554,7 @@ test("a host without a tool registry list reports itself, not a missing resolver
         assert.match(logs.join("\n"), /the host exposes no tool registry list/);
       });
       assert.equal(dispatch.ok, true);
-      assert.equal(dispatch.ticket.checked, false);
-      assert.match(
-        dispatch.ticket.note,
-        /the host exposes no tool registry list, so no resolver can be looked up/,
-      );
+      assert.equal(dispatch.ticket, undefined);
     } finally {
       await cleanup?.();
     }
@@ -562,13 +565,13 @@ test("a host without a tool registry list reports itself, not a missing resolver
 
 test("an unserializable reply degrades on the contract parse, not on the shape summary's stringify", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-circular");
+  const path = sibling(repo, "wt-web-circular");
   try {
     const circular: Record<string, unknown> = { status: "bogus" };
     circular.self = circular;
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [contractResolver({}, { reply: circular })],
+      registry: [conventionSurface("web", {}, { reply: circular })],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
@@ -576,7 +579,7 @@ test("an unserializable reply degrades on the contract parse, not on the shape s
         "worktree",
         "add",
         "-b",
-        "prj-576-gate",
+        "web-456-gate",
         path,
         "main",
       ]);
@@ -586,14 +589,13 @@ test("an unserializable reply degrades on the contract parse, not on the shape s
           directory: path,
           brief: "do the slice work",
         });
-        assert.match(logs.join("\n"), /the ticket resolver lookup failed/);
+        // The skip names the consulted surface and carries the
+        // unserializable shape's own wording.
+        assert.match(logs.join("\n"), /acme-web_ticket_resolve/);
+        assert.match(logs.join("\n"), /<unserializable reply>/);
       });
       assert.equal(dispatch.ok, true);
-      assert.equal(dispatch.ticket.checked, false);
-      assert.match(
-        dispatch.ticket.note,
-        /did not match the ticket_resolve contract: <unserializable reply>/,
-      );
+      assert.equal(dispatch.ticket, undefined);
     } finally {
       await cleanup?.();
     }
@@ -602,16 +604,18 @@ test("an unserializable reply degrades on the contract parse, not on the shape s
   }
 });
 
-test("an unreadable worktree's branch read reports itself, then the dispatch proceeds ungated", async () => {
+test("an unreadable worktree's branch read reports itself, then the dispatch proceeds ungated without consulting", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-norepo");
+  const path = sibling(repo, "wt-web-norepo");
   try {
     const fixture = fakeContext([], { directory: repo });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
       // A directory with no git repository carries no readable HEAD:
       // the gate names the failed read and passes, the base validation
-      // refusing these only when a base was given.
+      // refusing these only when a base was given. No branch means no
+      // name for any convention to interpret, so the gate itself stays
+      // silent behind the branch-read report.
       let dispatch: any;
       await captureErrorLogs(async (logs) => {
         dispatch = await dispatchWorker(fixture, {
@@ -622,6 +626,7 @@ test("an unreadable worktree's branch read reports itself, then the dispatch pro
           logs.join("\n"),
           /the dispatch's branch read for .* failed .*no branch to gate/,
         );
+        assert.doesNotMatch(logs.join("\n"), /is ungated|ticket resolver/);
       });
       assert.equal(dispatch.ok, true);
       assert.equal(dispatch.ticket, undefined);
@@ -634,26 +639,26 @@ test("an unreadable worktree's branch read reports itself, then the dispatch pro
   }
 });
 
-test("worktree_add refuses a prj-### branch name whose ticket id does not resolve, and creates nothing", async () => {
+test("worktree_add refuses a branch name whose bound id does not resolve, and creates nothing", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-add-invented");
+  const path = sibling(repo, "wt-web-add-invented");
   try {
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [contractResolver({})],
+      registry: [conventionSurface("web", {})],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
       await assert.rejects(
         runTool(fixture, "worktree_add", {
           path,
-          branch: "prj-999999-invented",
+          branch: "web-999999-invented",
           base: "main",
         }),
         (error: Error) => {
           assert.match(
             error.message,
-            /worktree_add: branch "prj-999999-invented" names ticket PRJ-999999/,
+            /worktree_add: branch "web-999999-invented" names ticket WEB-999999/,
           );
           assert.match(error.message, /reported as not-found/);
           return true;
@@ -669,28 +674,26 @@ test("worktree_add refuses a prj-### branch name whose ticket id does not resolv
   }
 });
 
-test("worktree_add with a prj-### branch name whose ticket id resolves proceeds", async () => {
+test("worktree_add with a branch name whose bound id resolves proceeds", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-add-real");
+  const path = sibling(repo, "wt-web-add-real");
   try {
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [
-        contractResolver({ "PRJ-576": { title: REAL_PRJ_576.title } }),
-      ],
+      registry: [conventionSurface("web", { "WEB-456": WEB_456 })],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
       const added = await runTool(fixture, "worktree_add", {
         path,
-        branch: "prj-576-gate",
+        branch: "web-456-gate",
         base: "main",
       });
       assert.equal(added.ok, true);
       assert.deepEqual(added.ticket, {
-        id: "PRJ-576",
+        id: "WEB-456",
         checked: true,
-        title: REAL_PRJ_576.title,
+        title: WEB_456.title,
       });
       assert.equal(existsSync(path), true);
     } finally {
@@ -703,24 +706,24 @@ test("worktree_add with a prj-### branch name whose ticket id resolves proceeds"
 
 test("worktree_add gates an invented id the tracker would link mid-branch", async () => {
   const repo = await seedRepo();
-  const path = sibling(repo, "wt-prj-midbranch");
+  const path = sibling(repo, "wt-web-midbranch");
   try {
     const fixture = fakeContext([], {
       directory: repo,
-      registry: [contractResolver({})],
+      registry: [conventionSurface("web", {})],
     });
     const cleanup = await plugin.setup(fixture.ctx);
     try {
       await assert.rejects(
         runTool(fixture, "worktree_add", {
           path,
-          branch: "fix/prj-999999-typo",
+          branch: "fix/web-999999-typo",
           base: "main",
         }),
         (error: Error) => {
           assert.match(
             error.message,
-            /branch "fix\/prj-999999-typo" names ticket PRJ-999999/,
+            /branch "fix\/web-999999-typo" names ticket WEB-999999/,
           );
           assert.match(error.message, /reported as not-found/);
           return true;
