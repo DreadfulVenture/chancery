@@ -93,24 +93,24 @@ function composeCloneUrl(raw: string, token: string): string {
 // authenticated login resolved, the bot's own review): the verdict
 // state must be one the contract carries.
 function matchForgejoReview(
-  reviews: Array<Record<string, any>>,
+  reviews: Array<Record<string, unknown>>,
   headSha: string,
   login: string | undefined,
-): Record<string, any> | undefined {
+): Record<string, unknown> | undefined {
   return reviews.find((r) => {
     const commit = String(r.commit_id ?? r.commitId ?? "");
     if (commit !== headSha) return false;
     const state = String(r.state ?? r.event ?? "").toUpperCase();
     if (state !== "APPROVED" && state !== "REQUEST_CHANGES") return false;
     if (!login) return true;
-    const user = r.user ?? {};
+    const user = (r.user ?? {}) as Record<string, unknown>;
     return String(user.login ?? user.username ?? "") === login;
   });
 }
 
 // The matched row's verdict, in the contract's words.
 function verdictOfForgejoReview(
-  match: Record<string, any>,
+  match: Record<string, unknown>,
 ): "APPROVE" | "REQUEST_CHANGES" {
   return String(match.state ?? match.event ?? "").toUpperCase() === "APPROVED"
     ? "APPROVE"
@@ -162,12 +162,13 @@ export class ForgejoApiClient implements ForgejoClient {
       `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}`,
       { method: "GET" },
     );
-    const raw = (await response.json()) as Record<string, any>;
-    const head = raw.head ?? {};
-    const base = raw.base ?? {};
-    const headRepo = head.repo ?? {};
-    const cloneRaw: string =
-      headRepo.clone_url ?? headRepo.ssh_url ?? raw.url ?? "";
+    const raw = (await response.json()) as Record<string, unknown>;
+    const head = (raw.head ?? {}) as Record<string, unknown>;
+    const base = (raw.base ?? {}) as Record<string, unknown>;
+    const headRepo = (head.repo ?? {}) as Record<string, unknown>;
+    const cloneRaw = String(
+      headRepo.clone_url ?? headRepo.ssh_url ?? raw.url ?? "",
+    );
     return {
       repo,
       pr: Number(raw.number ?? pr),
@@ -210,7 +211,7 @@ export class ForgejoApiClient implements ForgejoClient {
       const response = await this.apiRequest("/api/v1/user", { method: "GET" });
       const raw = (await response.json().catch(() => ({}))) as Record<
         string,
-        any
+        unknown
       >;
       const login = raw.login ?? raw.username ?? raw.name;
       return typeof login === "string" && login !== "" ? login : undefined;
@@ -257,13 +258,13 @@ export class ForgejoApiClient implements ForgejoClient {
     owner: string,
     name: string,
     pr: number,
-  ): Promise<Array<Record<string, any>>> {
+  ): Promise<Array<Record<string, unknown>>> {
     const reviewsRes = await this.apiRequest(
       `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}/reviews`,
       { method: "GET" },
     );
     return (await reviewsRes.json().catch(() => [])) as Array<
-      Record<string, any>
+      Record<string, unknown>
     >;
   }
 
@@ -272,7 +273,7 @@ export class ForgejoApiClient implements ForgejoClient {
     owner: string,
     name: string,
     pr: number,
-    match: Record<string, any>,
+    match: Record<string, unknown>,
   ): Promise<Array<{ path: string; line: number; body: string }>> {
     const reviewId = String(match.id ?? match.ID ?? "");
     if (!reviewId) return [];
@@ -282,7 +283,7 @@ export class ForgejoApiClient implements ForgejoClient {
         { method: "GET" },
       );
       const rawComments = (await commentsRes.json().catch(() => [])) as Array<
-        Record<string, any>
+        Record<string, unknown>
       >;
       return rawComments.map((c) => ({
         path: String(c.path ?? c.Path ?? ""),
@@ -297,7 +298,7 @@ export class ForgejoApiClient implements ForgejoClient {
   // The matched review's posted shape and lookup, with the process-wide
   // comment ids the refs carry.
   private toPostedLookup(
-    match: Record<string, any>,
+    match: Record<string, unknown>,
     headSha: string,
     comments: Array<{ path: string; line: number; body: string }>,
     verdict: "APPROVE" | "REQUEST_CHANGES",
@@ -372,7 +373,7 @@ export class ForgejoApiClient implements ForgejoClient {
     });
     const raw = (await response.json().catch(() => ({}))) as Record<
       string,
-      any
+      unknown
     >;
     return {
       reviewId: String(raw.id ?? raw.ID ?? ""),
@@ -439,7 +440,7 @@ export class ForgejoApiClient implements ForgejoClient {
     );
     const raw = (await response.json().catch(() => ({}))) as Record<
       string,
-      any
+      unknown
     >;
     const id = String(raw.id ?? raw.ID ?? "");
     if (id) return { commentId: id };

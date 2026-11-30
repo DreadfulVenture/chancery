@@ -26,14 +26,25 @@ export const ForgeEventSchema = z.discriminatedUnion("kind", [
 
 export type ForgeEvent = z.infer<typeof ForgeEventSchema>;
 
-function repoFullName(payload: any): string | undefined {
-  const full = payload?.repository?.full_name;
+// A webhook payload row: JSON fields of unknown shape. row() narrows
+// one level at a time — every field the reader descends into comes back
+// as {} when absent or not an object, so the field reads stay the
+// optional-chain equivalents the untyped version used.
+type Row = { [key: string]: unknown };
+const row = (value: unknown): Row =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Row)
+    : {};
+
+function repoFullName(payload: unknown): string | undefined {
+  const repository = row(row(payload).repository);
+  const full = repository.full_name;
   if (typeof full === "string" && repoPattern.test(full)) return full;
-  const owner =
-    payload?.repository?.owner?.login ?? payload?.repository?.owner?.username;
-  const name = payload?.repository?.name;
-  if (typeof owner === "string" && typeof name === "string") {
-    const candidate = `${owner}/${name}`;
+  const owner = row(repository.owner);
+  const ownerLogin = owner.login ?? owner.username;
+  const name = repository.name;
+  if (typeof ownerLogin === "string" && typeof name === "string") {
+    const candidate = `${ownerLogin}/${name}`;
     if (repoPattern.test(candidate)) return candidate;
   }
   return undefined;
@@ -83,20 +94,18 @@ function translateReviewRequested(
   repo: string,
   deliveryId: string | undefined,
 ): ForgeEvent | null {
-  const p = payload as any;
-  if (String(p?.action ?? "") !== "review_requested") return null;
-  const pr = Number(p?.pull_request?.number ?? p?.number);
+  const p = row(payload);
+  if (String(p.action ?? "") !== "review_requested") return null;
+  const pull = row(p.pull_request);
+  const pr = Number(pull.number ?? p.number);
   if (!Number.isInteger(pr) || pr <= 0) return null;
-  const requesterLogin = String(
-    p?.sender?.login ?? p?.sender?.username ?? "unknown",
-  );
+  const sender = row(p.sender);
+  const requesterLogin = String(sender.login ?? sender.username ?? "unknown");
   const commentId = String(
-    p?.requested_reviewer?.id ?? p?.pull_request?.id ?? `review-request-${pr}`,
+    row(p.requested_reviewer).id ?? pull.id ?? `review-request-${pr}`,
   );
   const text = String(
-    p?.pull_request?.title
-      ? `review requested: ${p.pull_request.title}`
-      : "review requested",
+    pull.title ? `review requested: ${pull.title}` : "review requested",
   );
   const translated: ForgeEvent = {
     kind: "review_requested",
@@ -125,25 +134,27 @@ function translateComment(
   repo: string,
   deliveryId: string | undefined,
 ): ForgeEvent | null {
-  const p = payload as any;
-  if (String(p?.action ?? "") !== "created") return null;
+  const p = row(payload);
+  if (String(p.action ?? "") !== "created") return null;
+  const pull = row(p.pull_request);
+  const issue = row(p.issue);
   const prNumber = Number(
-    p?.pull_request?.number ??
-      p?.issue?.number ??
-      p?.issue?.pull_request?.number,
+    pull.number ?? issue.number ?? row(issue.pull_request).number,
   );
-  const isPr = Boolean(p?.pull_request || p?.issue?.pull_request);
+  const isPr = Boolean(p.pull_request || issue.pull_request);
   if (!isPr || !Number.isInteger(prNumber) || prNumber <= 0) return null;
-  const comment = p?.comment ?? {};
-  const commentId = comment?.id != null ? String(comment.id) : "";
+  const comment = row(p.comment);
+  const commentId = comment.id != null ? String(comment.id) : "";
   if (!commentId) return null;
   const inReplyToRaw =
-    comment?.in_reply_to_id ??
-    comment?.in_reply_to ??
-    comment?.reply_to ??
-    p?.in_reply_to;
+    comment.in_reply_to_id ??
+    comment.in_reply_to ??
+    comment.reply_to ??
+    p.in_reply_to;
   const inReplyTo = inReplyToRaw != null ? String(inReplyToRaw) : "";
   if (!inReplyTo) return null;
+  const sender = row(p.sender);
+  const commenter = row(comment.user);
   const translated: ForgeEvent = {
     kind: "reply",
     eventId: deliveryEventId(
@@ -153,14 +164,11 @@ function translateComment(
     repo,
     pr: prNumber,
     authorLogin: String(
-      comment?.user?.login ??
-        comment?.user?.username ??
-        p?.sender?.login ??
-        "unknown",
+      commenter.login ?? commenter.username ?? sender.login ?? "unknown",
     ),
     inReplyTo,
     commentId,
-    text: typeof comment?.body === "string" ? comment.body : "",
+    text: typeof comment.body === "string" ? comment.body : "",
   };
   return ForgeEventSchema.parse(translated);
 }

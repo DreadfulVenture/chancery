@@ -34,6 +34,7 @@
 // throws.
 
 import type { HostContext } from "./types.ts";
+import { asRow } from "./types.ts";
 
 // One step's measurement, recorded by the pump and replayed by the
 // reads: the raw TokenUsage.Info the step ended with, and the model ref
@@ -78,16 +79,52 @@ export const sumTokensOf = (tokens: {
   (tokens.output ?? 0) +
   (tokens.reasoning ?? 0);
 
+// The token record a step-end event or transcript row carries,
+// narrowed from untrusted wire data: numeric fields kept, anything
+// absent or not a number reads as zero, and a record without a numeric
+// input (the usability rule the anchor applies) returns undefined.
+export const tokensOf = (value: unknown): UsageSample["tokens"] | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const row = asRow(value);
+  if (typeof row.input !== "number") return undefined;
+  const cache = asRow(row.cache);
+  return {
+    input: row.input,
+    output: typeof row.output === "number" ? row.output : 0,
+    reasoning: typeof row.reasoning === "number" ? row.reasoning : 0,
+    cache: {
+      read: typeof cache.read === "number" ? cache.read : 0,
+      write: typeof cache.write === "number" ? cache.write : 0,
+    },
+  };
+};
+
 // The transcript read: the restart fallback's anchor walk, unchanged
 // from PRJ-522. The tokens-null guard and the prompt-tokens test are the
 // anchor's own usability rule; the ref guards keep a message without a
 // usable model ref from seeding a sample.
+// The transcript row the restart fallback's anchor walk reads. The
+// tokens guard and the prompt-tokens test are the anchor's own
+// usability rule applied to untrusted wire data; the ref guards keep a
+// message without a usable model ref from seeding a sample.
+export type TranscriptMessage = {
+  type?: unknown;
+  error?: unknown;
+  tokens?: {
+    input?: number;
+    output?: number;
+    reasoning?: number;
+    cache?: { read?: number; write?: number };
+  } | null;
+  model?: { providerID?: unknown; id?: unknown };
+};
+
 export async function transcriptSample(
   ctx: HostContext,
   sessionID: string,
 ): Promise<UsageSample | undefined> {
   if (typeof ctx.session?.context !== "function") return undefined;
-  let messages: any[];
+  let messages: unknown;
   try {
     messages = await ctx.session.context({ sessionID });
   } catch (error) {
@@ -95,22 +132,26 @@ export async function transcriptSample(
     return undefined;
   }
   if (!Array.isArray(messages)) return undefined;
+  const transcript = messages as TranscriptMessage[];
   // The anchor guard mirrors compaction's hasMeasuredPrompt plus the
   // deployed schema's encoding (TokenUsage.Info): tokens ride as an
   // object with a numeric input or not at all. A `tokens: null` row is
   // an unmeasured message, not a zero-token one — skipped here rather
   // than fed to a read of its fields.
-  const anchor = messages.findLast(
-    (message) =>
+  const anchor = transcript.findLast((message) => {
+    const tokens = message?.tokens;
+    return (
       message?.type === "assistant" &&
       !message.error &&
-      message.tokens !== null &&
-      typeof message.tokens === "object" &&
-      typeof message.tokens.input === "number" &&
-      promptTokensOf(message.tokens) > 0,
-  );
+      tokens !== null &&
+      typeof tokens === "object" &&
+      typeof tokens.input === "number" &&
+      promptTokensOf({ input: tokens.input, cache: tokens.cache }) > 0
+    );
+  });
   if (!anchor) return undefined;
   const tokens = anchor.tokens;
+  if (!tokens || typeof tokens !== "object") return undefined;
   const ref = anchor.model;
   if (typeof ref?.providerID !== "string" || typeof ref?.id !== "string")
     return undefined;

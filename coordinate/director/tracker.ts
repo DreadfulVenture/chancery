@@ -8,6 +8,7 @@ import {
   CONTEXT_WARN_SHARE,
   measureUsage,
   promptTokensOf,
+  tokensOf,
   transcriptSample,
   type ContextUsage,
   type UsageSample,
@@ -22,8 +23,15 @@ import {
   storeReport,
   unreadReports,
 } from "./reports.ts";
-import { STAMP, stampOf } from "./stamps.ts";
-import type { HostContext, HostEvent, WorkerEntry } from "./types.ts";
+import { stampOf, stampRowOf } from "./stamps.ts";
+import {
+  asRow,
+  asString,
+  type HostContext,
+  type HostEvent,
+  type SessionRow,
+  type WorkerEntry,
+} from "./types.ts";
 
 // The pump's state, bounded like the original setup's maps — one entry
 // per watched session, pruned by forget(). The maps' roles:
@@ -57,14 +65,19 @@ export type Tracker = {
 
 // The worker record one adopted session gets: the stamp's fields, with
 // the settled-turn flags a fresh adoption starts under.
-function entryOf(info: any, director: string, onText: boolean): WorkerEntry {
+function entryOf(
+  info: SessionRow,
+  director: string,
+  onText: boolean,
+): WorkerEntry {
+  const stamp = stampRowOf(info.metadata);
   return {
     director,
-    title: info.title || info.metadata[STAMP]?.slice || "worker",
-    directory: info.location.directory,
+    title: asString(info.title || stamp.slice) || "worker",
+    directory: info.location?.directory,
     agent: info.agent || "worker",
     // The model pin rides the stamp, nothing recomputed.
-    model: info.metadata[STAMP]?.model,
+    model: asString(stamp.model) || undefined,
     // A fresh adoption's next terminal settles one turn: either the one
     // already in flight (adopted mid-turn, buffered blocks are partial)
     // or the next one. Either way, a duplicate terminal after it is
@@ -99,14 +112,18 @@ function adoptedOf(
     const known = track.get(sessionID);
     if (known) return known;
     if (foreign.has(sessionID)) return undefined;
-    let info;
+    let info: SessionRow | undefined;
     try {
       info = await ctx.session.get({ sessionID });
     } catch {
       foreign.add(sessionID);
       return undefined;
     }
-    const director = stampOf(info?.metadata);
+    if (!info) {
+      foreign.add(sessionID);
+      return undefined;
+    }
+    const director = stampOf(info.metadata);
     if (
       !director ||
       info.parentID ||
@@ -332,7 +349,7 @@ async function settleTurn(
   key: string | null;
   midTurn: boolean;
 } | null> {
-  const sessionID = event.data?.sessionID;
+  const sessionID = asString(event.data?.sessionID);
   const entry = await tracker.adopted(sessionID);
   if (!entry) return null;
   const blocks = tracker.buffers.get(sessionID) || [];
@@ -378,7 +395,7 @@ async function fileAndWake(
   reason: string | null,
 ): Promise<void> {
   const { entry, blocks, key, midTurn } = settled;
-  const sessionID = event.data?.sessionID;
+  const sessionID = asString(event.data?.sessionID);
   if (
     event.id &&
     (await alreadyDelivered(ctx, entry, sessionID, event.id, debug))
@@ -422,32 +439,40 @@ async function fileAndWake(
 // other turn; its mail cannot tell that text from before the restart is
 // missing, because the started event carries nothing that marks a
 // resume.
-async function onExecutionStarted(tracker: Tracker, data: any): Promise<void> {
-  tracker.foreign.delete(data.sessionID);
-  tracker.buffers.delete(data.sessionID);
-  const entry = await tracker.adopted(data.sessionID);
+async function onExecutionStarted(
+  tracker: Tracker,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const sessionID = asString(data.sessionID);
+  tracker.foreign.delete(sessionID);
+  tracker.buffers.delete(sessionID);
+  const entry = await tracker.adopted(sessionID);
   if (entry) {
     entry.pendingTurn = true;
     entry.midTurn = false;
     // PRJ-499: the new turn's step evidence starts empty — the
     // truncation verdict reads only this turn's final step, never the
     // previous turn's.
-    tracker.stepStates.set(data.sessionID, { textSeen: false, open: false });
-    tracker.finalSteps.delete(data.sessionID);
+    tracker.stepStates.set(sessionID, { textSeen: false, open: false });
+    tracker.finalSteps.delete(sessionID);
   }
 }
 
 // The full value of one assistant text block; streaming deltas beside it
 // are live-only fragments.
-async function onTextEnded(tracker: Tracker, data: any): Promise<void> {
-  const entry = await tracker.adopted(data.sessionID, { onText: true });
+async function onTextEnded(
+  tracker: Tracker,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const sessionID = asString(data.sessionID);
+  const entry = await tracker.adopted(sessionID, { onText: true });
   if (!entry) return;
-  const buffer = tracker.buffers.get(data.sessionID) || [];
-  buffer.push({ text: data.text || "" });
-  tracker.buffers.set(data.sessionID, buffer);
+  const buffer = tracker.buffers.get(sessionID) || [];
+  buffer.push({ text: asString(data.text) });
+  tracker.buffers.set(sessionID, buffer);
   // PRJ-499: text arrived during an open step — the step produced its
   // own text.
-  const stepState = tracker.stepStates.get(data.sessionID);
+  const stepState = tracker.stepStates.get(sessionID);
   if (stepState?.open) stepState.textSeen = true;
 }
 
@@ -456,22 +481,21 @@ async function onTextEnded(tracker: Tracker, data: any): Promise<void> {
 // paired with the tokens the step's end carries. The start adopts the
 // worker like an execution start — it is the turn's beginning, and a
 // just-dispatched worker's first turn records its usage this way.
-async function onStepStarted(tracker: Tracker, data: any): Promise<void> {
-  const entry = await tracker.adopted(data.sessionID);
+async function onStepStarted(
+  tracker: Tracker,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const sessionID = asString(data.sessionID);
+  const entry = await tracker.adopted(sessionID);
   if (entry) {
     // PRJ-499: the open step's text sighting resets here, and any
     // earlier step's record stops being the turn's newest.
-    tracker.stepStates.set(data.sessionID, { textSeen: false, open: true });
-    tracker.finalSteps.delete(data.sessionID);
+    tracker.stepStates.set(sessionID, { textSeen: false, open: true });
+    tracker.finalSteps.delete(sessionID);
   }
-  const ref = data.model;
-  if (
-    entry &&
-    ref &&
-    typeof ref.providerID === "string" &&
-    typeof ref.id === "string"
-  )
-    tracker.stepModels.set(data.sessionID, {
+  const ref = asRow(data.model);
+  if (entry && typeof ref.providerID === "string" && typeof ref.id === "string")
+    tracker.stepModels.set(sessionID, {
       providerID: ref.providerID,
       id: ref.id,
     });
@@ -485,32 +509,29 @@ async function onStepStarted(tracker: Tracker, data: any): Promise<void> {
 // A failed step's partial tokens (session.step.failed) are never
 // recorded: the turn's last completed step is the anchor equivalent,
 // not its failure.
-async function onStepEnded(tracker: Tracker, data: any): Promise<void> {
-  if (tracker.foreign.has(data.sessionID) || !tracker.track.has(data.sessionID))
-    return;
+async function onStepEnded(
+  tracker: Tracker,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const sessionID = asString(data.sessionID);
+  if (tracker.foreign.has(sessionID) || !tracker.track.has(sessionID)) return;
   // PRJ-499: the step's shape rides its end — the finish reason and the
   // output-token count, with whether the step produced any text. A step
   // whose start was never seen here records nothing.
-  const stepState = tracker.stepStates.get(data.sessionID);
+  const stepState = tracker.stepStates.get(sessionID);
   if (stepState?.open) {
-    tracker.finalSteps.set(data.sessionID, {
+    tracker.finalSteps.set(sessionID, {
       finish: typeof data.finish === "string" ? data.finish : "",
-      output: Number(data.tokens?.output ?? 0),
+      output: Number(asRow(data.tokens).output ?? 0),
       hadText: stepState.textSeen,
     });
     stepState.open = false;
   }
-  const model = tracker.stepModels.get(data.sessionID);
-  const tokens = data.tokens;
-  if (
-    !model ||
-    !tokens ||
-    typeof tokens !== "object" ||
-    typeof tokens.input !== "number"
-  )
-    return;
+  const model = tracker.stepModels.get(sessionID);
+  const tokens = tokensOf(data.tokens);
+  if (!model || !tokens) return;
   if (!(promptTokensOf(tokens) > 0)) return;
-  tracker.usageSamples.set(data.sessionID, { tokens, model });
+  tracker.usageSamples.set(sessionID, { tokens, model });
 }
 
 // PRJ-499: a turn whose final step ended (provider finish "stop")
@@ -538,8 +559,8 @@ function turnVerdict(
 
 // A failed turn's reason: the error's type and message joined, or the
 // no-reason wording when the wire carried neither.
-function failureReason(data: any): string {
-  const error = data.error || {};
+function failureReason(data: Record<string, unknown>): string {
+  const error = asRow(data.error);
   return (
     [error.type, error.message].filter(Boolean).join(": ") ||
     "the turn failed without a recorded reason"
@@ -556,7 +577,7 @@ async function onInterrupted(
     kind: string,
     reason: string | null,
   ) => Promise<void>,
-  data: any,
+  data: Record<string, unknown>,
 ): Promise<void> {
   if (data.reason === "shutdown") {
     await deliver(event, "interrupted", null);
@@ -596,7 +617,7 @@ async function onEvent(
       await onStepEnded(tracker, data);
       break;
     case "session.execution.succeeded": {
-      const { kind, reason } = turnVerdict(tracker, data.sessionID);
+      const { kind, reason } = turnVerdict(tracker, asString(data.sessionID));
       await deliver(event, kind, reason);
       break;
     }
@@ -607,11 +628,11 @@ async function onEvent(
       await onInterrupted(event, deliver, data);
       break;
     case "session.moved":
-      tracker.forget(data.sessionID);
+      tracker.forget(asString(data.sessionID));
       break;
     case "session.deleted":
-      tracker.forget(data.sessionID);
-      tracker.foreign.add(data.sessionID);
+      tracker.forget(asString(data.sessionID));
+      tracker.foreign.add(asString(data.sessionID));
       break;
   }
 }

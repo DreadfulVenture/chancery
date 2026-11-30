@@ -535,7 +535,9 @@ export class ForgejoSource extends WatchSource {
   // A register whose own baseline read could not run (the forge was
   // down, the entry unusable) left the baseline to this pass: the
   // page as it stands is the backlog, spent whole, waking nobody.
-  private baselineReviews(reviews: Array<Record<string, any>>): WatchEvent[] {
+  private baselineReviews(
+    reviews: Array<NonNullable<ReturnType<typeof parseReviews>>[number]>,
+  ): WatchEvent[] {
     return reviews.map((review) => ({
       ...reviewEventOf(review),
       baseline: true,

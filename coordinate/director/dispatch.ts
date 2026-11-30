@@ -20,7 +20,13 @@ import {
 } from "./stamps.ts";
 import { epoch, modelText, stateOf } from "./session-state.ts";
 import type { ContextUsage } from "./usage.ts";
-import type { HostContext, ToolContext, ToolDefinition } from "./types.ts";
+import {
+  asRow,
+  type HostContext,
+  type SessionRow,
+  type ToolContext,
+  type ToolDefinition,
+} from "./types.ts";
 import {
   mainRepoOf,
   trackWorktree,
@@ -154,7 +160,7 @@ const sessionsSchema = {
 
 // The dispatch's validated input: a directory, a brief, the agent, the
 // slice title (derived when absent), and the parsed model pin.
-function dispatchInput(raw: any): {
+function dispatchInput(raw: unknown): {
   directory: string;
   brief: string;
   agent: string;
@@ -162,21 +168,22 @@ function dispatchInput(raw: any): {
   modelPin: ReturnType<typeof parseModelPin>;
   base: string | undefined;
 } {
-  const directory = String(raw.directory || "").trim();
+  const row = asRow(raw);
+  const directory = String(row.directory || "").trim();
   if (!directory) throw new Error("director_dispatch: directory is required");
-  const brief = String(raw.brief || "");
+  const brief = String(row.brief || "");
   if (!brief.trim()) throw new Error("director_dispatch: brief is required");
-  const agent = String(raw.agent || "build").trim() || "build";
-  const title = String(raw.title || "") || deriveTitle(brief);
-  const modelPin = parseModelPin(raw.model);
+  const agent = String(row.agent || "build").trim() || "build";
+  const title = String(row.title || "") || deriveTitle(brief);
+  const modelPin = parseModelPin(row.model);
   if (modelPin === undefined)
     throw new Error(
-      `director_dispatch: model "${String(raw.model).trim()}" must be an opencode model reference: "provider/model" or "provider/model#variant", the model id may carry slashes and colons (e.g. "example-proxy/auto/example-model", "kilo/baidu/ernie-5.5-preview:free")`,
+      `director_dispatch: model "${String(row.model).trim()}" must be an opencode model reference: "provider/model" or "provider/model#variant", the model id may carry slashes and colons (e.g. "example-proxy/auto/example-model", "kilo/baidu/ernie-5.5-preview:free")`,
     );
   const base =
-    raw.base === undefined || raw.base === null
+    row.base === undefined || row.base === null
       ? undefined
-      : String(raw.base).trim();
+      : String(row.base).trim();
   return { directory, brief, agent, title, modelPin, base };
 }
 
@@ -421,7 +428,7 @@ async function dispatchBranchGate(
     branch = (await worktreeState(directory)).branch;
   } catch (error) {
     console.error(
-      `[director] the dispatch's branch read for ${directory} failed (${(error as any)?.message ?? error}) — no branch to gate, the dispatch proceeds ungated`,
+      `[director] the dispatch's branch read for ${directory} failed (${error instanceof Error ? error.message : error}) — no branch to gate, the dispatch proceeds ungated`,
     );
     branch = null;
   }
@@ -435,7 +442,7 @@ async function dispatchBranchGate(
 async function executeDispatch(
   ctx: HostContext,
   debug: DebugLog,
-  raw: any,
+  raw: unknown,
   context: ToolContext | undefined,
 ): Promise<{ content: string; output: unknown }> {
   const director = context?.sessionID;
@@ -617,7 +624,7 @@ function makeSteerTool(ctx: HostContext, debug: DebugLog): ToolDefinition {
     input: steerSchema,
     output: { type: "object", additionalProperties: true },
     execute: async (raw, context: ToolContext | undefined) => {
-      const input = raw || {};
+      const input = asRow(raw);
       const sessionID = String(input.sessionID || "").trim();
       const instruction = String(input.instruction || "");
       if (!sessionID) throw new Error("director_steer: sessionID is required");
@@ -684,7 +691,7 @@ async function unreadSummary(
 // mail, and the context usage — each absent field omitted.
 function statusReply(
   sessionID: string,
-  info: any,
+  info: SessionRow | undefined,
   stamp: string | null,
   unread: Awaited<ReturnType<typeof unreadSummary>> | undefined,
   usage: ContextUsage | undefined,
@@ -697,7 +704,10 @@ function statusReply(
     sessionID,
     title: info?.title ?? null,
     agent: info?.agent ?? null,
-    model: modelText(info?.model) ?? info?.metadata?.[STAMP]?.model ?? null,
+    model:
+      modelText(info?.model) ??
+      asRow(asRow(info?.metadata)[STAMP]).model ??
+      null,
     directory: info?.location?.directory ?? null,
     state: stateOf(info ?? {}),
     outcome: info?.outcome ?? null,
@@ -731,7 +741,7 @@ function makeStatusTool(
     input: statusSchema,
     output: { type: "object", additionalProperties: true },
     execute: async (raw, context: ToolContext | undefined) => {
-      const input = raw || {};
+      const input = asRow(raw);
       const sessionID = String(input.sessionID || "").trim();
       if (!sessionID)
         throw new Error("director_worker_status: sessionID is required");
@@ -769,7 +779,7 @@ function makeStatusTool(
 // first sighting stands. Throws when the row is unusable; the caller
 // counts and names the skip.
 function readSessionRow(
-  row: any,
+  row: unknown,
   seenIDs: Set<string>,
 ): {
   sessionID: string;
@@ -778,7 +788,10 @@ function readSessionRow(
   state: string;
   lastTurnEnd: number | null;
 } {
-  const id = typeof row?.id === "string" ? row.id.trim() : "";
+  const record = asRow(row);
+  const time = asRow(record.time);
+  const location = asRow(record.location);
+  const id = typeof record.id === "string" ? record.id.trim() : "";
   if (!id) {
     throw new Error(
       row === null || typeof row !== "object"
@@ -794,24 +807,23 @@ function readSessionRow(
   return {
     sessionID: id,
     directory:
-      typeof row.location?.directory === "string"
-        ? row.location.directory
-        : null,
-    agent: typeof row.agent === "string" && row.agent ? row.agent : null,
+      typeof location.directory === "string" ? location.directory : null,
+    agent:
+      typeof record.agent === "string" && record.agent ? record.agent : null,
     state: stateOf(row),
     // While an execution runs, time.idle holds the previous turn's
     // end — which is what "last turn end" means in either state.
     // The host emits no time.idle at all for a session that has
     // never ended a turn, so absence means "never ended a turn":
     // null, never an invented epoch zero.
-    lastTurnEnd: epoch(row?.time?.idle) ?? null,
+    lastTurnEnd: epoch(time.idle) ?? null,
   };
 }
 
 // The enumeration: page-walk the host's list, dedupe by session id, and
 // render the five read-only fields per session. A row that cannot be
 // read is skipped named, never fatal.
-function enumeratedRows(rows: any[]): {
+function enumeratedRows(rows: unknown[]): {
   sessions: Array<{
     sessionID: string;
     directory: string | null;
@@ -865,7 +877,7 @@ function makeSessionsTool(ctx: HostContext): ToolDefinition {
         );
       }
       let cursor: string | undefined;
-      const rows: any[] = [];
+      const rows: SessionRow[] = [];
       for (let page = 0; page < SESSION_PAGE_CAP; page += 1) {
         const listed = await ctx.session.list(cursor ? { cursor } : undefined);
         const pageRows = Array.isArray(listed) ? listed : (listed?.data ?? []);

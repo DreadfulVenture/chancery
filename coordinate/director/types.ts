@@ -1,7 +1,20 @@
 // The director module's host-surface types: the plugin's own view of the
 // domains it touches, shaped by what it reads since the host's own types
-// are not importable from here, with the genuinely dynamic rows left as
-// any.
+// are not importable from here. Wire-controlled values stay unknown; the
+// consumers narrow.
+
+// A row read off the wire or the host: fields of unknown shape,
+// narrowed one level at a time — a miss or a non-object returns an
+// empty row, never a throw.
+export type Row = { [key: string]: unknown };
+
+export const asRow = (value: unknown): Row =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Row)
+    : {};
+
+export const asString = (value: unknown): string =>
+  typeof value === "string" ? value : "";
 
 // The director module's tools as the host's ToolEditor sees them: a plain JSON Schema
 // object for `input`, and an execute the host calls with the raw tool
@@ -13,7 +26,7 @@ export type ToolDefinition = {
   input: unknown;
   output: unknown;
   execute: (
-    input: any,
+    input: unknown,
     context?: ToolContext,
   ) => Promise<{
     content: string;
@@ -77,11 +90,46 @@ export type WorktreeRow = {
 
 // A host event on the module's pump; the handlers read type, id, and the
 // per-type data.
-export type HostEvent = { id?: string; type: string; data?: any };
+export type HostEvent = {
+  id?: string;
+  type: string;
+  data?: Record<string, unknown>;
+};
+
+// The host's session row, the fields the module reads. get() may throw
+// on a dead id (the callers catch); the row's own fields are read
+// optionally.
+export type SessionRow = {
+  id?: string;
+  title?: string;
+  agent?: string;
+  parentID?: string;
+  model?: unknown;
+  outcome?: unknown;
+  location?: { directory?: string };
+  time?: { busy?: unknown; idle?: unknown };
+  metadata?: Record<string, unknown>;
+};
+
+// The agent domain's list: the session rows a page walk serves, either
+// as one array or as a page with the next cursor.
+export type SessionListPage = {
+  data?: SessionRow[];
+  cursor?: { next?: string };
+};
+
+// The agent row the agent domain's editor mutates: the fields the
+// registration writes.
+export type AgentRow = {
+  description?: string;
+  mode?: string;
+  system?: string;
+  permissions: Array<{ action: string; resource: string; effect: string }>;
+  request?: { body?: Record<string, unknown> };
+};
 
 // The plugin host surface the module touches. The host's own types are not
-// importable from here, so the domains are shaped by what it reads,
-// with the genuinely dynamic rows left as any.
+// importable from here, so the domains are shaped by what it reads.
 export interface StorageDomain {
   get(key: string): Promise<unknown>;
   set(key: string, value: unknown): Promise<unknown>;
@@ -93,14 +141,14 @@ export interface StorageDomain {
 }
 
 export interface SessionDomain {
-  get(input: { sessionID: string }): Promise<any>;
+  get(input: { sessionID: string }): Promise<SessionRow | undefined>;
   create(input: {
     title?: string;
     agent?: string;
     permissions?: Array<{ action: string; resource: string; effect: string }>;
     metadata?: Record<string, unknown>;
     location?: { directory: string };
-  }): Promise<any>;
+  }): Promise<SessionRow | undefined>;
   switchModel(input: {
     sessionID: string;
     model: { providerID: string; id: string; variant?: string };
@@ -123,12 +171,13 @@ export interface SessionDomain {
   }): Promise<unknown>;
   // director_sessions and the worktree removal's live-session check
   // require the enumeration surface and fail named when it is absent.
-  list?(input?: { cursor?: string }): Promise<any>;
+  list?(input?: { cursor?: string }): Promise<SessionRow[] | SessionListPage>;
   // PRJ-522: the transcript read the usage surfaces ride — the host's
   // Session.context, the same message list the model replays
   // (packages/core/src/session/store.ts:201 at v2.3.0). Absent: the
-  // usage reads return nothing.
-  context?(input: { sessionID: string }): Promise<any>;
+  // usage reads return nothing. The message rows are untrusted wire
+  // data; usage.ts narrows them itself.
+  context?(input: { sessionID: string }): Promise<unknown>;
   // drive-project re-targets the session it runs in to the director agent;
   // the command degrades to a plain prompt when the surface lacks it.
   switchAgent?(input: { sessionID: string; agent: string }): Promise<unknown>;
@@ -188,7 +237,7 @@ export type PluginOptions = { logLevel?: unknown };
 export interface AgentDomain {
   transform(
     callback: (editor: {
-      update: (id: string, fn: (agent: any) => void) => void;
+      update: (id: string, fn: (agent: AgentRow) => void) => void;
     }) => unknown,
   ): Promise<unknown>;
 }

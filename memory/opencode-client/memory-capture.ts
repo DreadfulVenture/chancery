@@ -26,9 +26,15 @@ import {
   TOOLS_WITH_CWD,
   type CaptureRecord,
   type ConfigGetter,
-  type MomentDelivery,
   type SessionOpenData,
+  type ToolMomentResponse,
+  asRow,
 } from "./memory-core.ts";
+
+// The core the entry's hooks drive: createCore's bound legs. The entry
+// wires these against the hook payloads; the type rides the factory's
+// own inference.
+export type Core = ReturnType<typeof createCore>;
 
 // One client instance's mutable state: the config surfaces, the project
 // root, and the per-session maps every leg reads and prunes. The maps'
@@ -62,7 +68,7 @@ export type CoreState = {
   // after-hook that renders it beside the tool's output. Keyed by
   // `session\0call` — concurrent tool calls in one session correlate
   // their halves through the call id, not the session.
-  toolMomentPending: Map<string, MomentDelivery>;
+  toolMomentPending: Map<string, ToolMomentResponse>;
   declaredInitiator: "agent" | "human";
 };
 
@@ -192,18 +198,18 @@ export type StampState = CoreState & {
 
 export async function stampsOf(
   state: StampState,
-  sessionApi: { get(input: { sessionID: string }): Promise<any> },
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> },
   sessionID: string,
 ): Promise<SessionStamps | undefined> {
   const cached = state.sessionStamps.get(sessionID);
   if (cached) return cached;
   try {
     const info = await sessionApi.get({ sessionID });
-    const metadata = info?.metadata;
-    const raw = metadata?.[DIRECTOR_STAMP]?.[DIRECTOR_DIRECTOR];
+    const metadata = asRow(asRow(info).metadata);
+    const raw = asRow(metadata[DIRECTOR_STAMP])[DIRECTOR_DIRECTOR];
     const settled: SessionStamps = {
       coordinator: typeof raw === "string" && raw ? raw : null,
-      origin: originRecordOf(metadata?.[ORIGIN_STAMP]),
+      origin: originRecordOf(metadata[ORIGIN_STAMP]),
     };
     state.sessionStamps.set(sessionID, settled);
     return settled;
@@ -215,7 +221,7 @@ export async function stampsOf(
 
 export async function isDirectorDispatched(
   state: StampState,
-  sessionApi: { get(input: { sessionID: string }): Promise<any> },
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> },
   sessionID: string,
 ): Promise<boolean> {
   const stamps = await stampsOf(state, sessionApi, sessionID);
@@ -255,7 +261,7 @@ export async function isDirectorDispatched(
 // caller knows the session's lineage state is still unresolved.
 export async function adoptDispatchParent(
   state: StampState,
-  sessionApi: { get(input: { sessionID: string }): Promise<any> },
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> },
   sessionID: string,
 ): Promise<boolean> {
   const stamps = await stampsOf(state, sessionApi, sessionID);
@@ -360,7 +366,7 @@ export async function doToolMoment(
   callID: string,
   tool: string,
   input: unknown,
-): Promise<any> {
+): Promise<ToolMomentResponse | null> {
   if (!sessionID) return null;
   if (Date.now() < (state.toolMomentBusyUntil.get(sessionID) || 0)) return null;
   try {
@@ -387,7 +393,7 @@ export async function doToolMoment(
       );
       return null;
     }
-    return await response.json();
+    return (await response.json()) as ToolMomentResponse;
   } catch (error) {
     state.toolMomentBusyUntil.set(
       sessionID,
@@ -595,7 +601,7 @@ export async function doSessionOpen(
 // — this is the capture boundary, not a recall one.
 export async function doUserPrompt(
   state: StampState,
-  sessionApi: { get(input: { sessionID: string }): Promise<any> },
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> },
   sessionID: string,
   text: string,
 ): Promise<void> {
@@ -719,7 +725,7 @@ export function createCore({
 }: {
   directory?: string;
   worktree?: string;
-  sessionApi: { get(input: { sessionID: string }): Promise<any> };
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> };
 }) {
   const state = coreState({ directory, worktree }) as StampState;
   state.sessionStamps = new Map();
@@ -769,7 +775,7 @@ function momentSurface(state: StampState) {
 // transition the daemon's conversation tracking rides.
 function lifecycleSurface(
   state: StampState,
-  sessionApi: { get(input: { sessionID: string }): Promise<any> },
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> },
 ) {
   return {
     compacting: (sessionID: string) => doCompacting(state, sessionID),

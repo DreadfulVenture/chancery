@@ -10,6 +10,7 @@ import type {
   ToolDefinition,
   WorkerEntry,
 } from "./types.ts";
+import { asRow } from "./types.ts";
 
 function describe(sessionID: string, entry: WorkerEntry | ReportRow): string {
   return `session ${sessionID} "${entry.title}" (${entry.directory || "directory unknown"}), agent ${entry.agent}`;
@@ -446,8 +447,9 @@ export function makeReportReadTool(ctx: HostContext): ToolDefinition {
       const caller = context?.sessionID;
       if (!caller)
         throw new Error("report_read: tool context carried no session id");
-      const limit = clampNumber(raw?.limit, 1, 20, 5);
-      const maxChars = clampNumber(raw?.maxChars, 200, 100000, 4000);
+      const input = asRow(raw);
+      const limit = clampNumber(input.limit, 1, 20, 5);
+      const maxChars = clampNumber(input.maxChars, 200, 100000, 4000);
       const { unread, truncated } = await unreadReports(ctx, caller);
       const { reports, taken } = pageReports(unread, limit, maxChars);
       const marked = await markRead(ctx, taken);

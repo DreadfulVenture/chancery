@@ -79,7 +79,7 @@ async function resolveBranchTicket(
   } catch (error) {
     return {
       state: "unavailable",
-      reason: String((error as any)?.message ?? error),
+      reason: String(error instanceof Error ? error.message : error),
     };
   }
   // The MCP wrapper hands the structured output when the resolved tool
@@ -135,7 +135,7 @@ async function ticketResolverTool(ctx: HostContext): Promise<ResolverSurface> {
   } catch (error) {
     return {
       state: "list-failed",
-      reason: String((error as any)?.message ?? error),
+      reason: String(error instanceof Error ? error.message : error),
     };
   }
   if (!Array.isArray(tools)) return { state: "malformed-list" };

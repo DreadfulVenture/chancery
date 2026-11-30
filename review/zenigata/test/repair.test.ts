@@ -72,7 +72,7 @@ describe("repairTransposedEscapes", () => {
     // Unterminated string; the stray `\,` (not quote-adjacent) must not
     // tempt the repair into general escape normalization.
     const malformed = '{"body": "trailing\\, garbage';
-    expect(() => JSON.parse(malformed)).toThrow();
+    expect(() => JSON.parse(malformed)).toThrow(/Bad escaped character/);
     const repaired = repairTransposedEscapes(malformed);
     expect(repaired.changed).toBe(false);
     expect(repaired.text).toBe(malformed);
@@ -103,17 +103,15 @@ describe("extractJsonDetailed", () => {
       route: "brace-scan",
       repaired: true,
     });
-    if (result.ok) {
-      expect(result.value).toEqual(intendedValue());
-    }
+    const valueA = result.ok ? result.value : undefined;
+    expect(valueA).toEqual(intendedValue());
   });
 
   it("repairs the second transposed form as well", () => {
     const result = extractJsonDetailed(TRANSPOSED_B);
     expect(result).toMatchObject({ ok: true, repaired: true });
-    if (result.ok) {
-      expect(result.value).toEqual(intendedValue());
-    }
+    const valueB = result.ok ? result.value : undefined;
+    expect(valueB).toEqual(intendedValue());
     // Form B leaves a (deranged) span for the scan; both paths converge.
   });
 
@@ -132,17 +130,16 @@ describe("extractJsonDetailed", () => {
     const unquoted = '{ "verdict": REQUEST_CHANGES, "comments": [] }';
     const result = extractJsonDetailed(unquoted);
     expect(result.ok).toBe(false);
-    if (!result.ok && result.kind === "parse-error") {
-      expect(result.route).toBe("brace-scan");
-      expect(result.repaired).toBe(false);
-      // The carried message is JSON.parse's own refusal, not a summary.
-      expect(result.error).toContain("not valid JSON");
-      expect(parseRefusalLine(result)).toContain("not valid JSON");
-      expect(parseRefusalLine(result)).toContain("balanced-brace scan");
-      expect(parseRefusalLine(result)).not.toContain("received undefined");
-    } else {
-      expect.unreachable("expected a parse-error refusal");
-    }
+    const refusal = result.kind === "parse-error" ? result : null;
+    expect(refusal).not.toBeNull();
+    const { route, repaired, error } = refusal!;
+    expect(route).toBe("brace-scan");
+    expect(repaired).toBe(false);
+    // The carried message is JSON.parse's own refusal, not a summary.
+    expect(error).toContain("not valid JSON");
+    expect(parseRefusalLine(refusal!)).toContain("not valid JSON");
+    expect(parseRefusalLine(refusal!)).toContain("balanced-brace scan");
+    expect(parseRefusalLine(refusal!)).not.toContain("received undefined");
   });
 });
 

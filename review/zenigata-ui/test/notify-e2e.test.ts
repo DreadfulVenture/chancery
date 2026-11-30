@@ -90,18 +90,20 @@ const page = (runs: RunDraftsView[]): PageData => ({
 /** The /page window the stub serves; each test moves it directly. */
 let servedRuns: RunDraftsView[];
 
-const fetchPageFeed = vi.fn(async (input: unknown) => {
-  const url = String(input);
-  if (url === "/page") {
-    return new Response(JSON.stringify(page(servedRuns)), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  }
-  // /log/<session id>: this flow opens no log block, and a 404 is the
-  // not-found answer the app already treats as keep-the-block.
-  return new Response(null, { status: 404 });
-});
+const fetchPageFeed = vi.fn<(input: unknown) => Promise<Response>>(
+  async (input: unknown) => {
+    const url = String(input);
+    if (url === "/page") {
+      return new Response(JSON.stringify(page(servedRuns)), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    // /log/<session id>: this flow opens no log block, and a 404 is the
+    // not-found answer the app already treats as keep-the-block.
+    return new Response(null, { status: 404 });
+  },
+);
 
 /**
  * The real boot: import main.ts against the stubbed world, then let the

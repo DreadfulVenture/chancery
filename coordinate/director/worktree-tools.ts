@@ -33,6 +33,7 @@ import type {
   ToolDefinition,
   WorktreeRow,
 } from "./types.ts";
+import { asRow } from "./types.ts";
 import {
   WORKTREE_PREFIX,
   decodeWorktreeRow,
@@ -137,22 +138,23 @@ async function addNewBranch(
 // The add's validated input: an absolute path and branch, an optional
 // base ref, and the repo the git calls run in.
 function validatedAdd(
-  raw: any,
+  raw: unknown,
   here: string | undefined,
 ): { path: string; branch: string; base?: string; repo: string } {
-  const path = String(raw.path || "").trim();
+  const row = asRow(raw);
+  const path = String(row.path || "").trim();
   if (!path) throw new Error("worktree_add: path is required");
   if (!path.startsWith("/"))
     throw new Error(`worktree_add: path must be absolute, got "${path}"`);
-  const branch = String(raw.branch || "").trim();
+  const branch = String(row.branch || "").trim();
   if (!branch) throw new Error("worktree_add: branch is required");
   const base =
-    raw.base === undefined || raw.base === null
+    row.base === undefined || row.base === null
       ? undefined
-      : String(raw.base).trim();
+      : String(row.base).trim();
   if (base !== undefined && !base)
     throw new Error("worktree_add: base, when given, must be a ref or a sha");
-  const repo = String(raw.repo || "").trim() || here;
+  const repo = String(row.repo || "").trim() || here;
   if (!repo)
     throw new Error(
       "worktree_add: no repo to add to — pass repo, or run from a session with a directory",
@@ -192,7 +194,7 @@ function makeWorktreeAddTool(
 async function executeAdd(
   ctx: HostContext,
   debug: DebugLog,
-  raw: any,
+  raw: unknown,
   context: ToolContext | undefined,
 ): Promise<{ content: string; output: unknown }> {
   const owner = context?.sessionID;
@@ -324,8 +326,8 @@ function liveRefusal(
 }
 
 // The remove's validated input: an absolute path.
-function validatedRemove(raw: any): string {
-  const path = String(raw.path || "").trim();
+function validatedRemove(raw: unknown): string {
+  const path = String(asRow(raw).path || "").trim();
   if (!path) throw new Error("worktree_remove: path is required");
   if (!path.startsWith("/"))
     throw new Error(`worktree_remove: path must be absolute, got "${path}"`);
@@ -363,7 +365,7 @@ function makeWorktreeRemoveTool(
       const caller = context?.sessionID;
       if (!caller)
         throw new Error("worktree_remove: tool context carried no session id");
-      const path = validatedRemove(raw || {});
+      const path = validatedRemove(raw);
       const row = await trackedRow(ctx, path);
       const key = `${WORKTREE_PREFIX}${encodeURIComponent(path)}`;
       const steps: string[] = [];
@@ -486,9 +488,10 @@ async function liveFromTree(
   let dirty: boolean | null;
   try {
     dirty = (await gitRun(row.path, ["status", "--porcelain"])) !== "";
-  } catch (statusError: any) {
+  } catch (statusError) {
     dirty = null;
-    error = statusError.message;
+    error =
+      statusError instanceof Error ? statusError.message : String(statusError);
   }
   if (row.base) {
     const base = await baseChecks(row, tree, baseTips, error);
@@ -552,8 +555,8 @@ async function liveChecks(
       live.stale = checks.stale;
       error = checks.error;
     }
-  } catch (liveError: any) {
-    error = liveError.message;
+  } catch (liveError) {
+    error = liveError instanceof Error ? liveError.message : String(liveError);
   }
   return { ...live, ...(error ? { error } : {}) };
 }
@@ -665,7 +668,7 @@ function rowEntry(
 async function executeList(
   ctx: HostContext,
   debug: DebugLog,
-  raw: any,
+  raw: unknown,
   context: ToolContext | undefined,
 ): Promise<{ content: string; output: unknown }> {
   const caller = context?.sessionID;

@@ -2,9 +2,52 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // The hook payloads and host surface the plugin reads, shaped by what
-// each hook touches; the genuinely dynamic rows stay as any. The host's
-// own types are not importable from here.
-type MomentEvent = { kind: string; command?: unknown; tool?: string };
+// each hook touches. The host's own types are not importable from here,
+// so these rows are the client's declared seam: fields read as unknown
+// values, narrowed where a leg needs a concrete one.
+export type Row = { [key: string]: unknown };
+
+export const asRow = (value: unknown): Row =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Row)
+    : {};
+
+export const asString = (value: unknown): string =>
+  typeof value === "string" ? value : "";
+
+// The session hook payloads: prompt (read, and rewritten for the
+// coalesced delivery) and compaction (the note pushes into the hook's
+// system array).
+export type PromptHookEvent = { sessionID: string; prompt: { text: string } };
+export type CompactionHookEvent = {
+  sessionID: string;
+  system: Array<{ type: string; text: string }>;
+};
+
+// The tool hook payload: before reads and overwrites input fields, after
+// reads the call's status.
+export type ToolHookEvent = {
+  sessionID: string;
+  id: string;
+  tool: string;
+  input: Record<string, unknown>;
+  status?: string;
+};
+
+// The event pump's envelope: the session lifecycle events the capture
+// legs read.
+export type HostEvent = { type: string; data?: Record<string, unknown> };
+
+// The event a tool call maps to, or the hook sees no moment.
+export type MomentEvent = { kind: string; command?: unknown; tool?: string };
+
+// The daemon's tool-moment response: the hold leg reads held and error;
+// the deliveries array parks in the pending map for the after-hook.
+export type ToolMomentResponse = {
+  held?: boolean;
+  error?: string;
+  deliveries?: MomentDelivery[];
+};
 
 export type SessionOpenData = {
   project?: string;
@@ -43,12 +86,20 @@ export type CaptureRecord = {
 // raw settings object riding along for the optional keys.
 export type ConfigGetter = {
   (key: string, envVar: string): string;
-  settings: Record<string, any>;
+  settings: Record<string, unknown>;
 };
 
 interface HostSession {
-  get(input: { sessionID: string }): Promise<any>;
-  hook(name: string, callback: (event: any) => unknown): Promise<unknown>;
+  get(input: { sessionID: string }): Promise<unknown>;
+  hook(
+    name: "prompt",
+    callback: (event: PromptHookEvent) => unknown,
+  ): Promise<unknown>;
+  hook(
+    name: "compaction",
+    callback: (event: CompactionHookEvent) => unknown,
+  ): Promise<unknown>;
+  hook(name: string, callback: (event: unknown) => unknown): Promise<unknown>;
   synthetic(input: {
     sessionID: string;
     text: string;
@@ -68,10 +119,13 @@ export interface HostContext {
     ): Promise<unknown>;
   };
   tool: {
-    hook(name: string, callback: (event: any) => unknown): Promise<unknown>;
+    hook(
+      name: string,
+      callback: (event: ToolHookEvent) => unknown,
+    ): Promise<unknown>;
   };
   event: {
-    subscribe(input: { signal: AbortSignal }): AsyncIterable<any>;
+    subscribe(input: { signal: AbortSignal }): AsyncIterable<HostEvent>;
   };
 }
 
@@ -110,10 +164,13 @@ export function loadConfig(): ConfigGetter {
     parsed = null;
   }
   const settings =
-    parsed && typeof parsed === "object" ? (parsed as Record<string, any>) : {};
+    parsed && typeof parsed === "object"
+      ? (parsed as Record<string, unknown>)
+      : {};
   debugging =
-    (process.env.MEMORY_SPAN_LOG || settings.log_level || "").toLowerCase() ===
-    "debug";
+    String(
+      process.env.MEMORY_SPAN_LOG || settings.log_level || "",
+    ).toLowerCase() === "debug";
   // Throwing here costs the whole plugin, which is the intent: OpenCode
   // catches it and logs "failed to load plugin", where a fallback would
   // have produced a session that looks wired up and stores nothing.
@@ -124,7 +181,7 @@ export function loadConfig(): ConfigGetter {
         `[memory] no ${key}: set ${envVar}, or have the deployment write it to ${path}`,
       );
     }
-    return value as string;
+    return String(value);
   }) as ConfigGetter;
   // Optional keys have no throwing lookup; the raw object rides along.
   getter.settings = settings;

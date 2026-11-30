@@ -20,7 +20,7 @@ import {
   loadSkillDefinition,
   type AgentDefinition,
 } from "./guidance.ts";
-import type { HostContext } from "./types.ts";
+import type { AgentRow, HostContext } from "./types.ts";
 
 // The agent definition registration: the upsert is the host's contract —
 // update creates the agent from Info.default(id) when the id is missing,
@@ -31,10 +31,10 @@ import type { HostContext } from "./types.ts";
 function applyAgentDefinition(
   definition: AgentDefinition,
 ): (editor: {
-  update: (id: string, fn: (agent: any) => void) => void;
+  update: (id: string, fn: (agent: AgentRow) => void) => void;
 }) => void {
   return (editor) => {
-    editor.update("director", (agent: any) => {
+    editor.update("director", (agent: AgentRow) => {
       if (definition.description !== undefined)
         agent.description = definition.description;
       if (definition.mode !== undefined) agent.mode = definition.mode;
@@ -46,7 +46,7 @@ function applyAgentDefinition(
       // consumer's own agents.director rules load after configured
       // plugins and land after these, so the consumer wins per rule.
       agent.permissions.push(...definition.permissions);
-      if (definition.request && agent.request)
+      if (definition.request && agent.request?.body)
         Object.assign(agent.request.body, definition.request.body);
     });
   };
@@ -229,7 +229,7 @@ export async function registerPermissionReassert(
       reasserted = true;
       try {
         await ctx.agent.transform((editor) => {
-          editor.update("director", (agent: any) => {
+          editor.update("director", (agent: AgentRow) => {
             agent.permissions.push(...directorPermissions);
           });
         });

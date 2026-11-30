@@ -48,6 +48,7 @@
 
 import type { DebugLog } from "./debug.ts";
 import type { HostContext, HostEvent } from "./types.ts";
+import { asString } from "./types.ts";
 
 export const REMINDER = `<system-reminder>
 Director session: the lane is coordination. Slice the objective and hand each slice to a worker — dispatch (director_dispatch), steer (director_steer), verify the worker's claims yourself from the worktree and command output, ship under the standing grant, report. Edits in this session are for coordination bookkeeping only (manifests, worker-report reading, PR text); verification reads, gate runs, and the briefs you dispatch with are yours. Implementation edits are not, and neither is research — open-ended investigation to answer a question, design recon, archaeology — put the work in a worker's hands.
@@ -198,7 +199,7 @@ function registerPersistence(ctx: HostContext): AbortController | undefined {
     })) {
       const text = switchReminder(event);
       if (!text) continue;
-      const sessionID = event.data?.sessionID;
+      const sessionID = asString(event.data?.sessionID);
       if (!sessionID) continue;
       // Per-event isolation, the pump's rule: one session's failed
       // store must not end the loop — later switches would ride

@@ -7,8 +7,11 @@ import {
   TOOLS_WITH_SESSION,
   isMomentTool,
   type HostContext,
+  type PromptHookEvent,
+  type ToolHookEvent,
+  asString,
 } from "./memory-core.ts";
-import { createCore } from "./memory-capture.ts";
+import { createCore, type Core } from "./memory-capture.ts";
 import { formatSessionOpen } from "./memory-core.ts";
 
 const setup = async (ctx: HostContext): Promise<() => void> => {
@@ -53,8 +56,8 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
 // compliance ladder's turn leg.
 async function promptHook(
   ctx: HostContext,
-  core: any,
-  event: any,
+  core: Core,
+  event: PromptHookEvent,
 ): Promise<void> {
   // The text as this prompt arrived — the operator's words, or a
   // coordinator's brief, depending on the session. Capture and the
@@ -94,8 +97,8 @@ async function promptHook(
 // compliance pull report, and the tool-moment hold.
 async function toolBeforeHook(
   ctx: HostContext,
-  core: any,
-  event: any,
+  core: Core,
+  event: ToolHookEvent,
 ): Promise<void> {
   if (
     core.wantsCwd(event.tool) &&
@@ -148,8 +151,8 @@ async function toolBeforeHook(
 // must not leave its block to narrate the next tool's output.
 async function toolAfterHook(
   ctx: HostContext,
-  core: any,
-  event: any,
+  core: Core,
+  event: ToolHookEvent,
 ): Promise<void> {
   if (isMomentTool(event.tool)) {
     const moment = await core.toolMomentInfo(event.sessionID, event.id);
@@ -165,7 +168,7 @@ async function toolAfterHook(
 // The event pump: the session lifecycle's capture side. A throw inside
 // the loop is said and the pump keeps its subscription — one malformed
 // event never ends the mail.
-function startEventPump(ctx: HostContext, core: any): () => void {
+function startEventPump(ctx: HostContext, core: Core): () => void {
   const controller = new AbortController();
   void (async () => {
     try {
@@ -175,24 +178,27 @@ function startEventPump(ctx: HostContext, core: any): () => void {
         const data = event.data || {};
         switch (event.type) {
           case "session.created":
-            core.sessionCreated(data.sessionID, data.parentID);
+            core.sessionCreated(
+              asString(data.sessionID),
+              asString(data.parentID) || undefined,
+            );
             break;
           // The replayable boundary for one assistant text block; the
           // streaming deltas beside it are live-only fragments.
           case "session.text.ended":
-            core.assistantText(data.sessionID, data.text);
+            core.assistantText(asString(data.sessionID), asString(data.text));
             break;
           // The end of a turn is the end of its execution, however it ended.
           case "session.execution.succeeded":
           case "session.execution.failed":
           case "session.execution.interrupted":
-            core.sessionIdle(data.sessionID);
+            core.sessionIdle(asString(data.sessionID));
             break;
           case "session.compacted":
-            core.sessionCompacted(data.sessionID);
+            core.sessionCompacted(asString(data.sessionID));
             break;
           case "session.deleted":
-            core.sessionDeleted(data.sessionID);
+            core.sessionDeleted(asString(data.sessionID));
             break;
         }
       }

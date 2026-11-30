@@ -108,7 +108,9 @@ describe("opencode session driver over the wire", () => {
     fakes.push(fake);
     const { driver } = await harnessDriver(fake);
     const sessionId = await driver.createSession("/work/tree", "reviewer");
-    await expect(driver.prompt(sessionId, "review this")).rejects.toThrow();
+    await expect(driver.prompt(sessionId, "review this")).rejects.toThrow(
+      /500/,
+    );
     expect(fake.interrupted).toBe(1);
   });
 

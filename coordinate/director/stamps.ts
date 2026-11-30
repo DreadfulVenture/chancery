@@ -1,6 +1,8 @@
 // The coordinator and origin stamps: the metadata keys one session's
 // dispatch leaves on a worker session, and the records built from them.
 
+import { asRow, type Row } from "./types.ts";
+
 export const STAMP = "chancery";
 export const DIRECTOR_STAMP = "coordinatedBy";
 // The origin declaration (ADR 20261124-session-origin-signal): every
@@ -37,8 +39,15 @@ export const UNATTENDED_POLICY: Array<{
   effect: string;
 }> = [{ action: "*", resource: "*", effect: "allow" }];
 
-export const stampOf = (metadata: any): string | null =>
-  metadata?.[STAMP]?.[DIRECTOR_STAMP] || null;
+export const stampOf = (metadata: unknown): string | null => {
+  const value = asRow(asRow(metadata)[STAMP])[DIRECTOR_STAMP];
+  return typeof value === "string" && value ? value : null;
+};
+
+// The stamp row under the metadata key, as the fields the module reads
+// (the coordinator's id, the slice title, the model pin text).
+export const stampRowOf = (metadata: unknown): Row =>
+  asRow(asRow(metadata)[STAMP]);
 
 // Exported for the plugin family that reuses this mail leg
 // (mail-watcher, PRJ-244): one envelope definition, never a fork. The

@@ -27,7 +27,7 @@ import { realpathSync } from "node:fs";
 
 import { epoch, stateOf } from "./session-state.ts";
 import { LIVE_SESSION_PAGE_CAP } from "./scan.ts";
-import type { HostContext, WorktreeRow } from "./types.ts";
+import type { HostContext, SessionRow, WorktreeRow } from "./types.ts";
 
 // PRJ-444 helpers: the module runs `git worktree` itself (node:child_process
 // execFile, no shell — every argument is passed verbatim), and refusal texts
@@ -189,9 +189,9 @@ export async function validateDispatchBase(
   let state: { head: string; branch: string | null; dirty: boolean };
   try {
     state = await worktreeState(directory);
-  } catch (error: any) {
+  } catch (error) {
     throw new Error(
-      `director_dispatch: cannot validate the worktree at ${directory} against base ${base}: ${error.message}`,
+      `director_dispatch: cannot validate the worktree at ${directory} against base ${base}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   if (!state.branch)
@@ -205,9 +205,9 @@ export async function validateDispatchBase(
       "--verify",
       `${base}^{commit}`,
     ]);
-  } catch (error: any) {
+  } catch (error: unknown) {
     throw new Error(
-      `director_dispatch: base ${base} does not resolve in ${directory}: ${error.message}`,
+      `director_dispatch: base ${base} does not resolve in ${directory}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   if (state.head !== baseCommit)
@@ -242,7 +242,7 @@ export async function liveSessionsIn(
   return { sessions: await liveByTracked(ctx, row), mode: "tracked" };
 }
 
-const blocking = (info: any): boolean =>
+const blocking = (info: SessionRow | undefined): boolean =>
   stateOf(info) === "busy" || epoch(info?.time?.idle) === undefined;
 
 // The page walk: to exhaustion (PRJ-472) — the cap bounds the loop, it
@@ -287,7 +287,7 @@ async function liveByList(
 // sighting later is still refused, and a live session the host listed
 // twice renders once in the refusal.
 function collectBlocking(
-  pageRows: any[],
+  pageRows: SessionRow[],
   directory: string,
   found: Array<{
     sessionID: string;
@@ -322,7 +322,7 @@ async function liveByTracked(
     lastTurnEnd: number | null;
   }> = [];
   for (const sessionID of [row?.session].filter(Boolean) as string[]) {
-    let info: any;
+    let info: SessionRow | undefined;
     try {
       info = await ctx.session.get({ sessionID });
     } catch {

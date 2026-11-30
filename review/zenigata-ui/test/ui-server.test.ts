@@ -15,8 +15,8 @@ import type { Logger } from "pino";
 
 /** A silent logger seam: the tests record nothing. */
 const loggerStub = {
-  info: vi.fn(),
-  error: vi.fn(),
+  info: vi.fn<(...args: unknown[]) => void>(),
+  error: vi.fn<(...args: unknown[]) => void>(),
 } as unknown as Logger;
 
 const servers: Server[] = [];

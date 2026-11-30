@@ -50,7 +50,7 @@ interface ToolDefinition {
   input: unknown;
   output?: unknown;
   execute: (
-    input: any,
+    input: unknown,
     context?: ToolContext,
   ) => Promise<{ content: string; output: unknown }>;
 }

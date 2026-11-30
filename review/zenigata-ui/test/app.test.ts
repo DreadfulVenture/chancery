@@ -90,8 +90,10 @@ const app = (
   new StatusPageApp(
     container,
     {
-      fetchPage: vi.fn().mockResolvedValue(page()),
-      fetchLog: vi.fn().mockResolvedValue(null),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page()),
+      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
       notifier: new FinishNotifier(noopStore(), silentSink()),
       ...env,
     },
@@ -112,7 +114,7 @@ describe("the poll loop", () => {
     };
     const notifier = new FinishNotifier(noopStore(), sink);
     const env: PageEnvironment = {
-      fetchPage: vi.fn().mockResolvedValue(
+      fetchPage: vi.fn<PageEnvironment["fetchPage"]>().mockResolvedValue(
         page({
           runs: [
             {
@@ -127,7 +129,7 @@ describe("the poll loop", () => {
           ],
         }),
       ),
-      fetchLog: vi.fn().mockResolvedValue(null),
+      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
       notifier,
     };
     const a = app(container, env);
@@ -145,12 +147,12 @@ describe("the poll loop", () => {
     document.body.appendChild(container);
     let fail = true;
     const env: PageEnvironment = {
-      fetchPage: vi.fn(() =>
+      fetchPage: vi.fn<PageEnvironment["fetchPage"]>(() =>
         fail
           ? Promise.reject(new Error("the intake is unreachable"))
           : Promise.resolve(page()),
       ),
-      fetchLog: vi.fn().mockResolvedValue(null),
+      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
       notifier: new FinishNotifier(noopStore(), silentSink()),
     };
     const a = app(container, env);
@@ -165,7 +167,9 @@ describe("the poll loop", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const a = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page({ sessions: [liveSession()] })),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page({ sessions: [liveSession()] })),
     });
     await a.poll();
     const block = container.querySelector("details[data-log-session]")!;
@@ -185,7 +189,9 @@ describe("the poll loop", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const a = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page({ sessions: [liveSession()] })),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page({ sessions: [liveSession()] })),
     });
     await a.poll();
     // The keyed block's body is the app's render() product — laid down
@@ -219,7 +225,9 @@ describe("the poll loop", () => {
       },
     };
     const a = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page()),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page()),
       notifier: new FinishNotifier(noopStore(), sink),
     });
     await a.poll();
@@ -242,7 +250,9 @@ describe("the live log's refresh (PRJ-547)", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const a = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page({ sessions: [liveSession()] })),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page({ sessions: [liveSession()] })),
       ...env,
     });
     await a.poll();
@@ -254,7 +264,7 @@ describe("the live log's refresh (PRJ-547)", () => {
   it("an open block fetches its view on the poll cadence and swaps the body in place", async () => {
     const { container, block } = await bootedWithOpenBlock();
     const env = {
-      fetchLog: vi.fn().mockResolvedValue({
+      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
         state: "found",
         text: "old turns\n\nnew turn",
         truncated: false,
@@ -262,7 +272,9 @@ describe("the live log's refresh (PRJ-547)", () => {
     };
     // Rebuild with the fetching env: the boot poll already rendered.
     const b = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page({ sessions: [liveSession()] })),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page({ sessions: [liveSession()] })),
       fetchLog: env.fetchLog,
     });
     await b.poll();
@@ -276,8 +288,10 @@ describe("the live log's refresh (PRJ-547)", () => {
   it("a not-found answer (settled or swept session) keeps the block as it is", async () => {
     const { container, block } = await bootedWithOpenBlock();
     const b = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page({ sessions: [liveSession()] })),
-      fetchLog: vi.fn().mockResolvedValue(null),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page({ sessions: [liveSession()] })),
+      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
     });
     await b.poll();
     expect(block.querySelector(".log-body")?.textContent).toContain(
@@ -302,7 +316,9 @@ describe("the live log's refresh (PRJ-547)", () => {
         }),
       );
     const b = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page({ sessions: [liveSession()] })),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page({ sessions: [liveSession()] })),
       fetchLog,
     });
     // Two overlapping polls: the first fetch hangs; the second answers
@@ -365,9 +381,9 @@ describe("the live log's refresh (PRJ-547)", () => {
     try {
       const b = app(container, {
         fetchPage: vi
-          .fn()
+          .fn<PageEnvironment["fetchPage"]>()
           .mockResolvedValue(page({ sessions: [liveSession()] })),
-        fetchLog: vi.fn().mockResolvedValue({
+        fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
           state: "found",
           text: "old turns\n\nnewer turn",
           truncated: false,
@@ -399,9 +415,9 @@ describe("the live log's refresh (PRJ-547)", () => {
     try {
       const b = app(container, {
         fetchPage: vi
-          .fn()
+          .fn<PageEnvironment["fetchPage"]>()
           .mockResolvedValue(page({ sessions: [liveSession()] })),
-        fetchLog: vi.fn().mockResolvedValue({
+        fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
           state: "found",
           text: "turn one",
           truncated: false,
@@ -437,13 +453,15 @@ describe("the live log's refresh (PRJ-547)", () => {
   it("a collapsed block stays as rendered", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
-    const fetchLog = vi.fn().mockResolvedValue({
+    const fetchLog = vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
       state: "found",
       text: "fresh",
       truncated: false,
     });
     const a = app(container, {
-      fetchPage: vi.fn().mockResolvedValue(page({ sessions: [liveSession()] })),
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValue(page({ sessions: [liveSession()] })),
       fetchLog,
     });
     await a.poll();

@@ -2,6 +2,8 @@
 // surfaces share: the busy/idle state, the model ref's render, and the
 // epoch comparison they stand on.
 
+import { asRow } from "./types.ts";
+
 // Epoch-millis comparison for time.busy versus time.idle: "busy" means the
 // most recent execution started after the previous one ended. The wire
 // shape is epoch millis; the strings branch keeps a datetime-formatted row
@@ -31,12 +33,11 @@ export function stateOf(info: unknown): "busy" | "idle" {
 // The dispatch stamp's pin and a host-reported model ref render as the
 // "providerID/modelID" string the dispatch tool takes — variant appended
 // only when present.
-export function modelText(model: any): string | null {
-  if (!model || typeof model !== "object") return null;
-  const providerID =
-    typeof model.providerID === "string" ? model.providerID : "";
-  const id = typeof model.id === "string" ? model.id : "";
+export function modelText(model: unknown): string | null {
+  const ref = asRow(model);
+  const providerID = typeof ref.providerID === "string" ? ref.providerID : "";
+  const id = typeof ref.id === "string" ? ref.id : "";
   if (!providerID || !id) return null;
-  const variant = typeof model.variant === "string" ? model.variant : "";
+  const variant = typeof ref.variant === "string" ? ref.variant : "";
   return `${providerID}/${id}${variant ? `#${variant}` : ""}`;
 }

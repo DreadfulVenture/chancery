@@ -53,6 +53,7 @@ import type {
   ToolContext,
   ToolDefinition,
 } from "./types.ts";
+import { asRow } from "./types.ts";
 
 export const MANIFEST_PREFIX = "manifest/";
 export const MANIFEST_KEY_MAX = 200;
@@ -122,12 +123,13 @@ export function composeManifest(rows: ManifestRow[]): {
 // The write's input, validated: a single-line key within the cap, a
 // single-line fact within the cap, and an optional supersedes row id.
 // Every refusal names the field and the why.
-function validatedWrite(raw: any): {
+function validatedWrite(raw: unknown): {
   key: string;
   fact: string;
   supersedes?: string;
 } {
-  const key = String(raw.key ?? "").trim();
+  const row = asRow(raw);
+  const key = String(row.key ?? "").trim();
   if (!key) throw new Error("manifest_write: key is required");
   if (/\r|\n/.test(key))
     throw new Error(
@@ -137,7 +139,7 @@ function validatedWrite(raw: any): {
     throw new Error(
       `manifest_write: key is ${key.length} characters, over the ${MANIFEST_KEY_MAX} cap — use a short stable label`,
     );
-  const fact = String(raw.fact ?? "").trim();
+  const fact = String(row.fact ?? "").trim();
   if (!fact) throw new Error("manifest_write: fact is required");
   if (/\r|\n/.test(fact))
     throw new Error(
@@ -148,9 +150,9 @@ function validatedWrite(raw: any): {
       `manifest_write: fact is ${fact.length} characters, over the ${MANIFEST_FACT_MAX} cap — a fact is one sentence`,
     );
   const supersedes =
-    raw.supersedes === undefined || raw.supersedes === null
+    row.supersedes === undefined || row.supersedes === null
       ? undefined
-      : String(raw.supersedes).trim();
+      : String(row.supersedes).trim();
   return { key, fact, supersedes };
 }
 
@@ -209,7 +211,7 @@ function makeManifestWriteTool(
       const owner = context?.sessionID;
       if (!owner)
         throw new Error("manifest_write: tool context carried no session id");
-      const input = raw || {};
+      const input = asRow(raw);
       const { key, fact, supersedes } = validatedWrite(input);
       if (supersedes !== undefined) {
         if (!supersedes)
@@ -377,9 +379,10 @@ const manifestDropSchema = {
 
 // The drop's target, validated: exactly one of key or id, non-empty
 // when given.
-function dropTarget(raw: any): { key?: string; id?: string } {
-  const key = raw.key === undefined ? undefined : String(raw.key).trim();
-  const id = raw.id === undefined ? undefined : String(raw.id).trim();
+function dropTarget(raw: unknown): { key?: string; id?: string } {
+  const row = asRow(raw);
+  const key = row.key === undefined ? undefined : String(row.key).trim();
+  const id = row.id === undefined ? undefined : String(row.id).trim();
   if ((key === undefined) === (id === undefined))
     throw new Error("manifest_drop: give exactly one of key or id");
   if (key !== undefined && !key)
@@ -402,7 +405,7 @@ function makeManifestDropTool(
       const owner = context?.sessionID;
       if (!owner)
         throw new Error("manifest_drop: tool context carried no session id");
-      const { key, id } = dropTarget(raw || {});
+      const { key, id } = dropTarget(raw);
       // One owner's prefix scan is exactly one namespace: rows under other
       // sessions' prefixes are never seen, let alone removed.
       const matches = await dropMatches(ctx, owner, key, id);
