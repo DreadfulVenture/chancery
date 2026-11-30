@@ -1587,7 +1587,9 @@ class ToolMomentTests(DaemonStateTest):
     def test_a_fired_rule_grades_by_its_tr_id(self):
         """PRJ-321: the fired delivery carries the tr_ content-hash id and
         nothing else, so a grade filed in the same turn has to take that
-        id. The numeric path (situational rules) is untouched."""
+        id. The grade keys feedback_log.tool_rule_id — the binding's
+        stable key, not the rule's row. The numeric path (situational
+        rules) is untouched."""
         rule_id = self._enroll_via_add()
         delivery = self._moment("git push", "c1")["deliveries"][0]
         self.assertEqual(delivery["rule_id"], rule_id)
@@ -1599,17 +1601,17 @@ class ToolMomentTests(DaemonStateTest):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["rule_kind"], "tool")
         (row,) = self.store.conn.execute(
-            """SELECT f.signal FROM feedback_log f
-                 JOIN tool_rules r ON r.rowid = f.rule_id
+            """SELECT f.signal, f.rule_id FROM feedback_log f
+                 JOIN tool_rules r ON r.id = f.tool_rule_id
                 WHERE f.rule_kind = 'tool' AND r.id = ?""",
             (rule_id,),
         ).fetchall()
         self.assertEqual(row["signal"], "confirm")
+        self.assertEqual(row["rule_id"], 0)
 
     def test_a_tool_rule_grade_stays_local(self):
-        """A tool rule's identity is the tr_ hash and its rowid is
-        machine-local, so the grade never ships as a feedback record — on
-        another machine the same integer keys a different row."""
+        """A tool rule's grade keys its tr_ hash locally and the wire's
+        feedback records refuse a tool kind, so the grade never ships."""
         rule_id = self._enroll_via_add()
         self._moment("git push", "c1")
         self.state.call_tool(

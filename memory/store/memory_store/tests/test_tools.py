@@ -809,6 +809,42 @@ class SituationalTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "requires the separate polarity argument"):
             self.tools.rule_feedback(rule_id=rule["rule_id"], signal="soft", polarity="neutral")
 
+    def test_tool_grade_survives_a_rowid_reuse(self):
+        """PRJ-578: tool_rule_remove frees the rule's row and SQLite
+        reissues the number to the next tool_rule_add. Grades key the tr_
+        content hash, so the replacement inherits nothing."""
+        tool = {
+            "kind": "command",
+            "key": ["git", "push"],
+            "created_by": "tester",
+            "created_at": "2026-11-28T00:00:00Z",
+        }
+        rule_a = {
+            "note": "A",
+            "scope": "global",
+            "created_by": "tester",
+            "created_at": "2026-11-28T00:00:00Z",
+        }
+        self.tools.store.bind_tool(tool, rule_a)
+        tr_a = self.tools.store.tool_bindings()[0]["rule_id"]
+        rowid_a = self.tools.store.conn.execute(
+            "SELECT rowid AS r FROM tool_rules WHERE id = ?", (tr_a,)
+        ).fetchone()["r"]
+        self.tools.rule_feedback(rule_id=tr_a, signal="confirm")
+        # A removed, a different rule B enrolled: B takes A's freed row.
+        self.tools.store.forget("tool_rules", tr_a)
+        self.tools.store.bind_tool(tool, dict(rule_a, note="B"))
+        tr_b = self.tools.store.tool_bindings()[0]["rule_id"]
+        rowid_b = self.tools.store.conn.execute(
+            "SELECT rowid AS r FROM tool_rules WHERE id = ?", (tr_b,)
+        ).fetchone()["r"]
+        self.assertEqual(rowid_b, rowid_a)
+        graded = self.tools.store.conn.execute(
+            "SELECT rule_id, tool_rule_id FROM feedback_log"
+        ).fetchall()
+        self.assertEqual([row["tool_rule_id"] for row in graded], [tr_a])
+        self.assertEqual([row["rule_id"] for row in graded], [0])
+
     def test_reinforce_floor(self):
         rule = self.tools.persona_codify(statement="s")
         self.tools.persona_reinforce(rule_id=rule["id"])

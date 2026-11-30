@@ -478,6 +478,10 @@ _MIGRATIONS = [
     "ALTER TABLE persona_rules ADD COLUMN topic TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE feedback_log ADD COLUMN grounds TEXT",
     "ALTER TABLE feedback_log ADD COLUMN record_id TEXT",
+    # Tool-rule grades key the binding's stable tr_ id (tool_rules.id). The
+    # rowid would be reissued to the next tool_rule_add once tool_rule_remove
+    # frees it, and the old rule's grades would follow its replacement.
+    "ALTER TABLE feedback_log ADD COLUMN tool_rule_id TEXT",
     "ALTER TABLE working_memory ADD COLUMN repo TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE working_memory ADD COLUMN origin TEXT NOT NULL DEFAULT 'capture'",
     "ALTER TABLE working_memory ADD COLUMN app TEXT NOT NULL DEFAULT 'opencode'",
@@ -1221,6 +1225,11 @@ class Store:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_feedback_record_id "
                 "ON feedback_log(record_id) WHERE record_id IS NOT NULL"
             )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_feedback_tool_rule "
+                "ON feedback_log(tool_rule_id) WHERE tool_rule_id IS NOT NULL"
+            )
+            self._migrate_tool_feedback_rowids()
             # After the ADD COLUMN migrations: origin is a migration-added
             # column on working_memory, and SCHEMA executes before them —
             # a legacy table would hit a missing column otherwise. Serving
@@ -1255,6 +1264,30 @@ class Store:
         self.conn.execute("INSERT INTO fts_working(fts_working) VALUES('rebuild')")
         self.conn.execute("INSERT INTO fts_episodes(fts_episodes) VALUES('rebuild')")
         self._meta_set("fts_rebuilt", "1")
+
+    def _migrate_tool_feedback_rowids(self) -> None:
+        """One-shot: tool grades keyed to the rowid resolve through the
+        rowid → tool_rules.id join. The join refuses a rule minted after
+        the grade was filed — a rule that did not yet exist cannot be the
+        rule the grade graded — so a rowid reused by a replacement stays
+        NULL instead of silently attaching the old rule's grade to its
+        successor. A row whose rule is gone also stays NULL: its mapping
+        died with the rule. Nothing is ever dropped, and the scan is
+        flagged off after the first pass (later rows all arrive keyed to
+        the tr_ id; a late rowid-keyed row is malformed and stays
+        unconverted)."""
+        if self._meta_get("tool_feedback_rekeyed") == "1":
+            return
+        cursor = self.conn.execute(
+            """UPDATE feedback_log
+                  SET tool_rule_id = (SELECT r.id
+                                        FROM tool_rules r
+                                       WHERE r.rowid = feedback_log.rule_id
+                                         AND r.created_at <= feedback_log.created_at)
+                WHERE rule_kind = 'tool' AND tool_rule_id IS NULL AND rule_id > 0"""
+        )
+        self._meta_set("tool_feedback_rekeyed", "1")
+        print(f"tool feedback rekey: resolved {cursor.rowcount} grade row(s)", flush=True)
 
     def _ensure_vec_tables(self) -> None:
         """Create the vec0 tables at the configured model's dimension, and
@@ -2285,15 +2318,15 @@ class Store:
 
     def tool_rule(self, rule_id: str) -> dict | None:
         """One enrollment joined by binding id, or None. The promote/copy
-        commands' source fetch: the joined tool row rides along because
-        re-emitting the pair (never the rule alone) is the wire's shape.
-        `rowid` is selected for the feedback path — rule_feedback resolves
-        a tr_ id to the row the feedback log's integer rule_id references
-        (a machine-local key: tool rule grades stay local, never synced)."""
+        commands' source fetch and rule_feedback's grade target: the
+        joined tool row rides along because re-emitting the pair (never
+        the rule alone) is the wire's shape, and rule_feedback keys
+        grades to the binding's stable tr_ id (the feedback log's
+        tool_rule_id column; tool grades stay local, never synced)."""
         row = self.conn.execute(
             """SELECT t.id AS tool_id, t.kind, t.key, t.created_by AS tool_created_by,
                       t.created_at AS tool_created_at,
-                      r.id AS rule_id, r.rowid AS rowid, r.guidance_id, r.note,
+                      r.id AS rule_id, r.guidance_id, r.note,
                       r.scope, r.project, r.conversation_id, r.created_by, r.created_at
                  FROM tool_rules r JOIN tools t ON t.id = r.tool_id
                 WHERE r.id = ?""",
@@ -2830,6 +2863,7 @@ class Store:
         grounds: str | None = None,
         polarity: str | None = None,
         record_id: str | None = None,
+        tool_rule_id: str | None = None,
     ) -> None:
         """Feedback is accumulative by construction (ADR record-log-sync):
         increments append to the log; confidence is derived, never stored.
@@ -2846,17 +2880,41 @@ class Store:
         again — pass the wire record_id at both sites and the echo is a
         no-op (the partial UNIQUE index absorbs it; the counter moves only
         when the row actually inserted). Applies without a record_id are
-        not deduped (legacy paths, tests)."""
+        not deduped (legacy paths, tests).
+
+        `rule_id` keys the integer-id families (situational, persona —
+        both own an AUTOINCREMENT id). A tool rule has no integer id: its
+        identity is the tr_ content hash, so a tool-kind grade carries it
+        in `tool_rule_id` and files with rule_id 0 — keyed to the rowid,
+        the grade would follow the rule's row whenever tool_rule_remove
+        frees the number and the next tool_rule_add takes it."""
         if signal == "apply" and rule_kind == "persona":
             canonical = "apply"
         else:
             canonical = normalize_signal(signal, polarity or "")
+        if rule_kind == "tool":
+            if not tool_rule_id:
+                raise ValueError(
+                    "tool-kind feedback must carry tool_rule_id (the binding's tr_ id)"
+                )
+        elif tool_rule_id is not None:
+            raise ValueError(f"tool_rule_id applies to tool-kind feedback only, not {rule_kind!r}")
         with self._lock, self.conn:
             cursor = self.conn.execute(
                 """INSERT OR IGNORE INTO feedback_log (rule_id, rule_kind, signal, delta,
-                                                      origin_machine, grounds, record_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (rule_id, rule_kind, canonical, delta, origin_machine, grounds, record_id),
+                                                      origin_machine, grounds, record_id,
+                                                      tool_rule_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    0 if rule_kind == "tool" else rule_id,
+                    rule_kind,
+                    canonical,
+                    delta,
+                    origin_machine,
+                    grounds,
+                    record_id,
+                    tool_rule_id,
+                ),
             )
             if record_id is not None and cursor.rowcount == 0:
                 return  # already applied from this exact record

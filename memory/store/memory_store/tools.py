@@ -1150,9 +1150,10 @@ class Tools:
         `rule_id` accepts either id an agent can be holding: the numeric
         id of a situational rule, or the tr_ content-hash id of a tool
         rule, which is the only id its fired delivery and lookups render
-        (PRJ-321). A tool rule's grade files against its row locally —
-        tool rules have no confidence counters and their rowids do not
-        replicate, so the grade never rides the wire."""
+        (PRJ-321). A tool rule's grade keys its stable tr_ id locally
+        (feedback_log.tool_rule_id) and never rides the wire — tool rules
+        have no confidence counters, and the wire's feedback records
+        refuse a tool kind (validate_record)."""
         # `id` is the key every agent-facing surface renders (fired-rule
         # injections, rule_list output); the schema name is `rule_id`.
         # Accepting the rendered key at this boundary keeps both correct
@@ -1177,13 +1178,14 @@ class Tools:
             if rule is None:
                 raise ToolError(f"no tool rule {text!r}")
             self.store.apply_feedback(
-                rule["rowid"],
+                0,
                 "tool",
                 canonical,
                 effective,
                 self.machine_id,
                 grounds=grounds,
                 record_id=record_id,
+                tool_rule_id=rule["rule_id"],
             )
             return {
                 "status": "ok",

@@ -1218,6 +1218,35 @@ class FeedbackTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((row["confirm_count"], row["disconfirm_count"]), (0.0, 0.0))
 
+    def test_tool_feedback_keys_the_stable_tr_id(self):
+        """PRJ-578: a tool rule's grade keys tool_rules.id — the tr_
+        content hash — and carries no integer key. tool_rule_remove frees
+        the rule's row for the next tool_rule_add; keying the hash keeps
+        a removed rule's grades from following its replacement."""
+        tool = {
+            "kind": "command",
+            "key": ["git", "push"],
+            "created_by": "tester",
+            "created_at": "2026-11-28T00:00:00Z",
+        }
+        rule_a = {
+            "note": "A",
+            "scope": "global",
+            "created_by": "tester",
+            "created_at": "2026-11-28T00:00:00Z",
+        }
+        self.store.bind_tool(tool, rule_a)
+        tr_a = self.store.tool_bindings()[0]["rule_id"]
+        self.store.apply_feedback(0, "tool", "confirm", 1.0, "machine", tool_rule_id=tr_a)
+        row = self.store.conn.execute("SELECT rule_id, tool_rule_id FROM feedback_log").fetchone()
+        self.assertEqual((row["rule_id"], row["tool_rule_id"]), (0, tr_a))
+        with self.assertRaises(ValueError):
+            self.store.apply_feedback(0, "tool", "confirm", 1.0, "machine")
+        with self.assertRaises(ValueError):
+            self.store.apply_feedback(
+                5, "situational", "confirm", 1.0, "machine", tool_rule_id="tr_x"
+            )
+
 
 class NormalizeSignalTests(unittest.TestCase):
     def test_canonical_signals_pass_through_without_a_polarity(self):
@@ -1551,6 +1580,7 @@ class MigrationTests(unittest.TestCase):
                 row["name"] for row in store.conn.execute("PRAGMA table_info(feedback_log)")
             }
             self.assertIn("grounds", feedback_columns)
+            self.assertIn("tool_rule_id", feedback_columns)
             # And the migrated column is usable end to end:
             store.apply_feedback(1, "situational", "confirm", 1.0, "t", grounds="g")
             row = store.conn.execute(
@@ -1559,6 +1589,94 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(row["grounds"], "g")
         finally:
             store.close()
+
+    def test_the_rowid_backfill_resolves_tool_grades_and_never_drops(self):
+        """PRJ-578: grades filed before the stable key existed carry the
+        rule's row in rule_id. The one-shot backfill resolves each through
+        the rowid → tool_rules.id join, never drops a row, and refuses a
+        rule minted after the grade — a rule that did not yet exist cannot
+        be the rule the grade graded, so a rowid reused by a replacement
+        stays unconverted."""
+        tmp = Path(tempfile.mkdtemp())
+        db_path = tmp / "backfill.db"
+        store = Store(db_path)
+        tool = {
+            "kind": "command",
+            "key": ["git", "push"],
+            "created_by": "tester",
+            "created_at": "2026-11-28T00:00:00Z",
+        }
+        rule_a = {
+            "note": "A",
+            "scope": "global",
+            "created_by": "tester",
+            "created_at": "2026-11-28T00:00:00Z",
+        }
+        rule_late = {
+            "note": "late",
+            "scope": "global",
+            "created_by": "tester",
+            "created_at": "2099-01-01T00:00:00Z",
+        }
+        store.bind_tool(tool, rule_a)
+        store.bind_tool(tool, rule_late)
+        enrolled = store.conn.execute(
+            "SELECT id, rowid AS r FROM tool_rules ORDER BY rowid"
+        ).fetchall()
+        tr_a, rowid_a = enrolled[0]["id"], enrolled[0]["r"]
+        _, rowid_late = enrolled[1]["id"], enrolled[1]["r"]
+        store.close()
+        # Hand-filed pre-fix rows on the closed db: one resolves to its
+        # live rule, one points at a rule minted after the grade was
+        # filed, one at no rule at all. The rekey flag goes too — a real
+        # legacy db never carried it, which is what makes the upgrade
+        # pass run at all.
+        raw = sqlite3.connect(db_path)
+        raw.executemany(
+            "INSERT INTO feedback_log (rule_id, rule_kind, signal, created_at) "
+            "VALUES (?, 'tool', ?, ?)",
+            [
+                (rowid_a, "confirm", "2026-11-28T00:01:00Z"),
+                (rowid_late, "refute", "2026-11-28T00:01:00Z"),
+                (424242, "refute", "2026-11-28T00:01:00Z"),
+            ],
+        )
+        raw.execute("DELETE FROM store_meta WHERE key = 'tool_feedback_rekeyed'")
+        raw.commit()
+        raw.close()
+        reopened = Store(db_path)
+        try:
+            keyed = reopened.conn.execute(
+                "SELECT rule_id, tool_rule_id FROM feedback_log ORDER BY id"
+            ).fetchall()
+            self.assertEqual(len(keyed), 3)  # nothing dropped
+            self.assertEqual(keyed[0]["tool_rule_id"], tr_a)
+            self.assertIsNone(keyed[1]["tool_rule_id"])  # refused: rule minted later
+            self.assertIsNone(keyed[2]["tool_rule_id"])  # no rule under the rowid
+            self.assertEqual(reopened._meta_get("tool_feedback_rekeyed"), "1")
+        finally:
+            reopened.close()
+        # One-shot: a rowid-keyed row arriving after the flag stays
+        # unconverted — post-fix rows all key the tr_ id, so a late
+        # rowid-keyed row is malformed.
+        reopened = Store(db_path)
+        reopened.conn.execute(
+            "INSERT INTO feedback_log (rule_id, rule_kind, signal, created_at) "
+            "VALUES (?, 'tool', 'confirm', '2026-11-28T00:02:00Z')",
+            (rowid_a,),
+        )
+        reopened.conn.commit()
+        reopened.close()
+        final = Store(db_path)
+        try:
+            late = final.conn.execute(
+                "SELECT tool_rule_id FROM feedback_log WHERE rule_id = ? "
+                "AND created_at = '2026-11-28T00:02:00Z'",
+                (rowid_a,),
+            ).fetchone()
+            self.assertIsNone(late["tool_rule_id"])
+        finally:
+            final.close()
 
     def test_proposed_floor_rules_activate_on_open(self):
         tmp = Path(tempfile.mkdtemp())

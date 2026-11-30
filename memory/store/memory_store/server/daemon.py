@@ -500,13 +500,13 @@ class RecordEmittingTools(Tools):
         record_id = f"{self.machine_id}-{time.time_ns():x}"
         raw = rule_id or kwargs.pop("id", 0)
         if isinstance(raw, str) and raw.strip().startswith("tr_"):
-            # A fired tool rule arrives as its tr_ content-hash id. The
-            # grade stays local: a feedback record's rule_id is an integer
-            # bound to ids that replicate (situational rules ride their
-            # rule records, so their ids converge fleet-wide), while a
-            # tool rule's identity is the tr_ hash and its rowid is
-            # machine-local — a synced grade would key to a different
-            # rule on every receiving machine.
+            # A fired tool rule arrives as its tr_ content-hash id. Its
+            # grade stays local, keyed to that hash (feedback_log
+            # .tool_rule_id): the wire's feedback records are for
+            # replicated ids (situational rules ride their rule records,
+            # validate_record refuses a tool kind), so there is no tool
+            # feedback record to ship and this branch returns before the
+            # emit below.
             return super().rule_feedback(
                 rule_id=raw.strip(),
                 signal=signal,
