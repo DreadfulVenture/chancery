@@ -1,9 +1,7 @@
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
+import { serve, type HttpBindings } from "@hono/node-server";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+import type { IncomingMessage, Server } from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { Config } from "./config.js";
@@ -69,57 +67,275 @@ export interface ServerHandle {
   close(): Promise<void>;
 }
 
-// The webhook's verified payload: the raw body read (413 or 400 on a
-// failed read, undefined answered), the signature check (401), the JSON
-// parse (400), and the event/delivery headers pulled out.
+type AppEnv = { Bindings: HttpBindings };
+type App = Hono<AppEnv>;
+
+// A body read: either the decoded payload, or the failure response the
+// route returns verbatim. Each read answers its own 400/401/413 so the
+// routes stay one shape.
+type BodyRead = { ok: true; body: unknown } | { ok: false; response: Response };
+
+// The 413 refusals destroy the connection once the response finishes:
+// the oversized body is still streaming, and a half-read socket can
+// not serve the next request.
+const bodyTooLarge = (context: Context<AppEnv>): Response => {
+  context.env.outgoing.on("finish", () => context.env.incoming.destroy());
+  return context.text("body too large", 413);
+};
+
+// The webhook's verified payload: the raw body read (the failure
+// response on over-size or a dead connection), the signature check
+// (401), the JSON parse (400), and the event/delivery headers pulled
+// out.
 async function readWebhookPayload(
-  request: IncomingMessage,
-  response: ServerResponse,
+  context: Context<AppEnv>,
   webhookSecret: string,
-): Promise<
-  | {
-      payload: unknown;
-      eventName: string;
-      deliveryId: string;
-    }
-  | undefined
-> {
+): Promise<BodyRead> {
   let raw: Buffer;
   try {
-    raw = await readBody(request);
+    raw = await readBody(context.env.incoming);
   } catch (error) {
     if (error instanceof BodyTooLarge) {
-      respond(response, 413, "body too large");
-      response.on("finish", () => request.destroy());
-      return undefined;
+      return { ok: false, response: bodyTooLarge(context) };
     }
-    respond(response, 400, "invalid body");
-    return undefined;
+    return { ok: false, response: context.text("invalid body", 400) };
   }
-  if (!verifyWebhookSignature(webhookSecret, raw, request.headers)) {
-    respond(response, 401, "invalid signature");
-    return undefined;
+  if (
+    !verifyWebhookSignature(webhookSecret, raw, context.env.incoming.headers)
+  ) {
+    return { ok: false, response: context.text("invalid signature", 401) };
   }
   let payload: unknown;
   try {
     payload = JSON.parse(raw.toString("utf8"));
   } catch {
-    respond(response, 400, "invalid json");
-    return undefined;
+    return { ok: false, response: context.text("invalid json", 400) };
   }
   return {
-    payload,
-    eventName: String(
-      request.headers["x-gitea-event"] ??
-        request.headers["x-forgejo-event"] ??
-        "",
-    ),
-    deliveryId: String(
-      request.headers["x-gitea-delivery"] ??
-        request.headers["x-forgejo-delivery"] ??
-        "",
-    ),
+    ok: true,
+    body: {
+      payload,
+      eventName: String(
+        context.env.incoming.headers["x-gitea-event"] ??
+          context.env.incoming.headers["x-forgejo-event"] ??
+          "",
+      ),
+      deliveryId: String(
+        context.env.incoming.headers["x-gitea-delivery"] ??
+          context.env.incoming.headers["x-forgejo-delivery"] ??
+          "",
+      ),
+    },
   };
+}
+
+// One JSON payload read: the failure response on over-size or a dead
+// connection (413, destroyed at the response's finish) and on invalid
+// JSON (400), the parsed record otherwise.
+async function readJsonPayload(context: Context<AppEnv>): Promise<BodyRead> {
+  let body: Buffer;
+  try {
+    body = await readBody(context.env.incoming);
+  } catch (error) {
+    if (error instanceof BodyTooLarge) {
+      return { ok: false, response: bodyTooLarge(context) };
+    }
+    return { ok: false, response: context.text("invalid body", 400) };
+  }
+  try {
+    return { ok: true, body: JSON.parse(body.toString("utf8")) };
+  } catch {
+    return { ok: false, response: context.text("invalid json", 400) };
+  }
+}
+
+// The query parameters a route reads, as raw strings for the schema.
+const queryOf = (
+  context: Context<AppEnv>,
+  names: string[],
+): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const name of names) {
+    out[name] = context.req.query(name) ?? "";
+  }
+  return out;
+};
+
+// Bearer auth gates the outbound pathnames themselves, any method: the
+// method dispatch and the 404 for an unknown pairing come after. The
+// inbound webhook and the health check stay outside the gate.
+const outboundPaths = new Set([
+  "/pr",
+  "/pr/diff",
+  "/review",
+  "/reply",
+  "/failure",
+]);
+
+const outboundAuth =
+  (io: RouteIo): MiddlewareHandler<AppEnv> =>
+  async (context, next) => {
+    if (
+      outboundPaths.has(context.req.path) &&
+      !io.requireOutboundAuth(context.env.incoming)
+    ) {
+      return context.text("unauthorized", 401);
+    }
+    await next();
+  };
+
+// The health check.
+const healthz = (context: Context<AppEnv>): Response => context.text("ok");
+
+// The app: the router over one io. Every handler's failure lands in
+// the one onError catch (humanError, redacted, said on the log, 502's
+// default), and anything unmatched answers 404.
+function wireApp(
+  io: RouteIo,
+  logger: Pick<Console, "info" | "error" | "warn">,
+): App {
+  const app: App = new Hono();
+  app.use("*", outboundAuth(io));
+  app.get("/healthz", (context) => healthz(context));
+  app.get("/pr", (context) => readPull(context, io, true));
+  app.get("/pr/diff", (context) => readPull(context, io, false));
+  app.get("/review", (context) => reviewGet(context, io));
+  app.post("/review", (context) => reviewPost(context, io));
+  app.post("/reply", (context) => replyPost(context, io));
+  app.post("/failure", (context) => failurePost(context, io));
+  app.post("/webhooks/forgejo", (context) => webhookPost(context, io));
+  app.notFound((context) => context.text("not found", 404));
+  app.onError((error, context) => {
+    const { status, message } = humanError(error);
+    logger.error?.(`forgejo-adapter request failed: ${message}`);
+    return context.text(message, status as ContentfulStatusCode);
+  });
+  return app;
+}
+
+// The pull request record and the diff read: the same two-parameter
+// query, answered through the forge client.
+async function readPull(
+  context: Context<AppEnv>,
+  io: RouteIo,
+  record: boolean,
+): Promise<Response> {
+  const parsed = prQuerySchema.safeParse(queryOf(context, ["repo", "pr"]));
+  if (!parsed.success) {
+    return context.text("invalid query", 400);
+  }
+  if (record) {
+    return context.json(
+      await io.deps.forgejo.getPullRequest(parsed.data.repo, parsed.data.pr),
+    );
+  }
+  return context.text(
+    await io.deps.forgejo.getDiff(parsed.data.repo, parsed.data.pr),
+  );
+}
+
+// The posted review read for a head.
+async function reviewGet(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const parsed = reviewQuerySchema.safeParse(
+    queryOf(context, ["repo", "pr", "head"]),
+  );
+  if (!parsed.success) {
+    return context.text("invalid query", 400);
+  }
+  const found = await io.deps.forgejo.getPostedReview(
+    parsed.data.repo,
+    parsed.data.pr,
+    parsed.data.head,
+  );
+  if (!found) {
+    return context.text("no review for that head", 404);
+  }
+  return context.json(found);
+}
+
+// The review post: the payload read's own failure answered, the schema
+// refusal (400), the forge result returned (one ref per comment).
+async function reviewPost(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const read = await readJsonPayload(context);
+  if (!read.ok) return read.response;
+  const parsed = reviewPayloadSchema.safeParse(read.body);
+  if (!parsed.success) {
+    return context.text("invalid review payload", 400);
+  }
+  return context.json(await io.deps.forgejo.postReview(parsed.data));
+}
+
+// The reply post: same shape as the review post.
+async function replyPost(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const read = await readJsonPayload(context);
+  if (!read.ok) return read.response;
+  const parsed = replyPayloadSchema.safeParse(read.body);
+  if (!parsed.success) {
+    return context.text("invalid reply payload", 400);
+  }
+  return context.json(await io.deps.forgejo.postReply(parsed.data));
+}
+
+// The failure comment post: same shape, nothing returned but ok.
+async function failurePost(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const read = await readJsonPayload(context);
+  if (!read.ok) return read.response;
+  const parsed = failurePayloadSchema.safeParse(read.body);
+  if (!parsed.success) {
+    return context.text("invalid failure payload", 400);
+  }
+  await io.deps.forgejo.postFailureComment(parsed.data);
+  return context.text("ok");
+}
+
+// The inbound webhook (forge -> adapter -> zenigata intake): the
+// signature-verified raw body, translated, and delivered to the intake
+// with the route's own timeout. An event this adapter does not map is
+// acknowledged without inventing a contract kind.
+async function webhookPost(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const read = await readWebhookPayload(context, io.config.webhookSecret);
+  if (!read.ok) return read.response;
+  const { payload, eventName, deliveryId } = read.body as {
+    payload: unknown;
+    eventName: string;
+    deliveryId: string;
+  };
+  const translated = translateForgejoWebhook({
+    event: eventName,
+    deliveryId: deliveryId || undefined,
+    payload,
+  });
+  if (!translated) {
+    return context.text("ignored", 202);
+  }
+  const delivered = await io.deliver({
+    intakeUrl: io.config.intakeUrl,
+    eventToken: io.config.eventToken,
+    event: translated,
+    timeoutMs: io.config.requestTimeoutMs,
+  });
+  if (!delivered.ok) {
+    return context.text(
+      `intake delivery failed: ${delivered.status} ${redactSecrets(delivered.body).slice(0, 200)}`,
+      502,
+    );
+  }
+  return context.text("accepted", 202);
 }
 
 type RouteIo = {
@@ -129,256 +345,6 @@ type RouteIo = {
   requireOutboundAuth: (request: IncomingMessage) => boolean;
 };
 
-// The http handler: the router over one io, every failure landing in
-// the one humanError catch (redacted, said on the log, 502).
-const httpHandler =
-  (io: RouteIo, logger: Pick<Console, "info" | "error" | "warn">) =>
-  (request: IncomingMessage, response: ServerResponse): void => {
-    void (async () => {
-      try {
-        await route(request, response, io);
-      } catch (error) {
-        const { status, message } = humanError(error);
-        logger.error?.(`forgejo-adapter request failed: ${message}`);
-        if (!response.headersSent) {
-          respond(response, status, message);
-        } else {
-          response.end();
-        }
-      }
-    })();
-  };
-
-// The router: health, the outbound bot reads and posts, and the inbound
-// webhook. Every family owns its own helper below; a failure inside any
-// of them lands in the one catch above (humanError, redacted, 502).
-async function route(
-  request: IncomingMessage,
-  response: ServerResponse,
-  io: RouteIo,
-): Promise<void> {
-  const reqUrl = new URL(request.url ?? "/", "http://127.0.0.1");
-  const path = reqUrl.pathname;
-
-  if (request.method === "GET" && path === "/healthz") {
-    respond(response, 200, "ok");
-    return;
-  }
-
-  // Outbound endpoints (bot -> adapter)
-  if (
-    path === "/pr" ||
-    path === "/pr/diff" ||
-    path === "/review" ||
-    path === "/reply" ||
-    path === "/failure"
-  ) {
-    if (!io.requireOutboundAuth(request)) {
-      respond(response, 401, "unauthorized");
-      return;
-    }
-  }
-
-  if (request.method === "GET") {
-    if (await handleRead(request, response, reqUrl, io)) return;
-  }
-
-  if (request.method === "POST") {
-    if (await handlePost(request, response, reqUrl, io)) return;
-  }
-
-  respond(response, 404, "not found");
-}
-
-// The outbound reads: the pull request record, the diff, and the posted
-// review for a head.
-async function handleRead(
-  request: IncomingMessage,
-  response: ServerResponse,
-  reqUrl: URL,
-  io: RouteIo,
-): Promise<boolean> {
-  const path = reqUrl.pathname;
-  if (path === "/pr" || path === "/pr/diff") {
-    return readPull(response, reqUrl, io, path === "/pr");
-  }
-  if (path === "/review") {
-    const parsed = reviewQuerySchema.safeParse(
-      queryOf(reqUrl, ["repo", "pr", "head"]),
-    );
-    if (!parsed.success) {
-      respond(response, 400, "invalid query");
-      return true;
-    }
-    const found = await io.deps.forgejo.getPostedReview(
-      parsed.data.repo,
-      parsed.data.pr,
-      parsed.data.head,
-    );
-    if (!found) {
-      respond(response, 404, "no review for that head");
-      return true;
-    }
-    respond(response, 200, found);
-    return true;
-  }
-  void request;
-  return false;
-}
-
-// The pull request record and the diff read: the same two-parameter
-// query, answered through the forge client.
-async function readPull(
-  response: ServerResponse,
-  reqUrl: URL,
-  io: RouteIo,
-  record: boolean,
-): Promise<boolean> {
-  const parsed = prQuerySchema.safeParse(queryOf(reqUrl, ["repo", "pr"]));
-  if (!parsed.success) {
-    respond(response, 400, "invalid query");
-    return true;
-  }
-  if (record) {
-    respond(
-      response,
-      200,
-      await io.deps.forgejo.getPullRequest(parsed.data.repo, parsed.data.pr),
-    );
-    return true;
-  }
-  const diff = await io.deps.forgejo.getDiff(parsed.data.repo, parsed.data.pr);
-  respond(response, 200, diff, "text/plain; charset=utf-8");
-  return true;
-}
-
-// The query parameters the route reads, as raw strings for the schema.
-const queryOf = (reqUrl: URL, names: string[]): Record<string, string> => {
-  const out: Record<string, string> = {};
-  for (const name of names) {
-    out[name] = reqUrl.searchParams.get(name) ?? "";
-  }
-  return out;
-};
-
-// The outbound posts: the review, the reply, and the failure comment.
-// Each reads one JSON payload through the shared body reader.
-async function handlePost(
-  request: IncomingMessage,
-  response: ServerResponse,
-  reqUrl: URL,
-  io: RouteIo,
-): Promise<boolean> {
-  const path = reqUrl.pathname;
-  if (path === "/review") {
-    const payload = await readJsonPayload(request, response);
-    if (payload === undefined) return true;
-    const parsed = reviewPayloadSchema.safeParse(payload);
-    if (!parsed.success) {
-      respond(response, 400, "invalid review payload");
-      return true;
-    }
-    respond(response, 200, await io.deps.forgejo.postReview(parsed.data));
-    return true;
-  }
-  if (path === "/reply") {
-    const payload = await readJsonPayload(request, response);
-    if (payload === undefined) return true;
-    const parsed = replyPayloadSchema.safeParse(payload);
-    if (!parsed.success) {
-      respond(response, 400, "invalid reply payload");
-      return true;
-    }
-    respond(response, 200, await io.deps.forgejo.postReply(parsed.data));
-    return true;
-  }
-  if (path === "/failure") {
-    const payload = await readJsonPayload(request, response);
-    if (payload === undefined) return true;
-    const parsed = failurePayloadSchema.safeParse(payload);
-    if (!parsed.success) {
-      respond(response, 400, "invalid failure payload");
-      return true;
-    }
-    await io.deps.forgejo.postFailureComment(parsed.data);
-    respond(response, 200, "ok");
-    return true;
-  }
-  if (path === "/webhooks/forgejo") {
-    await handleWebhook(request, response, io);
-    return true;
-  }
-  return false;
-}
-
-// One JSON payload read: the size refusal (413, and the connection
-// destroyed at the response's finish), the invalid JSON (400), or the
-// parsed record. Undefined answers when the response is already written.
-async function readJsonPayload(
-  request: IncomingMessage,
-  response: ServerResponse,
-): Promise<unknown> {
-  let body: Buffer;
-  try {
-    body = await readBody(request);
-  } catch (error) {
-    if (error instanceof BodyTooLarge) {
-      respond(response, 413, "body too large");
-      response.on("finish", () => request.destroy());
-      return undefined;
-    }
-    respond(response, 400, "invalid body");
-    return undefined;
-  }
-  try {
-    return JSON.parse(body.toString("utf8"));
-  } catch {
-    respond(response, 400, "invalid json");
-    return undefined;
-  }
-}
-
-// The inbound webhook (forge -> adapter -> zenigata intake): the
-// signature-verified raw body, translated, and delivered to the intake
-// with the route's own timeout. An event this adapter does not map is
-// acknowledged without inventing a contract kind.
-async function handleWebhook(
-  request: IncomingMessage,
-  response: ServerResponse,
-  io: RouteIo,
-): Promise<void> {
-  const { config, deliver } = io;
-  const read = await readWebhookPayload(
-    request,
-    response,
-    config.webhookSecret,
-  );
-  if (read === undefined) return;
-  const translated = translateForgejoWebhook({
-    event: read.eventName,
-    deliveryId: read.deliveryId || undefined,
-    payload: read.payload,
-  });
-  if (!translated) {
-    respond(response, 202, "ignored");
-    return;
-  }
-  const delivered = await deliver({
-    intakeUrl: config.intakeUrl,
-    eventToken: config.eventToken,
-    event: translated,
-    timeoutMs: config.requestTimeoutMs,
-  });
-  if (!delivered.ok) {
-    respond(
-      response,
-      502,
-      `intake delivery failed: ${delivered.status} ${redactSecrets(delivered.body).slice(0, 200)}`,
-    );
-    return;
-  }
-  respond(response, 202, "accepted");
-}
 function bearerToken(request: IncomingMessage): string | undefined {
   const header = request.headers.authorization;
   if (header === undefined || !header.startsWith("Bearer ")) {
@@ -426,25 +392,6 @@ function readBody(request: IncomingMessage): Promise<Buffer> {
   });
 }
 
-function respond(
-  response: ServerResponse,
-  status: number,
-  body: string | object,
-  contentType?: string,
-): void {
-  if (typeof body === "string") {
-    response.writeHead(status, {
-      "Content-Type": contentType ?? "text/plain; charset=utf-8",
-    });
-    response.end(body);
-    return;
-  }
-  response.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-  });
-  response.end(JSON.stringify(body));
-}
-
 function humanError(error: unknown): { status: number; message: string } {
   if (error instanceof ForgejoHttpError) {
     // Preserve 409 expected-head refusals with their human-readable body.
@@ -485,6 +432,10 @@ function verifyWebhookSignature(
   return timingSafeEqual(a, b);
 }
 
+// The webhook's server: one hono app over one io, read out of the node
+// adapter directly. The stream reads (the 1 MiB cap, the signature
+// check) still touch the node request, so they abort mid-body exactly
+// as before.
 export async function startServer(
   config: Config,
   deps: ServerDeps,
@@ -498,20 +449,29 @@ export async function startServer(
   };
 
   const io = { config, deps, deliver, requireOutboundAuth };
-  const server = createServer(httpHandler(io, logger));
+  const app = wireApp(io, logger);
 
-  const listen = (port: number): Promise<number> =>
-    new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(port, "127.0.0.1", () => {
-        const address = server.address();
-        const bound =
-          typeof address === "object" && address !== null ? address.port : port;
-        resolve(bound);
-      });
+  // serve() owns the listen: it returns the node server and calls
+  // listen itself. The address resolves on the "listening" event (port
+  // 0 answers with the OS-picked port), and listen failures emit on
+  // the server — asynchronously, so the error hook catches them.
+  const server = serve({
+    fetch: app.fetch,
+    port: config.listenPort,
+    hostname: "127.0.0.1",
+  }) as Server;
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once("error", reject);
+    server.once("listening", () => {
+      const address = server.address();
+      const bound =
+        typeof address === "object" && address !== null
+          ? address.port
+          : config.listenPort;
+      resolve(bound);
     });
-
-  const port = await listen(config.listenPort);
+  });
   logger.info?.(`forgejo-adapter listening on port ${port}`);
 
   return {

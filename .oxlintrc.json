@@ -21,7 +21,19 @@
       {
         "object": "http",
         "property": "createServer",
-        "message": "http.createServer is banned in TypeScript sources; servers use hono"
+        "message": "http.createServer is banned; servers use hono"
+      }
+    ],
+    "no-restricted-imports": [
+      "error",
+      {
+        "paths": [
+          {
+            "name": "node:http",
+            "importNames": ["createServer"],
+            "message": "node:http createServer is banned; servers use hono"
+          }
+        ]
       }
     ]
   },
@@ -29,18 +41,9 @@
     {
       "files": ["**/tests/**", "**/test/**"],
       "rules": {
-        "no-explicit-any": "off"
-      }
-    },
-    {
-      "files": ["**/tests/**"],
-      "rules": {
-        "no-restricted-properties": "off"
-      }
-    },
-    {
-      "files": ["**/tests/**", "**/test/**"],
-      "rules": {
+        "no-explicit-any": "off",
+        "no-restricted-properties": "off",
+        "no-restricted-imports": "off",
         "max-lines-per-function": "off"
       }
     }

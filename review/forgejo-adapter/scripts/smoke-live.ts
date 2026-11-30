@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
  * Smoke (portable, fully local): verifies the forge-client code path against a
- * local fake Forgejo server. One dependency-free script (global fetch + node
- * stdlib only), runnable anywhere node >= 24 exists — no install, no build, no
- * dist, no node_modules, no network beyond 127.0.0.1.
+ * local fake Forgejo server. No imports from src/, no dist, no build, and no
+ * network beyond 127.0.0.1. The fake is a hono app served by the adapter's own
+ * @hono/node-server dependency, so an installed checkout runs it via
+ * `npm run smoke:live` (node >= 24 runs TypeScript itself).
  *
  * It spins up an in-process fake Forgejo HTTP server with fixture responses for
  * the PR shape and diff endpoints, then drives the same request shapes, headers,
@@ -16,7 +17,8 @@
  * deployment (PRJ-301), not to this script.
  */
 
-import { createServer } from "node:http";
+import { serve } from "@hono/node-server";
+import { Hono, type Context } from "hono";
 
 const owner = "example";
 const name = "repo";
@@ -51,67 +53,68 @@ index 1111111..2222222 100644
 +world
 `;
 
-const server = createServer((req, res) => {
-  const url = req.url ?? "";
-  const prPath = `/api/v1/repos/${owner}/${name}/pulls/${pr}`;
-  const diffPath = `/api/v1/repos/${owner}/${name}/pulls/${pr}.diff`;
-  const auth = req.headers.authorization;
-  const accept = req.headers.accept;
+// The fake Forgejo: token auth and the exact accept header per endpoint,
+// the fixture answers, 404 for anything unmatched — the same contract the
+// forge client's requests satisfy.
+const fakeForge = new Hono()
+  .get(`/api/v1/repos/${owner}/${name}/pulls/${pr}`, (c: Context) => {
+    if (c.req.header("authorization") !== `token ${token}`) {
+      return c.text("unauthorized", 401);
+    }
+    if (c.req.header("accept") !== "application/json") {
+      return c.text("unexpected accept header", 400);
+    }
+    return c.json(fixturePr);
+  })
+  .get(`/api/v1/repos/${owner}/${name}/pulls/${pr}.diff`, (c: Context) => {
+    if (c.req.header("authorization") !== `token ${token}`) {
+      return c.text("unauthorized", 401);
+    }
+    if (c.req.header("accept") !== "text/plain") {
+      return c.text("unexpected accept header", 400);
+    }
+    return c.text(fixtureDiff);
+  })
+  .notFound((c) => c.text("not found", 404));
 
-  if (req.method === "GET" && url === prPath) {
-    if (auth !== `token ${token}`) {
-      res.writeHead(401, { "Content-Type": "text/plain" });
-      res.end("unauthorized");
-      return;
-    }
-    if (accept !== "application/json") {
-      res.writeHead(400, { "Content-Type": "text/plain" });
-      res.end("unexpected accept header");
-      return;
-    }
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(fixturePr));
-    return;
-  }
-
-  if (req.method === "GET" && url === diffPath) {
-    if (auth !== `token ${token}`) {
-      res.writeHead(401, { "Content-Type": "text/plain" });
-      res.end("unauthorized");
-      return;
-    }
-    if (accept !== "text/plain") {
-      res.writeHead(400, { "Content-Type": "text/plain" });
-      res.end("unexpected accept header");
-      return;
-    }
-    res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end(fixtureDiff);
-    return;
-  }
-
-  res.writeHead(404, { "Content-Type": "text/plain" });
-  res.end("not found");
+// hono's node adapter owns the listen; the resolved address answers with
+// the OS-picked port.
+const server = serve({
+  fetch: fakeForge.fetch,
+  port: 0,
+  hostname: "127.0.0.1",
 });
 
 const listen = () =>
-  new Promise((resolve, reject) => {
+  new Promise<number>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    server.once("listening", () => {
       const address = server.address();
-      const port =
-        typeof address === "object" && address !== null ? address.port : 0;
-      resolve(port);
+      resolve(
+        typeof address === "object" && address !== null ? address.port : 0,
+      );
     });
   });
 
 const close = () =>
-  new Promise((resolve, reject) => {
-    server.close((error) => (error ? reject(error) : resolve()));
+  new Promise<void>((resolve, reject) => {
+    server.close((error?: Error | undefined) =>
+      error ? reject(error) : resolve(),
+    );
   });
 
 /** Forge-client code path: request shapes, auth, headers, and field extraction. */
-async function getPullRequest(baseUrl) {
+interface SmokeShape {
+  headSha: unknown;
+  baseSha: unknown;
+  headRef: unknown;
+  baseRef: unknown;
+  title: unknown;
+  body: unknown;
+  clone_url: unknown;
+}
+
+async function getPullRequest(baseUrl: string): Promise<SmokeShape> {
   const response = await fetch(
     `${baseUrl}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}`,
     {
@@ -127,7 +130,17 @@ async function getPullRequest(baseUrl) {
       `GET pull request failed: ${response.status} ${await response.text()}`,
     );
   }
-  const raw = await response.json();
+  const raw = (await response.json()) as {
+    head?: {
+      sha?: unknown;
+      ref?: unknown;
+      repo?: { clone_url?: unknown; ssh_url?: unknown };
+    };
+    base?: { sha?: unknown; ref?: unknown };
+    title?: unknown;
+    body?: unknown;
+    url?: string;
+  };
   const head = raw.head ?? {};
   const base = raw.base ?? {};
   const headRepo = head.repo ?? {};
@@ -144,7 +157,7 @@ async function getPullRequest(baseUrl) {
   };
 }
 
-async function getDiff(baseUrl) {
+async function getDiff(baseUrl: string): Promise<string> {
   const response = await fetch(
     `${baseUrl}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}.diff`,
     {
@@ -168,7 +181,7 @@ try {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   const shape = await getPullRequest(baseUrl);
-  const checks = [
+  const checks: Array<[string, unknown]> = [
     ["head sha", shape.headSha],
     ["base sha", shape.baseSha],
     ["head ref", shape.headRef],

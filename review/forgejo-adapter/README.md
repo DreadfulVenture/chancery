@@ -84,21 +84,21 @@ at the adapter's inbound endpoint `POST /webhooks/forgejo`, set the webhook secr
 and enable the events the adapter translates (`pull_request` with `review_requested`, and `issue_comment` /
 `pull_request_comment` `created` for reply delivery). Unsupported events are acknowledged and ignored.
 
-## Smoke (local fake forge, portable)
+## Smoke (local fake forge)
 
-`scripts/smoke-live.mjs` verifies the forge-client code path against a **local fake Forgejo server** — it never contacts
+`scripts/smoke-live.ts` verifies the forge-client code path against a **local fake Forgejo server** — it never contacts
 a live forge and takes no live credentials. The operator-supplied Forgejo token and the live forge.example.com check
 belong to deployment (PRJ-301's flow), not to this script.
 
-It is one dependency-free script (global `fetch` + node stdlib only), with no imports from `src/`, no `dist/`, and no
-`node_modules`. It runs anywhere `node >= 24` exists — no install, no build, and no network beyond `127.0.0.1`.
+The fake is a hono app served by `@hono/node-server`, the adapter's own dependency — no imports from `src/`, no `dist/`,
+no build, and no network beyond `127.0.0.1`. After an `npm ci`, node (>= 24) runs it directly.
 
 The script spins up an in-process fake Forgejo HTTP server with fixture responses for the PR shape and diff endpoints,
 then drives the same request shapes, headers, token auth, and field extraction the adapter's forge client uses,
 asserting the PR-shape fields (head/base sha, refs, title, body, `clone_url`) and a non-empty unified diff.
 
-Run (from anywhere the script is available):
+Run (from the adapter's checkout):
 
 ```sh
-node review/forgejo-adapter/scripts/smoke-live.mjs
+npm run smoke:live
 ```
