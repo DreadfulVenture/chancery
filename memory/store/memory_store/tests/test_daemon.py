@@ -22,7 +22,7 @@ from memory_store.server import daemon  # noqa: E402
 from memory_store.server.daemon import DaemonState, RecordEmittingTools, drain_captures  # noqa: E402
 from memory_store.store import UNRECORDED_CONVERSATION, Store, tool_key_id, tool_rule_id  # noqa: E402
 from memory_store.sync import SyncClient  # noqa: E402
-from memory_store.tools import LINEAGE_REDACT_READS, WRITE_TOOLS  # noqa: E402
+from memory_store.tools import LINEAGE_REDACT_READS, WRITE_TOOLS, ToolError  # noqa: E402
 
 
 class SandboxGuardTests(unittest.TestCase):
@@ -340,6 +340,45 @@ class DaemonStateTest(unittest.TestCase):
         kinds = [r["kind"] for r in records]
         self.assertIn("rule", kinds)
         self.assertIn("feedback", kinds)
+
+    def _codify(self, statement, **extra):
+        return self.state.call_tool(
+            "rule_codify",
+            {
+                "situation": "committing",
+                "statement": statement,
+                "grader": "agent",
+                "stance": "prescriptive",
+                **extra,
+            },
+            app="test",
+        )
+
+    def _rule_records(self):
+        path = Path(self.queue_dir) / "outbound.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        return [r for r in records if r["kind"] == "rule"]
+
+    def test_amend_through_daemon_succeeds_and_journals_the_amended_row(self):
+        rule_id = self._codify("run pre-commit")["rule_id"]
+        result = self._codify("run pre-commit on every file", id=rule_id)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["updated"], rule_id)
+        self.assertNotIn("rule_id", result)
+        rules = self._rule_records()
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(rules[-1]["payload"]["id"], rule_id)
+        self.assertEqual(rules[-1]["payload"]["statement"], "run pre-commit on every file")
+        self.assertEqual(rules[-1]["payload"]["target"], "situational")
+
+    def test_amend_of_a_missing_rule_writes_and_journals_nothing(self):
+        with self.assertRaises(ToolError):
+            self._codify("run pre-commit", id=424242)
+        self.assertIsNone(
+            self.store.conn.execute("SELECT 1 FROM situational_rules WHERE id = 424242").fetchone()
+        )
+        path = Path(self.queue_dir) / "outbound.jsonl"
+        self.assertFalse(path.exists() and path.read_text().strip())
 
     def test_feedback_id_alias_through_daemon(self):
         # The injection renders the key as `id`; the daemon wrapper must

@@ -471,11 +471,14 @@ class RecordEmittingTools(Tools):
         # standing rule it names.
         if result.get("status") == "reconcile":
             return result
+        # A new rule reports rule_id and an amend reports updated; both
+        # wrote a row that has to ride the journal, or sync never carries it.
+        rule_id = result.get("rule_id") or result.get("updated")
         row = self.store.conn.execute(
             "SELECT id, situation, statement, rationale, grader, stance, "
             "scope, status, provenance, origin_machine FROM situational_rules "
             "WHERE id = ?",
-            (result["rule_id"],),
+            (rule_id,),
         ).fetchone()
         if row:
             payload = dict(row)
