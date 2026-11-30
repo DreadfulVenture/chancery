@@ -10,9 +10,8 @@
 # `names`, loaded in that order, missing files skipped) and merges with the
 # later document winning for settings (config.ts `latest` is findLast), so
 # the deployment's own `opencode.jsonc` layers over the floor by native
-# precedence when it sits beside it — the NixOS module's `overrideConfig`
-# option composes that two-file directory; no env var carries a config
-# path. Policy rows are the union with the earliest-loaded document's
+# precedence when it sits beside it in a two-file directory the deployment
+# composes and points OPENCODE_CONFIG_DIR at. Policy rows are the union with the earliest-loaded document's
 # authority winning (the PRJ-535 fact), so the floor's policy rows keep
 # their authority over any deployment file.
 #
@@ -157,9 +156,8 @@ let
   # and the skills tree at the entry the serve's skill discovery scans
   # (`<config entry>/skills`, the v2.3.0 source's contract). A deployment
   # that ships its own config places it in this directory's shape as
-  # `opencode.jsonc` — the module's `overrideConfig` option composes that
-  # directory — and the serve's native two-file precedence layers it over
-  # the floor.
+  # `opencode.jsonc`, linking this directory's entries beside it, and the
+  # serve's native two-file precedence layers it over the floor.
   opencodeHome = runCommand "zenigata-opencode-home" { } ''
     mkdir -p $out/share/zenigata/opencode-home/agent
     ln -s ${runtimeConfigJson} $out/share/zenigata/opencode-home/opencode.json

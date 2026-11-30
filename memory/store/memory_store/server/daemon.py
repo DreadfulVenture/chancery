@@ -109,8 +109,8 @@ alwaysApply: true
 # Cursor's hooks file, and the hook command its tool-time events run. Empty
 # unless a deployment sets them. Those events' matchers are the tools the
 # store has rules bound to, which change with the store rather than with a
-# release, so their entries are the daemon's to write and the activation
-# script leaves them alone.
+# release, so their entries are the daemon's to write and the package's
+# Cursor registrar leaves them alone.
 CURSOR_HOOKS_PATH = os.environ.get("MEMORY_CURSOR_HOOKS_PATH", "")
 CURSOR_HOOK_COMMAND = os.environ.get("MEMORY_CURSOR_HOOK_COMMAND", "")
 CURSOR_SHELL_EVENT = "beforeShellExecution"

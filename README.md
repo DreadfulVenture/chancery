@@ -7,7 +7,8 @@
 </div>
 
 Chancery is a monorepo of agent tooling. Each product gets a short section below. The rest of this document describes
-memory-store: its clients, development, configuration, and deployment. The nix modules under `nix/` deploy all of it.
+memory-store: its clients, development, configuration, and deployment. The flake ships every product as packages and
+flake exports; each deployment links and runs them its own way.
 
 ## The products
 
@@ -73,21 +74,21 @@ bound tool fires. Deciding what to send is the daemon's job throughout; a client
 message arrival on either client, and content reaches the agent by pull (`memory_recall`) or the moments.
 
 Clients are told where things are rather than guessing: `client.json` (written by the deployment, overridable per key by
-the environment) carries the daemon URL, the queue directory, the rendered floor, and the contract. A missing one is an
-error at startup, not a fallback — a client quietly talking to the wrong port looks identical to one with nothing to
-say.
+the environment) carries the daemon URL and the queue directory. A missing one is an error at startup, not a fallback —
+a client quietly talking to the wrong port looks identical to one with nothing to say.
 
 - `memory/opencode-client/memory.ts` — OpenCode, holding session state in the process.
 - `memory/cursor-client/` — Cursor, run as a hook. Cursor starts a fresh process per event, so the session state the
-  plugin keeps in memory lives in a per-conversation file under the queue directory. Activation registers the
-  conversation events (`beforeSubmitPrompt`, `afterAgentResponse`, `preCompact`); the daemon registers the tool-time
-  events (`beforeShellExecution`, `preToolUse`, `postToolUse`) itself, with matchers it rewrites whenever a tool rule is
-  enrolled. The session-start block carries the knowledge-base doc inline, but not the facts matched to the opening
-  request: those wait in the daemon, and the block tells the agent to fetch them with `knowledge_read` before anything
-  else. If the agent's first tool call is anything but one of the memory tools, the hook refuses it once with the same
-  instruction. `preToolUse` matches every tool for that reason, and it is also the counterpart to the plugin's
-  `tool.execute.before`: it adds the workspace directory and the conversation to the memory tools that take them. A held
-  tool moment refuses the call; an informational one rides `postToolUse` beside the result.
+  plugin keeps in memory lives in a per-conversation file under the queue directory. The package's Cursor registrar
+  (`bin/memory-store-cursor-register`) registers the conversation events (`beforeSubmitPrompt`, `afterAgentResponse`,
+  `preCompact`); the daemon registers the tool-time events (`beforeShellExecution`, `preToolUse`, `postToolUse`) itself,
+  with matchers it rewrites whenever a tool rule is enrolled. The session-start block carries the knowledge-base doc
+  inline, but not the facts matched to the opening request: those wait in the daemon, and the block tells the agent to
+  fetch them with `knowledge_read` before anything else. If the agent's first tool call is anything but one of the
+  memory tools, the hook refuses it once with the same instruction. `preToolUse` matches every tool for that reason, and
+  it is also the counterpart to the plugin's `tool.execute.before`: it adds the workspace directory and the conversation
+  to the memory tools that take them. A held tool moment refuses the call; an informational one rides `postToolUse`
+  beside the result.
 
 OpenCode keeps the full block, doc and facts together, because Cursor's limit is the only reason to split it. Measured
 on Cursor 3.29.9, `additional_context` from `beforeSubmitPrompt` is inlined up to 10,000 characters per turn, and the
@@ -117,12 +118,13 @@ the run directory; a lost isolation variable aborts before any process spawns (d
 
 ## Configuration
 
-`MEMORY_SPAN_LOG` (`debug`, `info`, `error`) sets one level for the daemon and both clients; the nix module's `logLevel`
-option sets it everywhere at once, reaching the clients through `client.json`. At `debug` each side emits point
-observations beside its spans — the locations a client resolved and whether standing context reached the model. Reach
-for it before asking an agent what it received: a small model will flatly deny text that is present in its own prompt.
+`MEMORY_SPAN_LOG` (`debug`, `info`, `error`) sets one level for the daemon and both clients; a deployment sets it in the
+daemon's environment and as `log_level` in `client.json`, which is how it reaches the clients. At `debug` each side
+emits point observations beside its spans — the locations a client resolved and whether standing context reached the
+model. Reach for it before asking an agent what it received: a small model will flatly deny text that is present in its
+own prompt.
 
-Daemon lines go to `logFile`: a launchd log under `~/Library/Logs` on darwin, `stateDir/daemon.log` elsewhere. The
+Daemon lines go to the daemon's stdout, which the deployment's service manager sends wherever it sends them. The
 OpenCode plugin writes to the process stderr, so `opencode run` shows them inline. The Cursor hook writes to stderr too,
 which Cursor owns; run the hook by hand with a recorded payload to read them directly.
 
@@ -132,8 +134,8 @@ it unset, nothing queues for push and no sync cycle runs. Consolidation requires
 controls that way).
 
 Tool rules hold calls by default: a bound tool's first execution in each conversation is refused with the rule as its
-error. `MEMORY_TOOL_HOLDS=0` (the nix module's `toolHolds = false`) makes every tool rule informational. Cursor's
-first-tool refusal for unfetched session-start facts is not a tool rule, and the flag does not turn it off.
+error. `MEMORY_TOOL_HOLDS=0` makes every tool rule informational. Cursor's first-tool refusal for unfetched
+session-start facts is not a tool rule, and the flag does not turn it off.
 
 Writes are gated on lineage (PRD 20261114-lineage-gated-writes): a conversation may write only if its parent chain
 reaches a human-started session. The initiator is declared by the deployment, never by the model — it rides the MCP
@@ -154,40 +156,69 @@ authentication's boundary (PRJ-268; an id in our internal tracker, not a public 
 
 ## Deployment
 
-`homeManagerModules.default` declares the background service and the client wiring, so a consumer imports it and sets
-options rather than reimplementing either against this repo's layout:
+The flake ships packages and flake exports and wires nothing on a host. Each deployment links the packages where its
+clients look, writes the client config, and runs the daemon under its own service manager.
 
-```nix
-services.memory-store = {
-  enable = true;
-  port = 17174;
-  embeddingModel = "BAAI/bge-large-en-v1.5";
-  llm = {
-    baseUrl = "http://127.0.0.1:11434/v1";
-    model = "qwen3.6:35b-a3b";
-  };
-  cursor.enable = true;
-  opencode.enable = true;
-};
-```
+### What the flake ships
 
-On darwin the daemon runs as a launchd agent; everywhere else it runs as a `systemd --user` unit named after `label`,
-wanted by `default.target` rather than `graphical-session.target` because it serves a loopback port and has nothing to
-do with a display. Both write to `logFile`, so the one path this README points at holds under either init —
-`journalctl --user -u` works as well on the systemd side.
+- `.#memory-store`: the daemon. `lib/memory-store` holds the app (`memory_store/`, `pyproject.toml`, `uv.lock`), the
+  Cursor hook at `clients/cursor/hook`, the memory contract at `instructions/memory.md`, and a `VERSION` stamp.
+  `bin/memory-store-daemon` starts the daemon (see the recipe below), and `bin/memory-store-cursor-register` registers
+  the Cursor client.
+- `.#memory-store-plugin`: the OpenCode capture plugin, one folder at `share/opencode/plugins/memory`.
+- `.#plan-reminder` and `.#discovery-reminder`: one plugin file each under `share/opencode/plugins/`.
+- `.#memory-store-opencode`: the guidance assets. `share/opencode/agents` and `share/opencode/commands` hold one
+  markdown file per agent or command. `share/opencode/rules` holds the working rules as instruction files (`writing.md`,
+  `delivery.md`, `code.md`, `comments.md`, `communication.md`, `review.md`). `share/cursor/rules` holds `memory.mdc` and
+  `writing.mdc`, the contract and the writing rule as always-applied Cursor rules. `share/skills.cursor` and
+  `share/skills.opencode` hold one directory per skill.
+- `.#director` and `.#linear-adapter`: folder plugins for the OpenCode config's `plugins` list.
+- `.#mail-watcher` (below), `.#oc-wake`, `.#memory-hub` (the sync relay, `bin/memory-hub`), and the zenigata and
+  forgejo-adapter packages, whose own docs carry their deployment contracts.
+- `opencodeConfig.<system>`: the fragment a deployment overlays onto its OpenCode config. It carries the plan agent's
+  permissions, the `instructions` list, the deny-by-default floor for the director tooling with the ticket resolver's
+  read-only allows, and `plugins` entries holding the director and linear-adapter store paths.
 
-`cursor.enable` registers the MCP server in `~/.cursor/mcp.json`, the capture hooks in `~/.cursor/hooks.json`, and the
-contract as an always-applied rule at `~/.cursor/rules/memory.mdc`. Both JSON files are shared with everything else
-installed, so they are merged key by key rather than declared whole. The floor sits beside the contract at
-`~/.cursor/rules/memory-floor.mdc`, written by the daemon rather than by nix because it is re-rendered on every persona
-write.
-
-It also links every directory under `writs/skills/` into `~/.cursor/skills/`, so those skills load in any Cursor chat.
-The names are read off the directory at build time, and the links reach into the package rather than at a working tree,
-so adding a skill needs a rebuild — and so does editing one. `writs/skills/` ships as one full tree per client
-(`share/skills.cursor`, `share/skills.opencode`), because `review-pr` is composed per client at build: its
+`writs/skills/` ships as one full tree per client because `review-pr` is composed per client at build: its
 `@workspaceSetup@` marker gets the host's workspace block spliced over it, so each client loads a complete document;
 every other skill is the same bytes in both trees.
+
+### What a deployment provides
+
+- **The daemon service.** Run `bin/memory-store-daemon` under the host's service manager (a launchd agent, a systemd
+  unit), restart it when it exits, and send its stdout somewhere readable. Its settings come from the environment
+  contract below; secrets such as `MEMORY_HUB_API_KEY` belong in a secret file the service manager reads, not in nix.
+- **`client.json`.** The clients run with whatever environment their editor was launched from, so they read the daemon's
+  address from a file at `~/.local/services/memory/client.json`, or wherever `MEMORY_CLIENT_CONFIG` points in every
+  client. `daemon_url` and `queue_dir` are required; `log_level`, `initiator`, and `session_open_backoff_ms` are
+  optional. For the default daemon settings:
+
+  ```json
+  {
+    "daemon_url": "http://127.0.0.1:17173",
+    "queue_dir": "<home>/.local/services/memory/queue",
+    "log_level": "info"
+  }
+  ```
+
+- **The OpenCode links.** Link `share/opencode/plugins/memory` and the reminder files into OpenCode's scanned plugins
+  directory (`~/.config/opencode/plugins`), each at the top level. Link the `share/skills.opencode` directories into
+  `~/.config/opencode/skills/`, and the agents and commands into `~/.config/opencode/agents` and
+  `~/.config/opencode/commands`. Overlay `opencodeConfig.<system>`, and place the files its `instructions` list watches:
+  the contract at `~/.local/services/memory/contract.md` and the rules under `~/.local/services/chancery/rules/`. The
+  daemon renders the floor at `memory-floor.md` in `MEMORY_DATA_DIR` itself.
+- **The Cursor wiring.** Run `bin/memory-store-cursor-register` after every deploy. It merges the MCP server into
+  `~/.cursor/mcp.json` and the conversation hooks into `~/.cursor/hooks.json`, touching only its own keys, since both
+  files are shared with everything else installed. It defaults to `--cursor-dir ~/.cursor` and the daemon's default
+  port; pass `--cursor-dir` or `--server-url` again to override either, and keep the URL's `app=cursor&initiator=human`
+  query. Link `share/cursor/rules/*.mdc` into `~/.cursor/rules/` and the `share/skills.cursor` directories into
+  `~/.cursor/skills/`. Set `MEMORY_FLOOR_RULE_PATH` (for example `~/.cursor/rules/memory-floor.mdc`) and
+  `MEMORY_CURSOR_HOOKS_PATH` (`~/.cursor/hooks.json`) in the daemon's environment: the daemon renders the floor rule and
+  keeps its own tool-time hook entries current, because both change with the store rather than with a deploy.
+- **`oc-wake` on PATH**, on hosts that want it.
+
+A link into a package moves with each rebuild, so adding or editing a skill, plugin, or rule reaches a host with its
+next deploy.
 
 **Do not put this in a Cursor plugin.** One directory would be tidier and there is no durable way to deliver one.
 `~/.cursor/plugins/local` is refused for a team account whose admin has `allowUserLocalPluginImports` off; the loader
@@ -202,41 +233,43 @@ Registered this way the server shows up in Cursor's own MCP settings, which a ho
 missing server is visible rather than something to infer from logs. For the rule half, ask an agent in a fresh chat to
 report its always-applied rules.
 
-`opencode.enable` links `memory/opencode-client/memory.ts` into `~/.config/opencode/plugins/` and the same skill
-directories into `~/.config/opencode/skills/`. The plugin is the whole capture install: OpenCode discovers anything in
-that directory, and the plugin registers the MCP server and pushes the contract and floor itself. Both link into the
-package, so a plugin or skill edit ships with the next rebuild.
-
 For testing work that is not merged yet, point the consuming flake's `memory-store` input at the worktree
 (`--override-input memory-store path:...` for one switch, or the input line flipped for the duration); modified tracked
 files read dirty, and new files need `git add -N` to enter the flake's fileset. That covers quick tests with a real,
 traceable generation; the scratch-home rehearsal covers running uncommitted code without touching the real store.
 
-Beyond the links, the flake ships the client assets as real packages, which is the boundary anything that is not
-home-manager builds against. `memory-store-plugin` carries the capture plugin at `share/opencode/plugins/`;
-`memory-store-opencode` carries the agents, commands and skills at `share/opencode/{agents,commands}` and
-`share/skills.{cursor,opencode}`, plus the plan-permission fragment at `share/opencode/plan-permissions.json` — the
-permission rules a deployment folds into its OpenCode configuration under `agents.plan.permissions`. The fragment is the
-whole array on purpose: JSON array elements carry no identity, so a partial merge can neither update nor remove a rule,
-and a renderer overrides it wholesale. The default keeps the PRD directory writable from plan mode and denies plan mode
-from launching the implementer subagent, which runs with its own permissions and could otherwise edit despite the plan
-agent's own restrictions.
+The plan agent's permissions in `opencodeConfig` are the whole array on purpose: JSON array elements carry no identity,
+so a partial merge can neither update nor remove a rule, and a renderer overrides it wholesale. They keep the ADR and
+PRD directories and the plan files writable from plan mode and deny plan mode from launching the implementer subagent,
+which runs with its own permissions and could otherwise edit despite the plan agent's own restrictions.
 
-`mail-watcher` is not linked by the module. Since the split (PRJ-540) it is two halves. The plugin — a directory plugin
-at `lib/mail-watcher` — is the credential-free half: it registers the watch tools and proxies them to the daemon's local
+`mail-watcher` is not a scanned plugin. Since the split (PRJ-540) it is two halves. The plugin — a directory plugin at
+`lib/mail-watcher` — is the credential-free half: it registers the watch tools and proxies them to the daemon's local
 route, and OpenCode gives options only to plugins its config names, so the deployment adds that path with the route
 address, for example
 `{ "package": "<store path>/lib/mail-watcher", "options": { "watcher": { "daemonUrl": "http://127.0.0.1:8473" } } }`. It
-must not also be copied into a scanned `plugins/` directory, or it loads twice. The daemon — `bin/watcher-daemon` in the
-same package, run by `services.watcher-daemon.enable` (`nixosModules.watcher-daemon`) — holds every source token in its
-own secrets file and does all the forge (and GitHub, Slack, PagerDuty, Linear) reading there; the operator's ruling of
-2026-11-26 is the shape: forge credentials never land in the opencode environment. The daemon's `settings` is the
-watcher block's non-secret surface (`forgeUrl`, `pollSeconds`, the source blocks); the secrets file feeds the unit's
-`EnvironmentFile` (`FORGEJO_TOKEN` and the other tokens, plus `WATCHER_OPENCODE_PASSWORD`), and `opencodeUrl` states the
-opencode server the daemon delivers mail through. Without the daemon running, the tools error named on the call.
+must not also be copied into a scanned `plugins/` directory, or it loads twice. The daemon, `bin/watcher-daemon` in the
+same package, holds every source token and does all the forge (and GitHub, Slack, PagerDuty, Linear) reading itself; the
+operator's ruling of 2026-11-26 is the shape: forge credentials never land in the opencode environment. Without the
+daemon running, the tools error named on the call. The deployment runs the daemon under its own service manager and
+provides:
+
+- `WATCHER_CONFIG`: the path of a JSON file holding the watcher block's non-secret surface (`forgeUrl`, `pollSeconds`,
+  `dbPath`, the slack, github, pagerduty, and linear blocks, and optionally `webhookUrl`). Keep tokens and the webhook
+  secret out of it: each source reads its token from the environment first and the file wins per key, so a token in the
+  file overrides the secret one, and a file in the nix store is world-readable.
+- The secrets in the environment, from a file the service manager reads: `FORGEJO_TOKEN` (the watcher is off without
+  it), `SLACK_TOKEN`, `GITHUB_TOKEN`, `PAGERDUTY_TOKEN`, `LINEAR_TOKEN`, `WATCHER_WEBHOOK_SECRET` (empty or unset makes
+  every webhook delivery answer 403), and `WATCHER_OPENCODE_PASSWORD`.
+- `WATCHER_OPENCODE_URL`, the opencode server the daemon stamps sessions and delivers mail through. Without it the
+  daemon reads the host's opencode service registration file, which a sandboxed service usually cannot see.
+- `WATCHER_ROUTE_PORT` for the loopback route the plugin's `daemonUrl` points at, and `WATCHER_WEBHOOK_PORT` and
+  `WATCHER_WEBHOOK_BIND` for the webhook receiver, which binds loopback unless told otherwise. A forge webhook per
+  watched repo is a hand step; the daemon reports a watched repo whose hook is missing.
+- A private, writable state directory for `dbPath`, the pr-state database, and a restart when the secrets file changes.
 
 The other non-memory plugins load the same two ways. The reminders ride the scanned plugins directory like the memory
-plugin — `plan-reminder` and `discovery-reminder` ship as flat files the module links out of their packages. The
+plugin — `plan-reminder` and `discovery-reminder` ship as flat files a deployment links out of their packages. The
 director and its Linear ticket resolver are folder packages a deployment wires itself: put the package's store path into
 your opencode config's `plugins` list — the plain path, or the object form when options are needed — and the plugin
 loads from there, registering its agent, skills, and commands at load, so nothing else rides the install. The ticket
@@ -244,25 +277,14 @@ gate goes live the same way, with the `linear-adapter` package's path beside the
 read-only permission allows for the resolver and the deny-by-default floor for the director tooling are in the flake's
 `opencodeConfig` export for the deployment to overlay. The directory's own READMEs carry the exact shape.
 
-### Running the daemon as a system service (hosts without home-manager)
+### Running the daemon
 
-`nix build .#memory-store` packages the application itself: the app package — `memory/store/`, with the app's sources
-under its own project root (`memory_store/`, the daemon, sync, and hub sources grouped as the app composes them, the
-daemon entry at `memory_store/server/daemon.py`) — plus `uv.lock` and `pyproject.toml`, the capture hook (the memory
-product's `cursor-client/`, installed at the `clients/cursor` layout the daemon matches on), the shipped
-`instructions/`, and a `VERSION` stamp, land at `lib/memory-store` in the store path, and it wires nothing on their
-behalf: no launchd agent, no systemd unit, no client registration. The sibling packages round out the suite
-(`.#memory-hub`, the sync relay; `.#memory-store-plugin`, the OpenCode capture plugin; `.#zenigata`, the pull-request
-review bot; `.#forgejo-adapter`, its forge adapter; `.#mail-watcher`, the OpenCode plugin and the watcher daemon behind
-it — the plugin reports watched Forgejo runs as session mail, wakes its session on pull-request reviews that arrive
-after the watch registers — never on the backlog the PR already carried, never on an unsubmitted draft — answers its
-batched wait tool immediately per requested pull request (a pending review arms one row that mails once; nothing pending
-answers in the result with the latest verdict), and turns PagerDuty incidents and Linear ticket changes into mail the
-same way, all of it read by the standalone daemon (`services.watcher-daemon`), which holds the tokens and serves the
-credential-free route the plugin proxies to; `.#director`, the coordination plugin; and the writs' reminder plugins,
-`.#plan-reminder` and `.#discovery-reminder`). A host without home-manager runs the daemon straight out of that package,
-with the recipe its own module uses on Linux — `<app-src>` below is the package's `lib/memory-store` path, and the
-recipe points the daemon's package imports at it via `PYTHONPATH`, the package's import root:
+`bin/memory-store-daemon` in `.#memory-store` is the recipe for starting the daemon, so a deployment runs the bin
+instead of carrying its own copy. It reads everything from the environment. It fills in `UV_PROJECT_ENVIRONMENT` (under
+`XDG_STATE_HOME`, falling back to `~/.local/state`), `FASTEMBED_CACHE_PATH`, and `MEMORY_CURSOR_HOOK_COMMAND` (the
+package's own hook) when they are unset. It picks the interpreter when `UV_PYTHON` is unset, puts the package's
+`lib/memory-store` first on `PYTHONPATH`, builds the venv from `uv.lock`, and execs the daemon. On Linux it comes down
+to this, with `<app-src>` standing for the package's `lib/memory-store`:
 
 ```sh
 export UV_PYTHON=<nixpkgs python>/bin/python3.12
@@ -273,38 +295,45 @@ uv sync --frozen --project <app-src>
 exec uv run --frozen --no-sync --project <app-src> python3 <app-src>/memory_store/server/daemon.py
 ```
 
-The environment contract, with the home-manager module's daemon defaults:
+On darwin the bin sets `UV_PYTHON_PREFERENCE=only-managed` instead of pinning a python, because uv's own CPython loads
+`sqlite-vec` there.
 
-| Variable                         | What it carries                                                                                                                                                         | Default                          |
-| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| `MEMORY_MCP_PORT`                | The daemon's HTTP listen port — the daemon binds 127.0.0.1 unconditionally, so the number is the only thing a host chooses                                              | `17173`                          |
-| `MEMORY_DATA_DIR`                | The SQLite store and the rendered floor                                                                                                                                 | `~/.local/services/memory/data`  |
-| `MEMORY_QUEUE_DIR`               | The capture queue the clients append to                                                                                                                                 | `~/.local/services/memory/queue` |
-| `MEMORY_HUB_URL`                 | The hub relay to sync with; empty keeps a local-only store: nothing queues for push and no sync cycle runs                                                              | empty                            |
-| `MEMORY_EMBEDDING_MODEL`         | The fastembed model for recall vectors; its dimension is written into the store the first time the store is created, so changing it later is a migration, not a setting | `BAAI/bge-small-en-v1.5`         |
-| `MEMORY_EMBEDDING_DIM`           | Vector width, needed only for models outside the known-dimension table                                                                                                  | unset                            |
-| `MEMORY_LLM_BASE_URL`            | OpenAI-compatible endpoint for consolidation; empty disables summarizing                                                                                                | empty                            |
-| `MEMORY_LLM_MODEL`               | The model name at that endpoint                                                                                                                                         | empty                            |
-| `MEMORY_LLM_TIMEOUT`             | Ceiling, in seconds, on one summarize call                                                                                                                              | `300`                            |
-| `MEMORY_LLM_EXTRA_BODY`          | A JSON object merged into every chat-completion request                                                                                                                 | empty                            |
-| `MEMORY_CONSOLIDATION_IDLE_SECS` | How quiet a session must be before its turns are summarized                                                                                                             | `600`                            |
-| `MEMORY_SPAN_LOG`                | The daemon's span-log level: `debug`, `info`, or `error`                                                                                                                | `info`                           |
-| `MEMORY_TOOL_HOLDS`              | Whether a tool rule may refuse a bound tool's first call in a conversation; `0` makes every tool rule informational                                                     | `1`                              |
-| `MEMORY_MACHINE_ID`              | The origin stamp on records; the hostname when unset                                                                                                                    | unset                            |
-| `MEMORY_HUB_API_KEY`             | The hub's credential — secret-file territory (agenix/sops), not cleartext config                                                                                        | empty                            |
-| `FASTEMBED_CACHE_PATH`           | Where fastembed caches the embedding model                                                                                                                              | `~/.cache/fastembed`             |
-| `UV_CACHE_DIR`                   | uv's cache for the venv bootstrap; its stock location is `~/.cache/uv`                                                                                                  | unset                            |
-| `UV_PROJECT_ENVIRONMENT`         | Where uv builds the venv — the nix store path holding the app package is read-only, so a host recipe always sets this                                                   | unset                            |
-| `UV_PYTHON`                      | The interpreter uv builds and runs the app with                                                                                                                         | unset (the recipe above pins it) |
+The environment contract, with the daemon's and the launcher's defaults:
+
+| Variable                         | What it carries                                                                                                                                                         | Default                               |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `MEMORY_MCP_PORT`                | The daemon's HTTP listen port — the daemon binds 127.0.0.1 unconditionally, so the number is the only thing a host chooses                                              | `17173`                               |
+| `MEMORY_DATA_DIR`                | The SQLite store and the rendered floor                                                                                                                                 | `~/.local/services/memory/data`       |
+| `MEMORY_QUEUE_DIR`               | The capture queue the clients append to                                                                                                                                 | `~/.local/services/memory/queue`      |
+| `MEMORY_HUB_URL`                 | The hub relay to sync with; empty keeps a local-only store: nothing queues for push and no sync cycle runs                                                              | empty                                 |
+| `MEMORY_EMBEDDING_MODEL`         | The fastembed model for recall vectors; its dimension is written into the store the first time the store is created, so changing it later is a migration, not a setting | `BAAI/bge-small-en-v1.5`              |
+| `MEMORY_EMBEDDING_DIM`           | Vector width, needed only for models outside the known-dimension table                                                                                                  | unset                                 |
+| `MEMORY_LLM_BASE_URL`            | OpenAI-compatible endpoint for consolidation; empty disables summarizing                                                                                                | empty                                 |
+| `MEMORY_LLM_MODEL`               | The model name at that endpoint                                                                                                                                         | empty                                 |
+| `MEMORY_LLM_TIMEOUT`             | Ceiling, in seconds, on one summarize call                                                                                                                              | `300`                                 |
+| `MEMORY_LLM_EXTRA_BODY`          | A JSON object merged into every chat-completion request                                                                                                                 | empty                                 |
+| `MEMORY_CONSOLIDATION_IDLE_SECS` | How quiet a session must be before its turns are summarized                                                                                                             | `600`                                 |
+| `MEMORY_SPAN_LOG`                | The daemon's span-log level: `debug`, `info`, or `error`                                                                                                                | `info`                                |
+| `MEMORY_TOOL_HOLDS`              | Whether a tool rule may refuse a bound tool's first call in a conversation; `0` makes every tool rule informational                                                     | `1`                                   |
+| `MEMORY_MACHINE_ID`              | The origin stamp on records; the hostname when unset                                                                                                                    | unset                                 |
+| `MEMORY_HUB_API_KEY`             | The hub's credential — secret-file territory (agenix/sops), not cleartext config                                                                                        | empty                                 |
+| `MEMORY_FLOOR_RULE_PATH`         | Where the daemon renders the floor as an always-applied Cursor rule; empty renders none                                                                                 | empty                                 |
+| `MEMORY_CURSOR_HOOKS_PATH`       | Cursor's `hooks.json`, where the daemon keeps its tool-time entries current; empty leaves Cursor's hooks alone                                                          | empty                                 |
+| `MEMORY_CURSOR_HOOK_COMMAND`     | The hook command those entries run                                                                                                                                      | the package's own hook                |
+| `FASTEMBED_CACHE_PATH`           | Where fastembed caches the embedding model                                                                                                                              | `~/.cache/fastembed`                  |
+| `UV_CACHE_DIR`                   | uv's cache for the venv bootstrap; its stock location is `~/.cache/uv`                                                                                                  | unset                                 |
+| `UV_PROJECT_ENVIRONMENT`         | Where uv builds the venv — the nix store path holding the app package is read-only, so it always points outside it                                                      | `~/.local/state/memory-store/venv`    |
+| `UV_PYTHON`                      | The interpreter uv builds and runs the app with                                                                                                                         | unset (the launcher pins it on Linux) |
 
 On a hardened host (`ProtectSystem=strict`, as systemd spells the idea), the paths that take writes must sit inside the
 service's grants: the state directory (the venv), `MEMORY_DATA_DIR`, `MEMORY_QUEUE_DIR`, `FASTEMBED_CACHE_PATH`, and
 `UV_CACHE_DIR`. The two directory defaults above live under a home directory, which a system service should not touch,
 so a host recipe relocates them together and grants them in one place — `StateDirectory`/`ReadWritePaths` wiring on
 systemd, the equivalents on other inits. The same grant set needs the cache paths, since both take writes during
-startup; create the directories before the first start, because the daemon itself only guarantees the queue dir.
+startup. The daemon creates its data and queue directories itself, and the launcher creates the venv's parent and the
+fastembed cache, but none of them can create a directory the grants forbid.
 
-Two notes the home-manager module documents and this recipe inherits:
+Two notes on the recipe:
 
 - The store loads `sqlite-vec` through python's loadable-extension hook. NixOS refuses uv's own managed CPython (a
   dynamically linked binary; the service crash-loops with exit 2), which is why `UV_PYTHON` points at a nixpkgs python:
@@ -314,7 +343,3 @@ Two notes the home-manager module documents and this recipe inherits:
 - The first start needs network: `uv sync --frozen` resolves the dependency set from `uv.lock` and populates
   `UV_PROJECT_ENVIRONMENT` and `UV_CACHE_DIR` from the package index. Later starts run offline — uv re-syncs from the
   warm cache and then execs the daemon.
-
-`nix/hm-module.nix` is the readable reference implementation of the same recipe: its Linux branch carries this exact
-export ordering and the writable-path layout in one place. Any consumer of the same shape can point at this section
-instead of carrying its own copy of the recipe, so a change to how the daemon starts has to land once rather than twice.

@@ -29,7 +29,7 @@
 //   response goes out — the pass's reads and mails never wait inside
 //   the request.
 //
-// The bind is a module option defaulting to loopback (the adopter-first
+// The bind defaults to loopback (the adopter-first
 // shape: zero infra change, polling stays the backstop for a forge that
 // cannot reach the host). Making the receiver reachable — an LAN
 // allow-list, a tunnel front — is the deployment's choice, and the hook
@@ -223,9 +223,9 @@ export class WebhookReceiver {
   }
 }
 
-// The receiver's start: the bind is the caller's (the module option's
-// default is loopback; a deployment's reachability choice names
-// something else), and the promise resolves once listening so the
+// The receiver's start: the bind is the caller's (the daemon's default
+// is loopback; a deployment's reachability choice names something
+// else), and the promise resolves once listening so the
 // daemon's log names a live url.
 export const startWebhookReceiver = async ({
   host = "127.0.0.1",

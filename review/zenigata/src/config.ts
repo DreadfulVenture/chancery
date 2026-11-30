@@ -217,9 +217,8 @@ function splitCsv(value: string): string[] {
  * The account-name shape the deployment's identity variables carry: a
  * conservative charset (letters, digits, dot, underscore, hyphen,
  * starting with a letter or digit), minus the comma the CSV rendering
- * cannot carry. The module's option type enforces the same pattern at
- * eval time; this re-check catches a value set in the environment by
- * hand, at boot, naming the variable and the offending entry.
+ * cannot carry. The check runs at boot, naming the variable and the
+ * offending entry.
  */
 const accountNameSchema = z
   .string()
@@ -318,8 +317,9 @@ function refuseForeignVariables(env: Record<string, string | undefined>): void {
 
 /** Parse configuration from an environment-shaped record. */
 // The config's construction from the validated reads: every field is one
-// named environment variable through the schema helpers above. The
-// literals' defaults are the deployment surface the hm-module renders.
+// named environment variable through the schema helpers, and the
+// literals' defaults are what a deployment gets for a variable it leaves
+// unset.
 function configFrom(
   env: Record<string, string | undefined>,
   stateDir: string,

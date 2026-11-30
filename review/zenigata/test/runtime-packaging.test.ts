@@ -33,8 +33,7 @@ describe("the runtime package's self-contained config layout", () => {
     expect(runtime).toContain(`writeText "opencode.json"`);
     // No second config file ships in the layout, and no env var carries
     // an override: the deployment's own file layers through the serve's
-    // native two-file precedence, placed there by the deployment's
-    // module option.
+    // native two-file precedence, in a directory the deployment composes.
     expect(runtime).not.toMatch(/ln -s[^\n]*opencode\.jsonc/);
     expect(runtime).not.toContain("OPENCODE_CONFIG_OVERRIDES");
     expect(runtime).not.toContain("OPENCODE_CONFIG=");
@@ -58,7 +57,7 @@ describe("the runtime package's self-contained config layout", () => {
   it("ships the stack launcher the service's ExecStart runs", () => {
     expect(runtime).toContain('writeShellScriptBin "zenigata-stack"');
     // The launcher's config-home default is the package's own layout; a
-    // deployment pointing the unit at its composed two-file directory
+    // deployment pointing the service at its composed two-file directory
     // overrides the location, not the content.
     expect(runtime).toContain("OPENCODE_CONFIG_DIR");
     expect(runtime).toContain("OPENCODE_PASSWORD");

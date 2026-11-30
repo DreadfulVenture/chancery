@@ -3,9 +3,9 @@
 `oc-wake` is a CLI bin that delivers one wake prompt to an opencode session when a watched process exits (PRJ-383 review
 163 reversed the trigger: no timers — the wake follows completion, not a delay; review 179 shaped the watchdog; review
 189 moved the packaging). It ships as its own package, not the memory plugin's: `wake/oc-wake/package.nix` wraps the bin
-with the package's own nodejs, so `oc-wake` on PATH never depends on the user's node — the home-manager module puts the
-package on PATH under `services.memory-store.*opencode.enable`. The bin creates its state dir lazily, so the package
-carries no state paths. The intended use is composition with a background job:
+with the package's own nodejs, so `oc-wake` on PATH never depends on the user's node; putting the package on PATH is the
+deployment's job. The bin creates its state dir lazily, so the package carries no state paths. The intended use is
+composition with a background job:
 
 ```
 long-check & oc-wake --on-exit $! --message "done, look"

@@ -141,11 +141,11 @@ class MainPackageTests(unittest.TestCase):
 
     def test_client_assets_ship_in_their_own_packages(self):
         # The plugin and the guidance assets are real packages — the
-        # distribution boundary consumers that are not home-manager build
-        # against — and the daemon package no longer carries them: one
-        # shipper per artifact, or two copies drift.
+        # distribution boundary every deployment builds against — and the
+        # daemon package does not carry them: one shipper per artifact, or
+        # two copies drift.
         plugin = (ROOT.parent / "opencode-client" / "package.nix").read_text(encoding="utf-8")
-        self.assertIn("/*.ts", plugin)
+        self.assertIn('file.hasExt "ts"', plugin)
         assets = (REPO / "nix" / "opencode-assets.nix").read_text(encoding="utf-8")
         self.assertIn("../writs/skills", assets)
         self.assertIn("../writs/agents", assets)

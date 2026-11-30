@@ -1,12 +1,10 @@
 /**
- * The rendered-config check's engine (PRJ-505). The flake's
- * `zenigata-rendered-config` check evaluates the NixOS module, renders one
- * test deployment's unit environment to a JSON file, and hands three files
- * to `zenigata --check-config`: the rendered environment, the unit's own
- * environment file, and the identity list that deployment carries. This
+ * The config check's engine (PRJ-505). `zenigata --check-config` takes
+ * three files: a deployment's plain environment as JSON, its secrets
+ * file, and the identity list that deployment carries. The flake's
+ * `zenigata-check-config` check runs it over a fixture deployment. This
  * module composes the first two the way a deployed boot composes them —
- * systemd layers the EnvironmentFile over the unit's plain environment —
- * and validates the composition through loadConfig, the same schema every
+ * the secrets file layered over the plain environment — and validates the composition through loadConfig, the same schema every
  * boot pays. The check pins the lineage declaration: the memory URL
  * must carry `app=zenigata&initiator=agent`, the shape docs/deployment.md
  * pins. The `initiator` value is how the deployment tells the gate its
@@ -109,9 +107,9 @@ export function readIdentityExpectations(path: string): IdentityExpectations {
 /**
  * Validate one rendered deployment the boot path validates itself: the
  * composition must load clean, its memory URL must carry the lineage
- * gate's declaration, and the identity list must equal the array the test
- * deployment sets — the expectation pins what the module actually
- * rendered, not what its condition happened to produce.
+ * gate's declaration, and the identity list must equal the array the
+ * deployment expects — the expectation pins what the environment
+ * actually carries, not what a condition happened to produce.
  */
 export function checkRenderedConfig(input: {
   rendered: Record<string, string | undefined>;

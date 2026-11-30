@@ -67,17 +67,19 @@ npm test
 npm run build
 ```
 
-## Deployment (NixOS)
+## Deployment
 
-The flake exports `packages.forgejo-adapter` and `nixosModules.forgejo-adapter`. Enable `services.forgejo-adapter` and
-point it at the Forgejo instance and Zenigata intake. The module takes `forgeBaseUrl` from the deployer with no upstream
-default and defaults `zenigataIntakeUrl` to `http://127.0.0.1:8471` (base only; the adapter appends the intake path
-`/v1/events` itself). Non-secret knobs are module options (`listenPort`, `stateDir`, `forgeBaseUrl`,
-`zenigataIntakeUrl`, optional `requestTimeoutMs`); the service binds loopback only.
+The flake exports `packages.forgejo-adapter`, whose `bin/forgejo-adapter` is the whole service. The deployment runs it
+under its own service manager, restarts it on failure, and sets its environment:
 
-`services.forgejo-adapter.secretsFile` is an environment file carrying the required secret tokens: `FORGEJO_TOKEN`,
-`ZENIGATA_ADAPTER_TOKEN`, `FORGEJO_WEBHOOK_SECRET`, and `ZENIGATA_EVENT_TOKEN` (for inbound delivery to zenigata). Keep
-those secrets out of the Nix store.
+- `FORGEJO_BASE_URL` (required): the Forgejo instance. There is no default.
+- `ZENIGATA_INTAKE_URL` (required): Zenigata's base URL, for example `http://127.0.0.1:8471`. The adapter appends
+  `/v1/events` itself, so a value already ending in `/v1/events` double-paths every delivery.
+- `FORGEJO_ADAPTER_LISTEN_PORT` (default `8472`) and `FORGEJO_ADAPTER_REQUEST_TIMEOUT_MS` (default `30000`). The service
+  binds loopback only.
+- The secrets, from a file the service manager reads and never from the Nix store: `FORGEJO_TOKEN`,
+  `ZENIGATA_ADAPTER_TOKEN`, `FORGEJO_WEBHOOK_SECRET`, and `ZENIGATA_EVENT_TOKEN` (for inbound delivery to zenigata). All
+  four are required.
 
 **Forgejo webhook registration (per repository, Forgejo-side):** in each repo the adapter serves, add a webhook pointing
 at the adapter's inbound endpoint `POST /webhooks/forgejo`, set the webhook secret to the same `FORGEJO_WEBHOOK_SECRET`,

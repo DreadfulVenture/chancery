@@ -6,9 +6,16 @@ This is a monorepo for multiple agent tooling projects.
 
 When a design in this repo needs background, periodic, watching, or scheduled behavior, name the product that owns that
 behavior before choosing where it runs. Chancery is a monorepo of multiple products: the memory daemon and its plugin,
-zenigata (`review/zenigata`), the forgejo-adapter (`review/forgejo-adapter`), the skill tree (`writs/skills`), and the
-nix modules (`nix/`). Each product owns its own surface. If no product owns the behavior, choosing that product's home
-is part of the design, not an afterthought.
+zenigata (`review/zenigata`), the forgejo-adapter (`review/forgejo-adapter`), the mail-watcher and its daemon
+(`watch/mail-watcher`), the director (`coordinate/director`), and the skill tree (`writs/skills`). Each product owns its
+own surface. If no product owns the behavior, choosing that product's home is part of the design, not an afterthought.
+
+## Chancery ships packages, not deployments
+
+The flake exports packages, checks, and the `opencodeConfig` fragment. It carries no NixOS or home-manager modules and
+no service units: each deployment links the packages, sets their environment, and runs their bins under its own service
+manager. A product's deployment contract (its environment variables, the files it reads, the bins a service runs) lives
+in that product's README or docs, so a deployment can wire it without reading nix.
 
 ## The memory daemon is not a hosting service
 

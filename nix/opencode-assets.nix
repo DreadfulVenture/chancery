@@ -1,8 +1,9 @@
-# The OpenCode guidance assets as one package — agents, commands, and the
-# skills both clients take — so consumers that render OpenCode config
-# themselves take a real artifact dependency instead of reaching into this
-# repo's tree. The assets come from the writs tree (writs/skills,
-# writs/agents, writs/commands); the director agent is the one exception —
+# The agent guidance assets as one package — agents, commands, the working
+# rules as OpenCode instruction files and as Cursor rules, and the skills
+# both clients take — so a deployment takes a real artifact dependency
+# instead of reaching into this repo's tree. The assets come from the writs
+# tree (writs/skills, writs/agents, writs/commands, writs/instructions) and
+# the memory contract; the director agent is the one exception —
 # it ships from the director package (coordinate/director), so the director
 # product owns its agent (PRJ-453).
 #
@@ -97,19 +98,61 @@ let
         rm "$out/share/skills.${host}/${name}/cursor.md" "$out/share/skills.${host}/${name}/opencode.md"
       '') clientBlockSkills
     );
+
+  # Named one by one: writs/instructions also holds NOTICE.md, which must
+  # never load as an instruction.
+  ruleNames = [
+    "writing"
+    "delivery"
+    "code"
+    "comments"
+    "communication"
+    "review"
+  ];
+
+  # The frontmatter belongs to Cursor and the bodies to the shipped rules, so
+  # the rules stay plain markdown in the repo and are wrapped here.
+  cursorRule =
+    file: name: description:
+    writeText name ''
+      ---
+      description: ${description}
+      alwaysApply: true
+      ---
+
+      ${builtins.readFile file}
+    '';
+
+  cursorRules = [
+    (cursorRule ../memory/store/instructions/memory.md "memory.mdc"
+      "How the memory tools work and when to use them"
+    )
+    (cursorRule ../writs/instructions/writing.md "writing.mdc" "The writing rule for agent prose")
+  ];
 in
 runCommand "memory-store-opencode"
   {
     meta = {
-      description = "OpenCode guidance assets (agents, commands, skills)";
+      description = "Agent guidance assets (agents, commands, skills, rules)";
       platforms = lib.platforms.all;
     };
   }
   (
     ''
-      mkdir -p "$out/share/opencode/agents" "$out/share/opencode/commands"
+      mkdir -p "$out/share/opencode/agents" "$out/share/opencode/commands" \
+        "$out/share/opencode/rules" "$out/share/cursor/rules"
       cp ${../writs/agents}/*.md "$out/share/opencode/agents/"
       cp ${../writs/commands}/*.md "$out/share/opencode/commands/"
     ''
+    + lib.concatStrings (
+      map (name: ''
+        cp ${../writs/instructions + "/${name}.md"} "$out/share/opencode/rules/${name}.md"
+      '') ruleNames
+    )
+    + lib.concatStrings (
+      map (rule: ''
+        cp ${rule} "$out/share/cursor/rules/${rule.name}"
+      '') cursorRules
+    )
     + lib.concatStrings (map installForHost clients)
   )

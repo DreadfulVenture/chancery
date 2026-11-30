@@ -17,38 +17,16 @@
     # tracks the branch's opencode, and a semantic break against the
     # driver lands red on the lock PR.
     opencode-nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # Only the checks build anything from this; the module itself takes
-    # home-manager's option set from whoever imports it.
-    home-manager = {
-      url = "github:nix-community/home-manager/release-26.05";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
     inputs@{ self, flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
       flake = {
-        # The deployment belongs to the thing being deployed: the launchd agent,
-        # the Cursor hook events, and the MCP entry are all memory-store's own
-        # contract, so a consumer imports this and sets options rather than
-        # reimplementing the wiring against this repo's layout.
-        homeManagerModules.default = import ./nix/hm-module.nix { inherit self; };
-
-        # The Zenigata review bot's NixOS module, its forge adapter, and
-        # the watcher daemon (PRJ-540): the standalone watcher that holds
-        # the forge and source tokens and serves the credential-free
-        # local route the session-side tools proxy to.
-        nixosModules = {
-          zenigata = import ./nix/zenigata-module.nix;
-          forgejo-adapter = import ./nix/forgejo-adapter-module.nix;
-          watcher-daemon = import ./nix/watcher-daemon-module.nix;
-        };
-
         # The config contribution other repos overlay onto their own OpenCode
         # configuration: plan-mode permissions, the watched instruction files
-        # (the contract materialized by the hm-module, the floor rendered by
-        # the daemon), the director tooling's deny floor with the ticket
+        # (the contract and the rules the deployment places at these paths,
+        # the floor rendered by the daemon), the director tooling's deny floor with the ticket
         # resolver's read-only allows, and the plugin entries naming the
         # director and linear-adapter packages' store paths. Keyed by system,
         # because the plugin entries are per-system store paths: a deployment
@@ -198,8 +176,7 @@
             zenigata-runtime = pkgs.callPackage ./review/zenigata/runtime.nix {
               # callPackage'd again rather than read from config.packages:
               # referencing an attribute of the set being defined loops
-              # the evaluation (the same trap the hm-module check's
-              # comment records).
+              # the evaluation.
               zenigata = pkgs.callPackage ./review/zenigata/package.nix { };
               opencodeServe = inputs.opencode-nixpkgs.legacyPackages.${pkgs.system}.opencode;
               opencodeAssets = pkgs.callPackage ./nix/opencode-assets.nix { };
@@ -288,70 +265,50 @@
               esac
             '';
 
-            # The rendered-config gate (PRJ-505): the NixOS module renders a
-            # test deployment carrying the humans list — neutral names —
-            # and the runtime's own
-            # bin validates the rendered environment: `zenigata
-            # --check-config` composes the unit environment with the unit's
-            # own environment file, parsing that file's plain KEY=VALUE
-            # form only — a subset of the EnvironmentFile reader systemd
-            # runs at boot, and the form the test file carries — and runs
-            # the composition through loadConfig, the same schema every
-            # boot pays. The lineage declaration rides along, and this
-            # check is the only enforcement `app=zenigata` has: the
-            # module's own assertion pins the initiator=agent infix alone,
-            # and this check's eval never evaluates the module's
-            # assertions. The deployed deployment's real values are its
-            # own tree's business.
-            zenigata-rendered-config =
+            # The config gate (PRJ-505): `zenigata --check-config` composes a
+            # fixture deployment's plain environment with its secrets file,
+            # parsing that file's plain KEY=VALUE form only — a subset of
+            # what systemd's EnvironmentFile reader accepts, and the form
+            # the fixture carries — and runs the composition through
+            # loadConfig, the same schema every boot pays. The check pins
+            # the memory URL's lineage declaration (app=zenigata and
+            # initiator=agent) and the humans list, with neutral names. A
+            # real deployment's values are its own tree's business; it can
+            # run the same bin over its own files.
+            zenigata-check-config =
               let
-                # One source for both sides of the check: the test
-                # deployment's options and the expectation file the bin
-                # compares the rendered list against.
+                # One source for both sides of the check: the fixture's
+                # environment and the expectation file the bin compares
+                # the parsed list against.
                 identity = {
                   humans = [ "example-user" ];
                 };
-                eval = inputs.nixpkgs.lib.nixosSystem {
-                  inherit (pkgs) system;
-                  modules = [
-                    self.nixosModules.zenigata
-                    {
-                      services.zenigata = {
-                        enable = true;
-                        package = config.packages.zenigata-runtime;
-                        allowedLogins = [ "example-user" ];
-                        inherit (identity) humans;
-                        adapterUrl = "http://adapter.invalid";
-                        forgeUrl = "https://forge.example.com";
-                        memoryUrl = "http://127.0.0.1:28132/mcp?app=zenigata&initiator=agent";
-                        overrideConfig = pkgs.writeText "zenigata-rendered-config-override" ''
-                          {}
-                        '';
-                        secretsFile = pkgs.writeText "zenigata-rendered-config-secrets" ''
-                          ZENIGATA_EVENT_TOKEN=event-secret
-                          ZENIGATA_ADAPTER_TOKEN=adapter-secret
-                        '';
-                      };
-                    }
-                  ];
-                };
-              in
-              pkgs.runCommand "zenigata-rendered-config-check"
-                {
-                  renderedEnvironment = pkgs.writeText "zenigata-rendered-environment.json" (
-                    builtins.toJSON eval.config.systemd.services.zenigata.environment
-                  );
-                  # The unit's own environment file: the bin composes it
-                  # over the unit environment the way the boot's
-                  # EnvironmentFile does.
-                  environmentFile = eval.config.services.zenigata.secretsFile;
-                  identityWant = pkgs.writeText "zenigata-rendered-config-want.json" (builtins.toJSON identity);
-                }
-                ''
-                  ${config.packages.zenigata}/bin/zenigata --check-config \
-                    "$renderedEnvironment" "$environmentFile" "$identityWant"
-                  touch "$out"
+                environment = pkgs.writeText "zenigata-check-config-environment.json" (
+                  builtins.toJSON {
+                    ZENIGATA_LISTEN_PORT = "8471";
+                    ZENIGATA_STATE_DIR = "/var/lib/zenigata";
+                    OPENCODE_SERVE_PORT = "8473";
+                    ZENIGATA_ALLOWED_LOGINS = "example-user";
+                    ZENIGATA_HUMANS = lib.concatStringsSep "," identity.humans;
+                    ZENIGATA_ADAPTER_URL = "http://adapter.invalid";
+                    ZENIGATA_FORGE_URL = "https://forge.example.com";
+                    ZENIGATA_MEMORY_URL = "http://127.0.0.1:28132/mcp?app=zenigata&initiator=agent";
+                    ZENIGATA_REVIEW_TIMEOUT_SECONDS = "1800";
+                    ZENIGATA_AGENT = "zenigata-reviewer";
+                    HOME = "/var/lib/zenigata";
+                  }
+                );
+                secrets = pkgs.writeText "zenigata-check-config-secrets" ''
+                  ZENIGATA_EVENT_TOKEN=event-secret
+                  ZENIGATA_ADAPTER_TOKEN=adapter-secret
                 '';
+                identityWant = pkgs.writeText "zenigata-check-config-want.json" (builtins.toJSON identity);
+              in
+              pkgs.runCommand "zenigata-check-config-check" { } ''
+                ${config.packages.zenigata}/bin/zenigata --check-config \
+                  ${environment} ${secrets} ${identityWant}
+                touch "$out"
+              '';
 
             # The status UI's notification consumption (PRJ-502), evaluated
             # from the BUILT package: the vitest suite runs the notifier
@@ -457,27 +414,6 @@
               " && touch "$out"
             '';
 
-            # The watcher daemon module's assertions (PRJ-540, zenigata
-            # reviews 700 and 709): the check
-            # (nix/watcher-daemon-assertions.nix) runs one bare eval per
-            # refusal the module must fire — a token at each of the five
-            # source placements (the forge's top-level forgeToken and a
-            # token inside each of the four source blocks), and a
-            # forgotten opencodeUrl, which the empty default routes to
-            # the module's own assertion — plus a clean control that
-            # must pass with no refusal at all.
-            watcher-daemon-assertions-check = pkgs.runCommand "watcher-daemon-assertions-check" { } ''
-              # The eval-only nix invocation redirects its state dirs to
-              # the build's tmp: the sandbox grants no /nix/var writes.
-              export NIX_STATE_DIR="$TMPDIR/state"
-              export NIX_CONF_DIR="$TMPDIR/conf"
-              export HOME="$TMPDIR/home"
-              ${pkgs.nix}/bin/nix-instantiate --eval --strict \
-                --arg modulePath ${./nix/watcher-daemon-module.nix} \
-                --arg nixpkgsPath ${pkgs.path} \
-                ${./nix/watcher-daemon-assertions.nix} && touch "$out"
-            '';
-
             # The director's own surface load: the packaged entry must be a
             # plugin OpenCode can activate (id, setup), and the packaged
             # agent definition and skills must parse with the module's own
@@ -564,38 +500,113 @@
             # shell or a published runtime.
             agenix-secrets = config.packages.agenix-secrets-helper.suite;
 
-            # The module carries two service backends and only one of them has a
-            # person running it daily. `nix flake check` covers the current
-            # system alone unless asked for --all-systems, so this guards the
-            # systemd half on Linux CI and the launchd half whenever it is run
-            # from a mac; neither platform covers the other.
-            hm-module =
-              (inputs.home-manager.lib.homeManagerConfiguration {
-                inherit pkgs;
-                # Imported straight from the file rather than through
-                # self.homeManagerModules, and given the package explicitly:
-                # reaching into self from perSystem forces the flake outputs
-                # that perSystem is still producing, and the evaluation loops.
-                modules = [
-                  (import ./nix/hm-module.nix { inherit self; })
-                  {
-                    home = {
-                      username = "ci";
-                      homeDirectory = if pkgs.stdenv.hostPlatform.isDarwin then "/Users/ci" else "/home/ci";
-                      stateVersion = "25.05";
-                      # Nobody activates this generation, so the usual nudge to
-                      # match stateVersion to the nixpkgs release is just noise.
-                      enableNixpkgsReleaseCheck = false;
-                    };
-                    services.memory-store = {
-                      enable = true;
-                      package = config.packages.memory-store;
-                      cursor.enable = true;
-                      opencode.enable = true;
-                    };
+            # Every package meant for a scanned plugins dir has to load the way
+            # OpenCode loads it: each top-level entry under
+            # share/opencode/plugins is a plugin of its own, a .ts or .js file
+            # or a directory resolving through its package.json exports. A
+            # helper module shipped beside its entry fails here instead of
+            # failing to load on every start.
+            scanned-plugins-load =
+              let
+                scanned = pkgs.writeText "scanned-plugin-packages.json" (
+                  builtins.toJSON {
+                    memory-store-plugin = "${config.packages.memory-store-plugin}";
+                    plan-reminder = "${config.packages.plan-reminder}";
+                    discovery-reminder = "${config.packages.discovery-reminder}";
                   }
-                ];
-              }).activationPackage;
+                );
+              in
+              pkgs.runCommand "scanned-plugins-load-check" { } ''
+                ${pkgs.nodejs_24}/bin/node --input-type=module -e "
+                  import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+                  const fail = (message) => {
+                    console.error(message);
+                    process.exit(1);
+                  };
+                  const packages = JSON.parse(readFileSync('${scanned}', 'utf8'));
+                  for (const [pkg, root] of Object.entries(packages)) {
+                    const dir = root + '/share/opencode/plugins';
+                    if (!existsSync(dir)) fail(pkg + ' has no share/opencode/plugins directory');
+                    const names = readdirSync(dir);
+                    if (names.length === 0) fail(pkg + ' ships nothing in share/opencode/plugins');
+                    for (const name of names) {
+                      const source = dir + '/' + name;
+                      let entry = source;
+                      if (statSync(source).isDirectory()) {
+                        if (!existsSync(source + '/package.json')) {
+                          fail(pkg + ': plugins dir folder ' + name + ' has no package.json');
+                        }
+                        const manifest = JSON.parse(readFileSync(source + '/package.json', 'utf8'));
+                        const target = manifest.exports?.['.'];
+                        if (!manifest.name || typeof target !== 'string') {
+                          fail(pkg + ': plugins dir folder ' + name + ' has no package.json name and exports entry');
+                        }
+                        entry = source + '/' + target;
+                      } else if (!/\.(ts|js)$/.test(name)) {
+                        fail(pkg + ': plugins dir entry ' + name + ' is neither a plugin file nor a plugin folder');
+                      }
+                      const plugin = (await import(entry)).default;
+                      const hasHook = typeof plugin?.setup === 'function' || typeof plugin?.effect === 'function';
+                      if (typeof plugin?.id !== 'string' || !hasHook) {
+                        fail(pkg + ': plugins dir entry ' + name + ' loads, but exports no plugin with an id and a setup or effect function');
+                      }
+                    }
+                  }
+                " && touch "$out"
+              '';
+
+            # The daemon launcher and the Cursor registrar run from the
+            # package's own layout: each bin has to point at files the
+            # package ships, so a layout slip fails here instead of on a
+            # deployed host's first start.
+            memory-store-bins = pkgs.runCommand "memory-store-bins-check" { } ''
+              pkg=${config.packages.memory-store}
+              for bin in memory-store-daemon memory-store-cursor-register; do
+                if [ ! -x "$pkg/bin/$bin" ]; then
+                  echo "memory-store ships no executable bin/$bin" >&2
+                  exit 1
+                fi
+              done
+              for file in memory_store/server/daemon.py clients/cursor/hook uv.lock; do
+                if [ ! -e "$pkg/lib/memory-store/$file" ]; then
+                  echo "memory-store's launcher points at lib/memory-store/$file, which the package does not ship" >&2
+                  exit 1
+                fi
+              done
+              if ! grep -q "src=$pkg/lib/memory-store" "$pkg/bin/memory-store-daemon"; then
+                echo "bin/memory-store-daemon does not run the package's own lib/memory-store" >&2
+                exit 1
+              fi
+              HOME="$TMPDIR" "$pkg/bin/memory-store-cursor-register" >/dev/null
+              ${pkgs.jq}/bin/jq -e --arg hook "$pkg/lib/memory-store/clients/cursor/hook" \
+                '.hooks.beforeSubmitPrompt == [{command: $hook}] and (.hooks | has("preToolUse") | not)' \
+                "$TMPDIR/.cursor/hooks.json" >/dev/null || {
+                echo "bin/memory-store-cursor-register did not register the package's own hook for the conversation events alone" >&2
+                exit 1
+              }
+              ${pkgs.jq}/bin/jq -e '.mcpServers.memory.url == "http://127.0.0.1:17173/mcp?app=cursor&initiator=human"' \
+                "$TMPDIR/.cursor/mcp.json" >/dev/null || {
+                echo "bin/memory-store-cursor-register did not register the memory MCP server" >&2
+                exit 1
+              }
+              touch "$out"
+            '';
+
+            # The memory client ships as exactly one plugin folder, so nothing
+            # beside it lands in a scanned plugins dir.
+            memory-store-plugin-layout = pkgs.runCommand "memory-store-plugin-layout-check" { } ''
+              plugins=${config.packages.memory-store-plugin}/share/opencode/plugins
+              entries="$(ls -A "$plugins")"
+              if [ "$entries" != memory ] || [ ! -d "$plugins/memory" ]; then
+                echo "memory-store-plugin places more than the memory folder in its plugins dir: $entries" >&2
+                exit 1
+              fi
+              if [ ! -f "$plugins/memory/index.ts" ] || [ ! -f "$plugins/memory/package.json" ]; then
+                echo "memory-store-plugin's folder has no index.ts entry or package.json" >&2
+                exit 1
+              fi
+              touch "$out"
+            '';
           };
 
           devShells.default = pkgs.mkShell {

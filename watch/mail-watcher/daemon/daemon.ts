@@ -26,8 +26,7 @@
 //   its hooks against the url that reachability choice produces).
 // - WATCHER_WEBHOOK_SECRET: the webhook receiver's shared secret, read
 //   from the environment alone — the secrets file feeds it, never the
-//   rendered settings (the module refuses a webhook secret in
-//   settings). Empty or absent fails closed: the receiver answers
+//   config file, which a nix deployment renders world-readable. Empty or absent fails closed: the receiver answers
 //   every delivery 403 and says so, rather than serving an unverified
 //   one.
 // - WATCHER_OPENCODE_URL / WATCHER_OPENCODE_PASSWORD (or the host's
@@ -217,9 +216,8 @@ export const main = async (argv: string[] = []) => {
     argOf(argv, "--webhook-bind") ??
     process.env.WATCHER_WEBHOOK_BIND ??
     WEBHOOK_BIND_DEFAULT;
-  // The secret rides the environment alone (the secrets file feeds the
-  // unit's EnvironmentFile); there is no flag for it, and a
-  // config-file placement is what the module's assertion refuses.
+  // The secret rides the environment alone: a flag would show it in the
+  // process list, and the config file may be world-readable.
   const webhookSecret = process.env.WATCHER_WEBHOOK_SECRET ?? "";
 
   let daemon;

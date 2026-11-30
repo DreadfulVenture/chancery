@@ -1,9 +1,8 @@
 # Deploying Zenigata
 
 Zenigata runs as one process with a configuration it reads entirely from the environment. This document lists every
-variable, the NixOS module options that set them, the packaged assets, the metrics and journal formats, and the
-contracts the deployment must honor: the memory URL composition, the model routing, and the adapter's expected-head
-duty.
+variable, what a deployment wires itself, the packaged assets, the metrics and journal formats, and the contracts the
+deployment must honor: the memory URL composition, the model routing, and the adapter's expected-head duty.
 
 ## Endpoints the process serves
 
@@ -160,46 +159,33 @@ daemon cannot see the bot's paths, a write files with no project and recall cann
 daemon that maintains its own checkouts of the served repositories removes this constraint; until that exists,
 co-location or a shared filesystem is part of this URL's contract.
 
-## The NixOS module
+## What a deployment wires
 
-`nixosModules.zenigata` (imported from `flake.nix`) exposes `services.zenigata`. Every option maps onto the environment
-above:
+The flake ships no service definition. A deployment runs `.#zenigata-runtime`'s `bin/zenigata-stack` under its own
+service manager and provides the rest:
 
-| Option                 | Type               | Default             | Sets                                                                                                                                                                  |
-| ---------------------- | ------------------ | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enable`               | bool               | `false`             | —                                                                                                                                                                     |
-| `listenPort`           | port               | `8471`              | `ZENIGATA_LISTEN_PORT`                                                                                                                                                |
-| `opencodePort`         | port               | `8473`              | The packaged serve's loopback port; the launcher composes the bot's serve URL from it                                                                                 |
-| `overrideConfig`       | nullOr path        | `null`              | The deployment's own config file; the module composes the serve's config directory with it beside the package floor (below)                                           |
-| `stateDir`             | str                | `/var/lib/zenigata` | `ZENIGATA_STATE_DIR`; must be exactly `/var/lib/<name>` because systemd's `StateDirectory` takes only the path's last component, which the unit declares              |
-| `secretsFile`          | path               | —                   | The unit's `EnvironmentFile`, carrying `ZENIGATA_EVENT_TOKEN`, `ZENIGATA_ADAPTER_TOKEN`, and every credential the stack reads from the environment                    |
-| `allowedLogins`        | listOf str         | —                   | `ZENIGATA_ALLOWED_LOGINS` (joined with commas)                                                                                                                        |
-| `allowedRepos`         | listOf str         | `[]`                | `ZENIGATA_ALLOWED_REPOS`; an empty list leaves the variable unset, which means every repository                                                                       |
-| `humans`               | listOf accountName | `[]`                | `ZENIGATA_HUMANS`; an empty list leaves the variable unset (see the identity configuration, below). Each entry is type-checked against the account-name shape         |
-| `personaFile`          | nullOr path        | `null`              | `ZENIGATA_PERSONA_FILE`, set only when non-null                                                                                                                       |
-| `adapterUrl`           | str                | —                   | `ZENIGATA_ADAPTER_URL`                                                                                                                                                |
-| `forgeUrl`             | str                | —                   | `ZENIGATA_FORGE_URL` — the forge the status page's PR links point into; not a secret, the config echo shows it plainly                                                |
-| `memoryUrl`            | str                | —                   | `ZENIGATA_MEMORY_URL`, full endpoint URL with the `app` and `initiator` params; the description of the option spells out that `initiator=agent` must never be dropped |
-| `reviewTimeoutSeconds` | ints.positive      | `1800`              | `ZENIGATA_REVIEW_TIMEOUT_SECONDS`                                                                                                                                     |
-| `turnPollSeconds`      | ints.positive      | `3`                 | `ZENIGATA_TURN_POLL_SECONDS`, set only when the option differs from its default                                                                                       |
-| `turnBudgetSeconds`    | ints.positive      | `900`               | `ZENIGATA_TURN_BUDGET_SECONDS`, set only when the option differs from its default                                                                                     |
-| `retryPolicy`          | enum               | `never`             | `ZENIGATA_RETRY_POLICY`, set only when the option differs from its default; `never` keeps every current deployment's posture                                          |
-| `agentName`            | str                | `zenigata-reviewer` | `ZENIGATA_AGENT`                                                                                                                                                      |
-| `package`              | package            | —                   | The unit's `ExecStart` — set it to the flake's `packages.zenigata-runtime`; the runtime composes flake-pinned inputs a plain nixpkgs callPackage cannot provide       |
-
-The unit runs the runtime package's launcher as its `ExecStart`: the opencode serve starts inside the package's own
-config layout and the bot execs beside it, so one unit carries the whole stack, a stop or a crash takes both, and
-`Restart=on-failure` loops the pair. The unit runs as a `DynamicUser` with a `StateDirectory`, takes the secrets from
-the `EnvironmentFile`, sets the non-secret variables from the options, and hardens with `NoNewPrivileges`,
-`ProtectSystem=strict`, and `ReadWritePaths` on the state directory — which also holds the serve's own state, its `HOME`
-set to the state directory. `git` rides the package's own PATH wrapper.
+- **One service for the pair.** The launcher starts the opencode serve inside the package's own config layout, then
+  execs the bot in the foreground, so one service carries the whole stack, a stop or a crash takes both, and a restart
+  on failure loops the pair. `git`, `node`, and the serve ride the package's own PATH.
+- **The environment above.** `ZENIGATA_ALLOWED_LOGINS`, `ZENIGATA_ADAPTER_URL`, `ZENIGATA_FORGE_URL`, and
+  `ZENIGATA_MEMORY_URL` have no defaults. Lists are comma-joined; an empty `ZENIGATA_ALLOWED_LOGINS` fails at boot, and
+  an unset `ZENIGATA_ALLOWED_REPOS` means every repository. `OPENCODE_SERVE_PORT` (default `8473`) sets the serve's
+  loopback port.
+- **The memory URL's lineage.** `ZENIGATA_MEMORY_URL` must carry `app=zenigata&initiator=agent`. Without
+  `initiator=agent` the daemon's lineage gate refuses every observation write and the bot silently never learns.
+  `zenigata --check-config` (below) checks both parameters.
+- **Secrets from a file the service manager reads**, never from the Nix store: `ZENIGATA_EVENT_TOKEN`,
+  `ZENIGATA_ADAPTER_TOKEN`, and every credential the deployment's own config reads from the environment.
+- **A private state directory** at `ZENIGATA_STATE_DIR`, mode `0700`: the journal holds review bodies and failure
+  messages, and the review worktrees' `.git/config` carries the credentialed clone URL for the whole run. Set `HOME` to
+  the same directory so the serve's own database and session records land inside it.
+- **The deployment's config file**, when it has one: see the config layering below.
 
 ### The persona override
 
 The package ships its persona at `<package>/persona.md`, and the process resolves that file relative to the built
-entrypoint when `ZENIGATA_PERSONA_FILE` is unset. Setting the module's `personaFile` options (or the variable directly)
-replaces the packaged persona for every prompt the bot sends. The override beats the packaged default; the packaged
-default is what ships when nobody overrides.
+entrypoint when `ZENIGATA_PERSONA_FILE` is unset. Setting the variable replaces the packaged persona for every prompt
+the bot sends. The override beats the packaged default; the packaged default is what ships when nobody overrides.
 
 ### The agent definition
 
@@ -271,21 +257,22 @@ What remains deployment-owned rides one file, placed the native way. The v2.3.0 
 missing files skipped — and merges with the later document winning for settings (`config.ts`'s `latest` is `findLast`),
 so a deployment's own `opencode.jsonc` sitting beside the floor's `opencode.json` layers over it through the serve's own
 precedence, with no env var carrying a config path. Policy rows are the union with the earliest-loaded document's
-authority winning (the PRJ-535 fact), so the floor's policy rows keep their authority. The module's `overrideConfig`
-option composes that two-file directory — the package floor's `opencode.json` plus the deployment's `opencode.jsonc`,
-with the agent and skills entries beside them — and points the unit's `OPENCODE_CONFIG_DIR` at it; a deployment that
-ships no file gets the launcher's package-layout default. The deployment's file carries the model route with the
-gateway's virtual-key attribution, the forge MCP server the session posts through with the reviewer's forge-tool rows
-named for it, and the plugin grants for the plugins that deployment wires — the credential-bearing surfaces PRJ-501
-keeps deployment-injected. The launcher composes the PATH the pair runs under: the runtime's own node and git, appended
-after whatever PATH the caller sets (PRJ-539) — the reviewer's own runs are node and git work (behavior probes against a
-running piece, the checkout work around the diff) that a minimal unit PATH leaves dead, while the repo's test suites and
-builds run in CI, whose results the reviewer reads instead of running them itself. The spawn layer itself — which shell
-the session's shell tool runs through at all — is the neutral config's `shell` key (`/bin/sh`): the serve inherits the
-service account's login shell as `$SHELL`, and a deployment whose service account's shell is nologin dies at spawn,
-below PATH, on every shell call; the config names the shell instead, and the deployment's own `shell` key beats it. The
-reviewer's skill grant covers everything the layout ships — the prompt names `review-pr`, whose flow carries `humanizer`
-(which carries the writing source beside its SKILL.md), and the session reaches the rest as its work demands.
+authority winning (the PRJ-535 fact), so the floor's policy rows keep their authority. A deployment with its own file
+composes that two-file directory itself: links to the `opencode.json`, `agent`, and `skills` entries under
+`<package>/share/zenigata/opencode-home/`, its own file as `opencode.jsonc` beside them, and `OPENCODE_CONFIG_DIR` set
+to the directory in the service's environment. A deployment that ships no file leaves the variable unset and gets the
+launcher's package-layout default. The deployment's file carries the model route with the gateway's virtual-key
+attribution, the forge MCP server the session posts through with the reviewer's forge-tool rows named for it, and the
+plugin grants for the plugins that deployment wires — the credential-bearing surfaces PRJ-501 keeps deployment-injected.
+The launcher composes the PATH the pair runs under: the runtime's own node and git, appended after whatever PATH the
+caller sets (PRJ-539) — the reviewer's own runs are node and git work (behavior probes against a running piece, the
+checkout work around the diff) that a minimal unit PATH leaves dead, while the repo's test suites and builds run in CI,
+whose results the reviewer reads instead of running them itself. The spawn layer itself — which shell the session's
+shell tool runs through at all — is the neutral config's `shell` key (`/bin/sh`): the serve inherits the service
+account's login shell as `$SHELL`, and a deployment whose service account's shell is nologin dies at spawn, below PATH,
+on every shell call; the config names the shell instead, and the deployment's own `shell` key beats it. The reviewer's
+skill grant covers everything the layout ships — the prompt names `review-pr`, whose flow carries `humanizer` (which
+carries the writing source beside its SKILL.md), and the session reaches the rest as its work demands.
 
 The flake's `.#zenigata` app runs the package's launcher, and that invocation is the whole story between nothing and a
 reviewable stack: source the env file (`set -a; . ./zenigata.env; set +a`) and run it. The launcher starts the serve on
@@ -297,10 +284,11 @@ runs the review-shaped pass against it: one review event through the bot's intak
 `review-pr` from the package's own tree, and the review landing on a local forge fake through the deployment's forge
 MCP.
 
-The bin also carries a `--check-config` mode beside the server boot: given a rendered unit environment (JSON), the
-unit's environment file, and the identity list that deployment carries (JSON), it composes the environment files the way
-a deployed boot composes them and validates the composition through the same boot-time schema. The flake's
-`zenigata-rendered-config` check evaluates the module, renders a test deployment, and is that mode's consumer.
+The bin also carries a `--check-config` mode beside the server boot: given a deployment's plain environment (JSON), its
+secrets file, and the identity list that deployment carries (JSON), it composes the two the way a deployed boot composes
+them, validates the composition through the same boot-time schema, and checks the memory URL's `app=zenigata` and
+`initiator=agent` parameters. The flake's `zenigata-check-config` check runs it over a fixture deployment, and a
+deployment can run it over its own files before it ships them.
 
 ## Metrics
 
@@ -358,26 +346,21 @@ session-origin ADR's review-bot instance):
 The `agents` and `access` lists the earlier design carried are retired (PRJ-518), and each path a stale configuration
 names them by fails its own way:
 
-- Setting the module's `agents`/`access` options fails at evaluation with NixOS's own unknown-option error. That is
-  deliberate, not a defect: evaluation runs before any deploy, so a stale configuration stops visibly at build time. A
-  follow-up review asked for a retirement note there; the operator chose the native error.
 - A `ZENIGATA_AGENTS`/`ZENIGATA_ACCESS` variable carrying a value fails at boot naming itself, through the boot-time
   known-set check.
 - An empty-valued one counts as unset — the unset-or-empty contract every list variable honors — and fails nothing: an
   empty list names nobody, so there is nothing to refuse.
 
-Every humans entry is validated against the forge's account-name shape at module evaluation and again at boot (naming
-the variable and the offending entry). The bot declares its own origin to the store: every session the runtime creates
-carries `chancery_origin: { initiator: "program", parent: null }` — the runtime process is not a session, so the record
-is the parentless-program declaration — and the memory client registers the conversation as an agent root with no parent
-link, which the store's lineage walk resolves unanchored: observation-only writes. The deployed `memoryUrl` still
-carries `initiator=agent` (above, and the module asserts it); the create-time declaration now carries the posture with
-it.
+Every humans entry is validated against the forge's account-name shape at boot (naming the variable and the offending
+entry). The bot declares its own origin to the store: every session the runtime creates carries
+`chancery_origin: { initiator: "program", parent: null }` — the runtime process is not a session, so the record is the
+parentless-program declaration — and the memory client registers the conversation as an agent root with no parent link,
+which the store's lineage walk resolves unanchored: observation-only writes. The deployed memory URL still carries
+`initiator=agent` (above); the create-time declaration now carries the posture with it.
 
 The store's side of the story needs no mirror in the bot: the daemon gates memory by session lineage, not accounts, and
-the bot's sessions are just agent-lineage clients — which the deployed `memoryUrl` already declares with
-`initiator=agent` (above, and the module asserts it), so every bot write resolves agent-lineage regardless of what these
-lists carry.
+the bot's sessions are just agent-lineage clients — which the deployed memory URL already declares with
+`initiator=agent` (above), so every bot write resolves agent-lineage regardless of what these lists carry.
 
 ## What the deployment grants
 

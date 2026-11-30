@@ -54,10 +54,9 @@ jobs:
       - name: Run prek hooks
         run: nix develop -c prek run --all-files
 
-      # Covers this runner's system only, which is the point: the systemd
-      # service path in the home-manager module has no one exercising it by
-      # hand the way the launchd path does.
-      - name: Check the home-manager module
+      # Covers this runner's system only: the Linux builds of the packages
+      # and their checks, which no one exercises by hand from a mac.
+      - name: Check the flake
         run: nix flake check
 
   test:

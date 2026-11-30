@@ -227,8 +227,18 @@ CLIENT_PID=$!
 sleep 1
 
 echo "==> Staging the rehearsal opencode config (this plugin only)" >&2
-mkdir -p "${DEV_ROOT}/opencode-config/plugins"
-cp "${ROOT_DIR}/memory/opencode-client/memory.ts" "${DEV_ROOT}/opencode-config/plugins/memory.ts"
+# The same layout memory/opencode-client/package.nix builds: one plugin folder,
+# since OpenCode loads every top-level file in the plugins dir as a plugin. A
+# dev root staged by an older run may still hold a flat memory.ts, which would
+# load the plugin a second time.
+REHEARSAL_PLUGIN="${DEV_ROOT}/opencode-config/plugins/memory"
+rm -rf "${REHEARSAL_PLUGIN}" "${DEV_ROOT}/opencode-config/plugins/memory.ts"
+mkdir -p "${REHEARSAL_PLUGIN}"
+cp "${ROOT_DIR}"/memory/opencode-client/*.ts "${REHEARSAL_PLUGIN}/"
+mv "${REHEARSAL_PLUGIN}/memory.ts" "${REHEARSAL_PLUGIN}/index.ts"
+cat > "${REHEARSAL_PLUGIN}/package.json" <<'JSON'
+{"name": "memory-store-opencode-client", "private": true, "type": "module", "exports": {".": "./index.ts"}}
+JSON
 cat > "${DEV_ROOT}/opencode-config/client.json" <<JSON
 {"daemon_url": "http://127.0.0.1:${MEMORY_MCP_PORT}", "queue_dir": "${MEMORY_QUEUE_DIR}", "log_level": "debug"}
 JSON

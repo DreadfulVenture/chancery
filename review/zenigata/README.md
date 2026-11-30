@@ -21,16 +21,16 @@ adapter events, the review pipeline dispatches and records — the worktree buil
 
 ## Layout
 
-| What                        | Where                                                     |
-| --------------------------- | --------------------------------------------------------- |
-| Bot core and pipeline       | `src/`                                                    |
-| Contracts                   | `src/contracts/`                                          |
-| Adapters and test doubles   | `src/adapters/`                                           |
-| Review agent definition     | `agent/reviewer.md`                                       |
-| Persona (packaged default)  | `persona.md`                                              |
-| Status page icon (packaged) | `assets/favicon.svg`                                      |
-| Nix package and module      | `package.nix` (this dir), `../../nix/zenigata-module.nix` |
-| Docs                        | `docs/`                                                   |
+| What                        | Where                                   |
+| --------------------------- | --------------------------------------- |
+| Bot core and pipeline       | `src/`                                  |
+| Contracts                   | `src/contracts/`                        |
+| Adapters and test doubles   | `src/adapters/`                         |
+| Review agent definition     | `agent/reviewer.md`                     |
+| Persona (packaged default)  | `persona.md`                            |
+| Status page icon (packaged) | `assets/favicon.svg`                    |
+| Nix packages                | `package.nix`, `runtime.nix` (this dir) |
+| Docs                        | `docs/`                                 |
 
 ## Local development
 
@@ -52,11 +52,12 @@ nix build .#zenigata
 ```
 
 The output carries `bin/zenigata`, the packaged persona at `persona.md`, and the agent definition at
-`share/zenigata/agent/`. The NixOS module (`nixosModules.zenigata`) wires the service.
+`share/zenigata/agent/`. A deployment runs `.#zenigata-runtime`'s `bin/zenigata-stack` under its own service manager;
+`docs/deployment.md` lists what it has to provide.
 
 ## Docs
 
 - `docs/forge-adapter.md` — the HTTP contract an adapter author implements.
 - `docs/session-driver.md` — the session driver contract and the version-pin rationale.
-- `docs/deployment.md` — every environment variable, the NixOS module options, metrics, the journal schema, and the
-  memory URL composition.
+- `docs/deployment.md` — every environment variable, what a deployment wires itself, metrics, the journal schema, and
+  the memory URL composition.
