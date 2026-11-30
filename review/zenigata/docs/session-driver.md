@@ -7,13 +7,13 @@ driver author implements and the rationale behind the pin.
 
 ## The five methods
 
-| Method                            | What it does                                                                              |
-| --------------------------------- | ----------------------------------------------------------------------------------------- |
-| `createSession(directory, agent)` | Create a session working in `directory`, running the named agent; returns the session id. |
-| `prompt(sessionId, text)`         | Send one prompt and wait for the turn to finish.                                          |
-| `readOutput(sessionId)`           | Return the text of the session's last assistant message, after the most recent turn.      |
-| `transcript(sessionId)`           | Return the session's recorded activity, oldest first (a `SessionTurn` per record).        |
-| `dispose(sessionId)`              | End the session.                                                                          |
+| Method                            | What it does                                                                                                                                                                                                                                                 |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `createSession(directory, agent)` | Create a session working in `directory`, running the named agent, stamped with the unattended permission policy (PRJ-340: every ask becomes allow, with the runtime's deliberate rows restated and inherited by delegated children); returns the session id. |
+| `prompt(sessionId, text)`         | Send one prompt and wait for the turn to finish.                                                                                                                                                                                                             |
+| `readOutput(sessionId)`           | Return the text of the session's last assistant message, after the most recent turn.                                                                                                                                                                         |
+| `transcript(sessionId)`           | Return the session's recorded activity, oldest first (a `SessionTurn` per record).                                                                                                                                                                           |
+| `dispose(sessionId)`              | End the session.                                                                                                                                                                                                                                             |
 
 A review uses one session for its whole run: create, then one prompt/readOutput round — the session's own skill flow
 does the review, its humanize, and the forge post, and the reply's final line is the run's status — then dispose. The

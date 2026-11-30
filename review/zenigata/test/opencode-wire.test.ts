@@ -35,6 +35,16 @@ describe("opencode session driver over the wire", () => {
     });
     expect(body?.agent).toBe("reviewer");
     expect(body?.location).toEqual({ directory: "/work/tree" });
+    // PRJ-340: the create stamps the unattended permission policy, so an
+    // ask the serve would park forever becomes allow at the session level,
+    // with the restated rows holding what the allow-all would otherwise
+    // retire: the Code Mode execute posture and the reviewer agent's own
+    // git push deny.
+    expect(body?.permissions).toEqual([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "execute", resource: "*", effect: "deny" },
+      { action: "shell", resource: "git push*", effect: "deny" },
+    ]);
   });
 
   it("prompt fires the prompt endpoint and settles through state reads, with no wait call", async () => {
