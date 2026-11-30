@@ -17,14 +17,16 @@ runCommand "oc-wake"
   {
     meta = {
       description = "oc-wake: schedule one wake prompt for an opencode session";
-      # The bin reads /proc/<pid>/stat — the watchdog's identity is the
-      # pid + starttime pair — and no darwin build of it exists.
-      platforms = lib.platforms.linux;
+      # The watchdog's identity is the pid + starttime pair, which the bin
+      # reads from /proc on Linux and from ps on macOS; no other platform
+      # has a source for it.
+      platforms = lib.platforms.linux ++ lib.platforms.darwin;
     };
   }
   ''
         mkdir -p "$out/bin" "$out/lib/oc-wake"
         install -m 0644 ${./bin/oc-wake} "$out/lib/oc-wake/oc-wake"
+        install -m 0644 ${./bin/identity.ts} "$out/lib/oc-wake/identity.ts"
         cat > "$out/bin/oc-wake" <<EOF
     #!/bin/sh
     exec ${nodejs}/bin/node "$out/lib/oc-wake/oc-wake" "\$@"

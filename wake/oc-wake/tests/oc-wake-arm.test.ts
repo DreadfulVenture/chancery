@@ -282,7 +282,7 @@ test(
       const lines = outcomeLines(traces.state);
       assert.equal(lines.length, 1);
       assert.equal(lines[0].status, "posted");
-      assert.match(lines[0].why ?? "", /stat vanished/);
+      assert.match(lines[0].why ?? "", /process vanished/);
       await settle(250);
       assert.equal(host.recorded().length, 1, "one vanish, one wake");
     } finally {

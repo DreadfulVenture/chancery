@@ -45,15 +45,18 @@ oc-wake [session-id] --on-exit <pid> --message <text|->
 
 ## Watchdog semantics
 
-Identity is pid + starttime: on Linux that pair is unique against pid recycling, and cmdline is no part of identity. The
-watcher captures the `/proc/<pid>/stat` starttime at arm time (an entry that exists and records one), then polls, and on
-every tick reads the entry in one order — identity before state: a vanished proc entry is the watched process EXITED and
-the wake fires; an entry that exists but carries a different starttime is checked next and is the recycled-slug case —
-the only wrong-target branch — dropped by design: what the slot now holds is not the process the agent named, its
-eventual exit is nobody's scheduled wake, and re-arming onto the stranger would invent one the caller never scheduled.
-There is no clean way to tell the slot was ever ours once the starttime is not, so the watcher stops, posts nothing, and
-writes the record; the trace is the receipt. Only when the starttime matches does the STATE field decide: a zombie
-(`'Z'`, the unreaped orphan of a backgrounded command) fires, and `'R'`/`'S'`/`'D'` and friends keep the ticker running.
+Identity is pid + starttime: that pair is unique against pid recycling, and cmdline is no part of identity. On Linux the
+watcher reads both from `/proc/<pid>/stat`; macOS has no `/proc`, so there it reads them from
+`/bin/ps -o lstart= -o stat=`, whose start time resolves to the second, so a pid recycled within the second of the
+original start passes as the same process. Arm and check read from the same source, and any other platform fails at arm
+time. The watcher captures the starttime at arm time (a process that exists and records one), then polls, and on every
+tick reads the process in one order — identity before state: a vanished process is the watched process EXITED and the
+wake fires; a process that exists but carries a different starttime is checked next and is the recycled-slug case — the
+only wrong-target branch — dropped by design: what the slot now holds is not the process the agent named, its eventual
+exit is nobody's scheduled wake, and re-arming onto the stranger would invent one the caller never scheduled. There is
+no clean way to tell the slot was ever ours once the starttime is not, so the watcher stops, posts nothing, and writes
+the record; the trace is the receipt. Only when the starttime matches does the STATE field decide: a zombie (`'Z'`, the
+unreaped orphan of a backgrounded command) fires, and `'R'`/`'S'`/`'D'` and friends keep the ticker running.
 
 Being a live process, the watcher is the trigger — the wake fires only while this machine and the watcher live:
 

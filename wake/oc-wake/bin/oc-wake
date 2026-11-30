@@ -6,14 +6,15 @@
 // validates its inputs, spawns a detached watcher child (node builtins;
 // stdin and stdout ignored, stderr routed to a file that survives), and
 // returns at once — the agent's shell never blocks. The watcher polls the
-// watched process and fires on the review's exit semantics: stat state 'Z'
-// (a zombie, the unreaped orphan of a backgrounded command) or a vanished
-// proc entry means the process EXITED, and the wake posts the host's
+// watched process and fires on the review's exit semantics: process state
+// 'Z' (a zombie, the unreaped orphan of a backgrounded command) or a
+// vanished process means the process EXITED, and the wake posts the host's
 // schedule route with a one-shot `when: { in: "1 second" }` so it arrives
 // ~immediately. 'R'/'S'/'D' etc. keep the ticker running.
 //
-// Identity is pid + starttime: on Linux that pair is unique against pid
-// recycling, so cmdline is not part of identity. Post-arm ticks verify the
+// Identity is pid + starttime, read from /proc/<pid>/stat on Linux and from
+// ps on macOS: that pair is unique against pid recycling (to the second on
+// macOS), so cmdline is not part of identity. Post-arm ticks verify the
 // starttime only; an entry that comes back carrying a different starttime is
 // the recycled-slug case — the watcher stops, posts nothing, and leaves a
 // trace (PRJ-383 review 179 counts 1-2).
@@ -43,6 +44,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readIdentity } from "./identity.ts";
 
 const BIN = fileURLToPath(import.meta.url);
 
@@ -78,8 +80,8 @@ watcher and returns immediately — compose it with a background job:
 
   long-check & oc-wake --on-exit $! --message "done, look"
 
-The watcher fires when the process exits (stat state 'Z' — a zombie, or
-the proc entry vanishing) and the wake enqueues then. Watchdog
+The watcher fires when the process exits (process state 'Z' — a zombie,
+or the process vanishing) and the wake enqueues then. Watchdog
 semantics: it fires only while this machine and the watcher live —
 nothing persists; killing the watcher pid cancels the wake.
 
@@ -89,7 +91,7 @@ arguments:
   --on-exit <pid>         The process to watch (a positive integer). The
                           wake is enqueued when it exits; a pid that does
                           not exist on this machine is a usage error here,
-                          and an entry that returns with another
+                          and a pid that returns with another
                           starttime (a recycled pid) stops the watcher
                           without a post.
   --message <text|->      The prompt the session receives (after the fixed
@@ -197,26 +199,6 @@ async function readStdin() {
   // A pipe carries shell noise on its tail (the echo newline); the message
   // text proper ends there.
   return Buffer.concat(chunks).toString("utf8").trimEnd();
-}
-
-// The /proc root is an environment knob so tests can host a fake tree; in
-// production it stays unset and the kernel's own /proc answers.
-export const procRoot = () => process.env.OC_WAKE_PROC_ROOT || "/proc";
-
-// /proc/<pid>/stat, minus the comm field, as tokens: the first token after
-// ')' is the state (field 3), the twentieth (field 22) the boot-relative
-// starttime. The comm may carry spaces and parens, which is why the split
-// waits for the last ')'.
-function readStat(pid) {
-  let text;
-  try {
-    text = fs.readFileSync(`${procRoot()}/${pid}/stat`, "utf8");
-  } catch {
-    return undefined;
-  }
-  const after = text.slice(text.lastIndexOf(")") + 1);
-  const tokens = after.split(/\s+/).filter(Boolean);
-  return { state: tokens[0], starttime: tokens[19] };
 }
 
 // The URL grammar the host speaks: http(s) only, parsed exactly once so a
@@ -353,7 +335,7 @@ async function postWake(input) {
 // path), and state must not speak for a stranger's process: a zombie with
 // a foreign starttime would otherwise post a wake nobody scheduled. Once
 // the starttime matches, the STATE field decides: a zombie ('Z') or a
-// vanished proc entry is the watched process EXITED — the orphan of a
+// vanished process is the watched process EXITED — the orphan of a
 // backgrounded command included — and the wake fires; any other state
 // keeps ticking, and the stop leaves a trace.
 async function runWatcher() {
@@ -378,9 +360,17 @@ async function runWatcher() {
   let exitWhy;
   for (;;) {
     await wait(TICK_MS);
-    const now = readStat(pid);
+    let now;
+    try {
+      now = readIdentity(pid);
+    } catch (error) {
+      const why = `the identity read failed: ${error instanceof Error ? error.message : String(error)}`;
+      process.stderr.write(`oc-wake watcher: ${why}; no wake posted\n`);
+      recordOutcome("failed", { pid, sessionID, why });
+      return fail(1, why);
+    }
     if (now === undefined) {
-      exitWhy = "exit detected (stat vanished)";
+      exitWhy = "exit detected (process vanished)";
       break;
     }
     // Identity before state: a foreign starttime is the slot speaking for
@@ -460,8 +450,8 @@ async function runCli() {
   if (args.pid === undefined) usage("--on-exit <pid> is required");
   if (!/^\d+$/.test(args.pid) || Number(args.pid) === 0)
     usage(`--on-exit must be a process id (a positive integer): "${args.pid}"`);
-  // The /proc tree names directories in plain decimal; a padded form would
-  // miss its own target, so the pid is normalized once, here.
+  // /proc names directories in plain decimal; a padded form would miss its
+  // own target, so the pid is normalized once, here.
   const pid = String(Number(args.pid));
 
   let message = args.message;
@@ -503,7 +493,12 @@ async function runCli() {
     }
   }
 
-  const identity = readStat(pid);
+  let identity;
+  try {
+    identity = readIdentity(pid);
+  } catch (error) {
+    fail(1, error instanceof Error ? error.message : String(error));
+  }
   if (identity === undefined)
     usage(`no process with pid ${pid} on this machine`);
 

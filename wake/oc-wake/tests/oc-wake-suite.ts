@@ -16,9 +16,9 @@ import { fileURLToPath } from "node:url";
 // recycled-slug case: the watcher stops without a post. The scheduler, the
 // tick loop, persistence, and delivery live in the host's own schedule
 // service — upstream opencode code and its suite carry them — so these
-// tests cover the wrapper's own surface. The /proc tree, the ticker, and
-// the trace files are environment seams (OC_WAKE_PROC_ROOT,
-// OC_WAKE_TICK_MS, OC_WAKE_STATE_FILE, OC_WAKE_LOG_FILE) so the recycled
+// tests cover the wrapper's own surface. The /proc tree, the ps binary, the
+// ticker, and the trace files are environment seams (OC_WAKE_PROC_ROOT,
+// OC_WAKE_PS, OC_WAKE_TICK_MS, OC_WAKE_STATE_FILE, OC_WAKE_LOG_FILE) so the recycled
 // cases are deterministic; no live service or real state dir is touched,
 // and the fake host listens on 127.0.0.1 with an ephemeral port. Watchers
 // a test leaves armed (a fake proc tree never vanishes on its own) are
@@ -162,6 +162,39 @@ export function writeEntry(root: string, pid: string, entry: ProcEntry): void {
     statRow(pid, entry.starttime, entry.comm, entry.state),
   );
   fs.writeFileSync(path.join(root, pid, "cmdline"), "long-check\0--flag=1");
+}
+
+type PsRow = {
+  /** The start time as `ps -o lstart=` prints it. */
+  lstart: string;
+  /** The `ps -o stat=` column; its first letter is the state. */
+  stat?: string;
+};
+
+type FakePs = {
+  script: string;
+  set: (pid: string, row: PsRow | undefined) => void;
+};
+
+// A fake ps for the macOS identity path (OC_WAKE_PS): it answers the bin's
+// `-o lstart= -o stat= -p <pid>` from one file per pid, and exits 1 with no
+// output for a pid without one, as ps does for a missing process.
+export function makeFakePs(rows: Record<string, PsRow>): FakePs {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-wake-ps-"));
+  const script = path.join(dir, "ps");
+  fs.writeFileSync(
+    script,
+    '#!/bin/sh\neval pid=\\${$#}\nrow="$(dirname "$0")/rows/$pid"\n[ -f "$row" ] || exit 1\ncat "$row"\n',
+    { mode: 0o755 },
+  );
+  fs.mkdirSync(path.join(dir, "rows"));
+  const set = (pid: string, row: PsRow | undefined) => {
+    const file = path.join(dir, "rows", pid);
+    if (row === undefined) fs.rmSync(file, { force: true });
+    else fs.writeFileSync(file, `${row.lstart}     ${row.stat ?? "S"}   \n`);
+  };
+  for (const [pid, row] of Object.entries(rows)) set(pid, row);
+  return { script, set };
 }
 
 export function registrationFile(url: string, password?: string): string {
