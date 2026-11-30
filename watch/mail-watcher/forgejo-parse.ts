@@ -68,6 +68,13 @@ export const parseRunRows = (data) => {
   if (rows.length > 0 && parsed.length === 0) return null;
   return parsed;
 };
+
+// One reviews page per registered watch, per read: the reviews surface's
+// read budget (the wake never pages after; the projection and the batched
+// wait's probe read the same budget). Lives beside the review list's
+// parser, which every consumer of the budget shares.
+export const REVIEWS_PER_READ = 50;
+
 // list_pull_reviews, one JSON record per review — the fields a wake
 // carries, read defensively: a shape that drifts parses to null and the
 // pass is skipped, so a poll that cannot read the reviews never invents

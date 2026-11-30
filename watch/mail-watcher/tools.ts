@@ -1,10 +1,15 @@
 // The family's tool surface: one tool surface with a source
 // discriminator; a source does not mint its own tools:
-// watcher_register / watcher_list / watcher_forget and the projection's
+// watcher_register / watcher_list / watcher_forget, the batched
+// reviewer's wait (watcher_wait_reviews, PRJ-403), and the projection's
 // forge_state. Since the split (PRJ-540) the tools hold no kernel and
 // no credential: the schemas and the result strings are today's,
 // byte-identical, and the execute handlers proxy to the watcher
 // daemon's local route with the calling session's id.
+
+// The batched wait's kind: the one the tool arms, served in the forge
+// source's waitKinds and refused by watcher_register.
+import { WAIT_REVIEW_KIND } from "./forgejo-wait.ts";
 
 // The register request's JSON schema, as the tool carries it.
 const registerSchema = {
@@ -22,7 +27,7 @@ const registerSchema = {
         "github-issue",
       ],
       description:
-        "What is watched: run (one Actions run by id), pr (one PR index, followed to its close), branch (one branch name), pr-reviews (one PR's reviews — one wake per review that arrives after the watch, never the backlog, never an unsubmitted draft), slack-channel (one Slack channel's messages — one wake per message that arrives after the watch, content, sender, and timestamp in the wake; bot messages included, the channel's history at register is the spent backlog), github-pr (one GitHub pull request by number — one wake per new review, comment, or state change, ending at the PR's close), or github-issue (one GitHub issue by number — one wake per new comment or state change). The slack-channel, github-pr, and github-issue kinds are opt-in per watcher — they need their watcher config blocks, and a register of one on a watcher without the block throws.",
+        "What is watched: run (one Actions run by id), pr (one PR index, followed to its close), branch (one branch name), pr-reviews (one PR's reviews — one wake per review that arrives after the watch, never the backlog, never an unsubmitted draft), slack-channel (one Slack channel's messages — one wake per message that arrives after the watch, content, sender, and timestamp in the wake; bot messages included, the channel's history at register is the spent backlog), github-pr (one GitHub pull request by number — one wake per new review, comment, or state change, ending at the PR's close), or github-issue (one GitHub issue by number — one wake per new comment or state change). The slack-channel, github-pr, and github-issue kinds are opt-in per watcher — they need their watcher config blocks, and a register of one on a watcher without the block throws. The pr-review-wait kind is the batched wait's: watcher_wait_reviews arms it, not this tool.",
     },
     repo: {
       type: "string",
@@ -70,10 +75,43 @@ const stateSchema = {
   additionalProperties: false,
 };
 
+// The batched wait's schema (PRJ-403): one tool name, one batch of {repo,
+// pr} entries, the cap said in the arms and enforced by minItems/maxItems.
+const waitSchema = {
+  type: "object",
+  properties: {
+    prs: {
+      type: "array",
+      minItems: 1,
+      maxItems: 20,
+      description:
+        "The pull requests to wait on, at most 20 per call — each entry is independent and arms, refuses, or answers nothing-pending on its own.",
+      items: {
+        type: "object",
+        properties: {
+          repo: {
+            type: "string",
+            description: "The repository as owner/name, e.g. acme/widgets.",
+          },
+          pr: {
+            type: ["string", "number"],
+            description: "The pull request's index.",
+          },
+        },
+        required: ["repo", "pr"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["prs"],
+  additionalProperties: false,
+};
+
 export const createTools = ({ route }) => ({
   registerTool: registerToolOf(route),
   listTool: listToolOf(route),
   forgetTool: forgetToolOf(route),
+  waitTool: waitToolOf(route),
   stateTool: stateToolOf(route),
 });
 
@@ -177,5 +215,48 @@ const stateToolOf = (route) => ({
     const repo = String(raw?.repo ?? "").trim();
     const answer = await route.state(repo || null);
     return { content: JSON.stringify(answer) };
+  },
+});
+
+// The batched wait (PRJ-403): one call takes a batch of pull requests;
+// each fans into its own watch row when a review is pending right now —
+// an unanswered review request the forge owes a verdict on — and each is
+// answered immediately, armed or nothing-pending, never blocking. The
+// armed rows mail once on the verdict landing (the requested reviewer's
+// answer, one mail per row, then the row dissolves); nothing-pending
+// entries carry the latest verdict (or none) so the agent sees why. The
+// per-PR semantics are decided at arm time: the tool result is today's
+// answer; the mail is the futures'.
+const waitToolOf = (route) => ({
+  name: "watcher_wait_reviews",
+  description: `Wait for pending reviews on a batch of pull requests and report into this session as chat mail — the call never blocks. Per pull request the watcher reads its reviews once and answers immediately: a pending review (a review request the forge still owes a verdict — a REQUEST_REVIEW marker with no verdict after it) arms its own watch row, answered here with the row id; the requested reviewer's verdict mails once, one mail per row carrying reviewer, state, id, and url, and the row dissolves. Nothing pending (the latest interaction is already a verdict, or the pull request carries no reviews at all) creates no row and answers here with that latest verdict's reviewer, state, and id — or null when there is none — so the why is said in the result. A pull request that closes while its row is armed mails the close (merged, or closed unmerged) the same way. Entries are independent: a forge read that cannot run refuses that entry named and arms nothing, never spending the batch; re-calling an armed pull request returns its existing row; at most 20 pull requests per call.`,
+  input: waitSchema,
+  execute: async (raw, context) => {
+    const input = raw || {};
+    const caller = context?.sessionID;
+    if (!caller)
+      throw new Error(
+        "watcher_wait_reviews: tool context carried no session id",
+      );
+    const prs = Array.isArray(input.prs) ? input.prs : [];
+    if (prs.length === 0)
+      throw new Error(
+        "watcher_wait_reviews: prs must carry at least one {repo, pr}",
+      );
+    const answer = await route.wait({ kind: WAIT_REVIEW_KIND, prs }, caller);
+    const rows = Array.isArray(answer.prs) ? answer.prs : [];
+    return {
+      content: JSON.stringify({
+        ok: true,
+        prs: prs.map((entry, index) => ({
+          repo: (entry ?? {})?.repo ?? null,
+          pr: (entry ?? {})?.pr ?? null,
+          ...(rows[index] ?? {
+            ok: false,
+            error: "the watcher daemon answered a short batch",
+          }),
+        })),
+      }),
+    };
   },
 });

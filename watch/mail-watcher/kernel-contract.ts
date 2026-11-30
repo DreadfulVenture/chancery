@@ -81,6 +81,35 @@ export type WatchRowSeed = {
   note: string | null;
 };
 
+// The batched wait's probe (PRJ-403): one reviews read at arm time,
+// classified. "pending" carries the still-unanswered review requests'
+// reviewers and the page's ids as the spent backlog; "nothing" answers
+// nothing-pending — no row is created — naming the latest verdict (or
+// none) so the caller sees why.
+export type WaitLatestVerdict = {
+  reviewer: string;
+  state: string;
+  id: number;
+};
+export type WaitProbe =
+  | { kind: "pending"; reviewers: string[]; spentMap: Record<string, boolean> }
+  | { kind: "nothing"; latest: WaitLatestVerdict | null };
+
+// One batch entry's answer (PRJ-403): the tool pairs each with its
+// request by index; an entry's failure never takes the batch down.
+export type WaitEntryOutcome =
+  | { ok: true; pending: true; existing: boolean; id: string }
+  | { ok: true; pending: false; latest: WaitLatestVerdict | null }
+  | { ok: false; error: string };
+
+// The wait tool's call shape: one kind (the tool's own) and the batch of
+// {repo, pr} entries.
+export type WaitBatchRequest = {
+  kind?: unknown;
+  prs?: unknown;
+  [key: string]: unknown;
+};
+
 // The kernel's in-memory watch: the adopted row plus the source that
 // owns it (in-memory only — never stamped).
 export type AdoptedWatch = {
@@ -94,6 +123,41 @@ export type AdoptedWatch = {
   baseline?: "pending";
   claimedBy?: string;
   note?: string;
+  /**
+   * The requested reviewers a wait row wakes on (PRJ-403, the
+   * pr-review-wait kind): the users named by the unanswered review
+   * requests the arm read. Stamped on the row and restored on adoption.
+   */
+  reviewers?: string[];
+};
+
+// The kernel's shared mutable state: the fields the factory's closures
+// hold, on one object so the poll machinery and the registration
+// surfaces read and write the same state the kernel exposes. The
+// registration arms (register, forget, the batched wait) and the pass
+// walk all take this by value of reference through kernel.ts's factory.
+export type KernelState = {
+  ctx: KernelContext;
+  debug: Debug;
+  sources: WatchSource[];
+  legs: WatchLeg[];
+  // Adopted watches, keyed by id: the in-memory mirror of the stamps the
+  // poller walks. The stamp is the durable record — a reload rebuilds this
+  // map from a walk over the live session list, and the delivered markers
+  // ride the same stamp, so a restart cannot re-deliver a spent verdict.
+  registry: Map<string, AdoptedWatch>;
+  // kind → source, first registration wins on a shared kind.
+  sourceOfKind: Map<string, WatchSource>;
+  // `${watch.id} ${event.id}` for each verdict whose stamp write threw: the
+  // write may still have been applied, so a marker found next pass is
+  // this instance's, and its mail is still owed.
+  failedWrites: Set<string>;
+  polling: boolean;
+  stopped: boolean;
+  pass: Promise<unknown>;
+  wakeQueued: boolean;
+  wakeScheduled: boolean;
+  afterPass?: (memo: PassMemo) => Promise<void> | void;
 };
 
 export type ReadyResult<C> =
@@ -147,6 +211,28 @@ export interface WatchSource {
     cursor: WatchCursor,
     pass: PassContext,
   ): Promise<WatchEvent[] | null>;
+  /**
+   * The wait kinds the source arms (PRJ-403): kinds watcher_wait_reviews
+   * arms through waitNormalize/waitProbe — and the generic
+   * watcher_register refuses, because a blind register would spend its
+   * baseline across a currently-pending review, the exact miss the
+   * batched wait exists to arm on. Empty by default.
+   */
+  waitKinds?(): readonly string[];
+  /**
+   * The wait arm's validation, per batch entry: a {repo, pr} record to
+   * the canonical row seed. Bad arguments throw for the per-PR error
+   * entry — the messages carry the wait tool's own prefix.
+   */
+  waitNormalize?(req: { repo?: unknown; pr?: unknown }): WatchRowSeed;
+  /**
+   * The wait arm's read: one reviews page per seed, the pending
+   * classification. A read that cannot run throws the same way — an
+   * unreadable arm refuses its entry named and arms nothing, never a
+   * baseline-pending row (a first-pass spend is the miss this arm
+   * exists to avoid).
+   */
+  waitProbe?(seed: WatchRowSeed): Promise<WaitProbe>;
   /**
    * The verdict's detail reads, taken BEFORE the stamp write so that
    * nothing but the mail follows it (today's verdictDetail order). The
@@ -202,6 +288,18 @@ export type RegisterOutcome =
 export type WatcherKernel = {
   register(req: RegisterRequest, caller: string): Promise<RegisterOutcome>;
   forget(id: string, caller: string): Promise<void>;
+  /**
+   * The batched wait arm (PRJ-403): one batch of {repo, pr} entries,
+   * each fanned into its own registry row when its probe reads pending,
+   * and each answered immediately in the request's order — armed (row
+   * id), nothing-pending (the latest verdict or none), or the entry's
+   * own named error. Never blocks and never delivers here; the wake is
+   * the row's own poll pass, one terminal mail then the row dissolves.
+   */
+  waitReviews(
+    req: WaitBatchRequest,
+    caller: string,
+  ): Promise<WaitEntryOutcome[]>;
   watches(): AdoptedWatch[];
   isStopped(): boolean;
   failedWrites: Set<string>;

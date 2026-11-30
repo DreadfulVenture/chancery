@@ -24,9 +24,16 @@ import { debugOf } from "../config.ts";
 // composition's own named reasons on a config the watcher cannot serve
 // (the pre-split setup's throw), and returns one cleanup that runs the
 // pre-split order — the kernel's steps, the tool registration's
-// dispose, the projection's close — then closes the route.
+// dispose, the projection's close — then closes the route. An optional
+// second argument carries hooks — `withKernel` (PRJ-403's suites) hands
+// the composition's kernel to a caller that needs a deterministic pass
+// timing (kernel.wake(), the ingest's own ask, instead of racing the
+// poll interval); every other caller's contract is unchanged.
 
-export const boot = async (ctx: any) => {
+export const boot = async (
+  ctx: any,
+  hooks?: { withKernel?: (kernel: { wake: () => void }) => void },
+) => {
   if (!ctx || typeof ctx !== "object")
     throw new Error("boot: the fixture carried no ctx");
   if (!ctx.options || typeof ctx.options !== "object") ctx.options = {};
@@ -50,6 +57,7 @@ export const boot = async (ctx: any) => {
     port: 0,
     register: (req, caller) => composition.kernel.register(req, caller),
     forget: (id, caller) => composition.kernel.forget(id, caller),
+    waitReviews: (req, caller) => composition.kernel.waitReviews(req, caller),
     stampsOf: (sessionID) => readStamps(ctx, debug, sessionID),
     stateOf: async (repo) => {
       try {
@@ -72,10 +80,14 @@ export const boot = async (ctx: any) => {
     throw error;
   }
   let done = false;
-  return async () => {
+  const stop = async () => {
     if (done) return;
     done = true;
     await composition.cleanup();
     await route.close();
   };
+  // The kernel hook lands while the composition stands; the return
+  // stays the cleanup function, every caller's contract unchanged.
+  hooks?.withKernel?.(composition.kernel);
+  return stop;
 };

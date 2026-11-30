@@ -55,6 +55,7 @@ import {
   type DeliverCheckpoint,
   type KernelContext,
   type KernelOptions,
+  type KernelState,
   type PassMemo,
   type RegisterOutcome,
   type RegisterRequest,
@@ -71,11 +72,15 @@ export {
   type DeliverCheckpoint,
   type KernelContext,
   type KernelOptions,
+  type KernelState,
   type PassContext,
   type PassMemo,
   type ReadyResult,
   type RegisterOutcome,
   type RegisterRequest,
+  type WaitBatchRequest,
+  type WaitEntryOutcome,
+  type WaitProbe,
   type WatchCursor,
   type WatcherKernel,
   type WatchEvent,
@@ -90,10 +95,15 @@ import {
   patchStamps,
   readStamps,
   stampOf,
-  stampRowOf,
   writeStamps,
   type StampRow,
 } from "./stamps.ts";
+// The registration arms: the generic register and the forget (moved
+// whole to kernel-access.ts by PRJ-403's decomposition) and the batched
+// wait arm (kernel-wait.ts). The kernel factory binds all three to its
+// state.
+import { forgetOf, registerOf } from "./kernel-access.ts";
+import { waitReviewsOf } from "./kernel-wait.ts";
 export { patchStamps, readStamps, stampOf, writeStamps };
 export type { StampRow };
 
@@ -152,32 +162,11 @@ const eventWhy = (event: unknown): string | null => {
 const ownedDelivered = (delivered: unknown, id: string): boolean =>
   isRecord(delivered) && Object.prototype.hasOwnProperty.call(delivered, id);
 
-// The kernel's shared mutable state: the fields the factory's closures
-// held, on one object so the pass machinery below reads and writes the
-// same state the returned kernel exposes.
-type KernelState = {
-  ctx: KernelContext;
-  debug: Debug;
-  sources: WatchSource[];
-  legs: WatchLeg[];
-  // Adopted watches, keyed by id: the in-memory mirror of the stamps the
-  // poller walks. The stamp is the durable record — a reload rebuilds this
-  // map from a walk over the live session list, and the delivered markers
-  // ride the same stamp, so a restart cannot re-deliver a spent verdict.
-  registry: Map<string, AdoptedWatch>;
-  // `${watch.id} ${event.id}` for each verdict whose stamp write threw: the
-  // write may still have been applied, so a marker found next pass is
-  // this instance's, and its mail is still owed.
-  failedWrites: Set<string>;
-  // kind → source, first registration wins on a shared kind.
-  sourceOfKind: Map<string, WatchSource>;
-  polling: boolean;
-  stopped: boolean;
-  pass: Promise<unknown>;
-  wakeQueued: boolean;
-  wakeScheduled: boolean;
-  afterPass?: (memo: PassMemo) => Promise<void> | void;
-};
+// The kernel's shared mutable state (the type lives with the contract,
+// kernel-contract.ts — the registration arms beside the poll walk all
+// take the same state object): the fields the factory's closures held,
+// on one object so the pass machinery below reads and writes the same
+// state the returned kernel exposes.
 
 // A source that cannot run disables itself: ready() is called once,
 // here, with the shared config surface — ok is in, ok:false is said
@@ -250,6 +239,9 @@ function adoptInto(
         ? { claimedBy: row.claimedBy }
         : {}),
       ...(row.note && typeof row.note === "string" ? { note: row.note } : {}),
+      ...(Array.isArray(row.reviewers)
+        ? { reviewers: row.reviewers.filter((r) => typeof r === "string") }
+        : {}),
     };
     state.registry.set(row.id, watch);
     state.debug("watch.adopted", {
@@ -741,162 +733,6 @@ const wakeOf = (state: KernelState): (() => void) => {
   };
 };
 
-// One reviewer-owner per claim group: a second register on the same
-// repo+ref returns the claimed watch instead of creating a second
-// owner.
-const claimedOutcome = (
-  state: KernelState,
-  source: WatchSource,
-  seed: WatchRowSeed,
-): RegisterOutcome | undefined => {
-  const claimGroup = source.claimGroupOf(seed.kind);
-  if (claimGroup === null) return undefined;
-  const claimed = [...state.registry.values()].find(
-    (watch) =>
-      source.claimGroupOf(watch.kind) === claimGroup &&
-      watch.repo === seed.repo &&
-      watch.ref === seed.ref,
-  );
-  if (!claimed) return undefined;
-  state.debug("watch.claimed", { id: claimed.id, ref: seed.ref });
-  return {
-    outcome: "claimed",
-    id: claimed.id,
-    claimedBy: claimed.session,
-  };
-};
-
-// The register-time baseline: the source's own read. A read that
-// cannot run leaves the row baseline-pending — the first poll pass
-// spends its page instead, so the backlog never wakes, whatever the
-// timing.
-const baselineOf = async (
-  source: WatchSource,
-  seed: WatchRowSeed,
-): Promise<{ spentMap: Record<string, boolean>; pending: boolean }> => {
-  let spentMap: Record<string, boolean> = {};
-  let pending = false;
-  if (source.baseline) {
-    try {
-      const spent = await source.baseline(seed);
-      if (spent === null) pending = true;
-      else spentMap = spent;
-    } catch {
-      pending = true;
-    }
-  }
-  return { spentMap, pending };
-};
-
-// The register's stamp write: the new watch rides its session's stamp,
-// and a write that cannot commit refuses the register named.
-const stampRegister = async (
-  state: KernelState,
-  source: WatchSource,
-  seed: WatchRowSeed,
-  claimGroup: string | null,
-  spentMap: Record<string, boolean>,
-  pending: boolean,
-  caller: string,
-): Promise<RegisterOutcome> => {
-  const watch: AdoptedWatch = {
-    source: source.id,
-    id: `w-${crypto.randomUUID().slice(0, 8)}`,
-    session: caller,
-    kind: seed.kind,
-    repo: seed.repo,
-    ref: seed.ref,
-    ...(claimGroup !== null ? { claimedBy: caller } : {}),
-    ...(pending ? { baseline: "pending" as const } : {}),
-    ...(seed.note ? { note: seed.note } : {}),
-    delivered: spentMap,
-  };
-  const stamped = await patchStamps(state.ctx, state.debug, caller, (rows) => [
-    ...rows,
-    stampRowOf(watch),
-  ]);
-  if (stamped === false || stamped === undefined) {
-    throw new Error(
-      `[forgejo-watcher] watcher_register: the stamp write to ${caller} failed; try again`,
-    );
-  }
-  state.registry.set(watch.id, { ...watch });
-  state.debug("watch.registered", { id: watch.id, ref: seed.ref });
-  return {
-    outcome: "registered",
-    id: watch.id,
-    kind: seed.kind,
-    repo: seed.repo,
-    ref: seed.ref,
-  };
-};
-
-// The family tool surface calls these; the tool definitions and their
-// schemas stay with the composer.
-const registerOf = (state: KernelState) => {
-  return async (
-    rawReq: RegisterRequest,
-    caller: string,
-  ): Promise<RegisterOutcome> => {
-    const req: RegisterRequest = rawReq ?? {};
-    const kind = String(req.kind || "").trim();
-    const source = state.sources.find((candidate) =>
-      candidate.kinds().includes(kind),
-    );
-    if (!source) {
-      throw new Error(
-        `watcher_register: kind must be one of ${state.sources
-          .flatMap((candidate) => candidate.kinds())
-          .join(", ")} (got ${JSON.stringify(req.kind)})`,
-      );
-    }
-    const seed = source.normalize(req);
-    const claimed = claimedOutcome(state, source, seed);
-    if (claimed) return claimed;
-    const own = [...state.registry.values()].find(
-      (watch) =>
-        watch.session === caller &&
-        watch.kind === seed.kind &&
-        watch.repo === seed.repo &&
-        watch.ref === seed.ref,
-    );
-    if (own) return { outcome: "existing", id: own.id };
-    const { spentMap, pending } = await baselineOf(source, seed);
-    const claimGroup = source.claimGroupOf(seed.kind);
-    return stampRegister(
-      state,
-      source,
-      seed,
-      claimGroup,
-      spentMap,
-      pending,
-      caller,
-    );
-  };
-};
-
-const forgetOf = (state: KernelState) => {
-  return async (id: string, caller: string) => {
-    const held = state.registry.get(id);
-    if (!held) throw new Error(`watcher_forget: no such watch ${id}`);
-    if (held.session !== caller) {
-      throw new Error(
-        `watcher_forget: watch ${id} is claimed by ${held.session}; only its owner can forget it`,
-      );
-    }
-    const rows = await readStamps(state.ctx, state.debug, caller);
-    const remaining = (rows ?? []).filter((row) => row?.id !== id);
-    const written = await writeStamps(state.ctx, caller, remaining);
-    if (!written) {
-      throw new Error(
-        `watcher_forget: the stamp write failed; the watch ${id} stays until a later forget`,
-      );
-    }
-    state.registry.delete(id);
-    state.debug("watch.forgotten", { id });
-  };
-};
-
 // The event handler's errors are said and swallowed: one session's
 // metadata drift never takes the pass down.
 function startEventPump(state: KernelState): AbortController {
@@ -965,6 +801,7 @@ export function createWatcherKernel(options: KernelOptions): WatcherKernel {
   return {
     register: registerOf(state),
     forget: forgetOf(state),
+    waitReviews: waitReviewsOf(state),
     watches: () => [...state.registry.values()],
     isStopped: () => state.stopped,
     failedWrites: state.failedWrites,

@@ -4,7 +4,7 @@
 // daemon: the forge client and its reads, the sources, the kernel, the
 // projection, and the legacy legs live in daemon/ (the composition is
 // daemon/composition.ts, the main daemon/daemon.ts), and this side
-// holds only the registration surface — the four tools proxy to the
+// holds only the registration surface — the five tools proxy to the
 // daemon's local route, carrying the caller's session id and never a
 // credential. A daemon that is down or unconfigured surfaces as a named
 // error on the tool call, not a failed plugin load: the daemon may
@@ -20,9 +20,10 @@ import { createTools } from "./tools.ts";
 
 export const compose = async (ctx) => {
   const route = routeClient(routeConfig(ctx));
-  const { registerTool, listTool, forgetTool, stateTool } = createTools({
-    route,
-  });
+  const { registerTool, listTool, forgetTool, waitTool, stateTool } =
+    createTools({
+      route,
+    });
   // Strict plain-JSON-schema objects pass through the host's tool
   // converter untouched, so argument mistakes surface as tool errors
   // instead of crashes on undefined fields later.
@@ -30,6 +31,7 @@ export const compose = async (ctx) => {
     editor.add(registerTool);
     editor.add(listTool);
     editor.add(forgetTool);
+    editor.add(waitTool);
     editor.add(stateTool);
   });
 

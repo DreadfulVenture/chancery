@@ -195,6 +195,10 @@ type ForgeState = {
   calls: Array<{ method: string; path: string; query: Record<string, string> }>;
   auth: string[];
   outage: boolean;
+  // Routes that fail on their own name (a path fragment), whatever the
+  // outage gate holds — the per-read failure the batch arm's isolation
+  // rides.
+  fail: Set<string>;
   // A route's answer waits on its gate (matched by a path fragment).
   gates: Map<string, Promise<void>>;
   held: string[];
@@ -214,6 +218,7 @@ export function forgeState(): ForgeState {
     calls: [],
     auth: [],
     outage: false,
+    fail: new Set(),
     gates: new Map(),
     held: [],
     echo: "",
@@ -238,6 +243,10 @@ export async function startForge(state: ForgeState) {
       path,
       query: Object.fromEntries(route.searchParams.entries()),
     });
+    if ([...state.fail].some((fragment) => path.includes(fragment))) {
+      reject(500, "forge read refused");
+      return;
+    }
     const gateKey = state.gates.size
       ? [...state.gates.keys()].find((fragment) => path.includes(fragment))
       : undefined;
@@ -437,9 +446,18 @@ export async function withEnv(
 }
 
 // Setup as the host runs it: inside the plugin batch, then the batch
-// ends and the host's next read of its mcp state rebuilds it.
+// ends and the host's next read of its mcp state rebuilds it. The
+// composition's kernel rides the fixture (fixture.kernel) through the
+// harness's withKernel hook: the suites that need a deterministic pass
+// timing call fixture.kernel.wake() instead of racing the poll interval
+// — a re-call's zero-read window is exactly the shape the 50ms fixture
+// interval can tick across on a slow host.
 export async function boot(fixture: ReturnType<typeof fakeContext>) {
-  const cleanup = await harnessBoot(fixture.ctx);
+  const cleanup = await harnessBoot(fixture.ctx, {
+    withKernel: (kernel) => {
+      (fixture as { kernel?: { wake: () => void } }).kernel = kernel;
+    },
+  });
   return cleanup;
 }
 

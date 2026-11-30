@@ -20,8 +20,9 @@
 //   path, unchanged;
 // - composer.ts — this half's glue: the route read, the route client
 //   (route-client.ts), and the tool registration;
-// - tools.ts — the family's tool surface: watcher_register/list/forget
-//   and the projection's forge_state, schemas and result strings
+// - tools.ts — the family's tool surface: watcher_register/list/forget,
+//   the batched reviewer's wait (watcher_wait_reviews, PRJ-403), and
+//   the projection's forge_state, schemas and result strings
 //   byte-identical to the pre-split tools, execute handlers proxying to
 //   the route.
 //

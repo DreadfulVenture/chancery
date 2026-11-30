@@ -13,24 +13,33 @@
 // the tool context carries); the route is id-addressable, exactly as
 // the host's wake schedule is.
 //
-// The four routes map one to one onto the watcher tools' needs:
+// The five routes map one to one onto the watcher tools' needs:
 //
 // - POST /register {sessionID, kind, repo, ref, note}  → the kernel's
 //   register outcome (claimed / existing / registered), or a named
 //   error — the same error text the kernel throws, surfaced by the tool.
 // - POST /forget {sessionID, id}                       → {ok, id}.
+// - POST /wait-reviews {sessionID, kind, prs}          → {ok, prs: [the
+//   per-PR wait outcomes]} — the kernel's batched wait arm, answered
+//   immediately, per PR (PRJ-403).
 // - GET  /list?session=<id>                            → the session's
 //   stamp rows, raw; the tool renders them.
 // - GET  /state?repo=<owner/name>                      → the projection's
 //   board answer, raw; the tool wraps it.
 //
 // The route is transport only: every rule (claim groups, owner checks,
-// the stamp discipline) stays in the kernel this file calls.
+// the stamp discipline, the batched wait's per-PR outcomes) stays in the
+// kernel this file calls.
 
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isRecord } from "../kernel.ts";
-import type { RegisterOutcome, StampRow } from "../kernel.ts";
+import type {
+  RegisterOutcome,
+  StampRow,
+  WaitBatchRequest,
+  WaitEntryOutcome,
+} from "../kernel.ts";
 
 export type RouteDeps = {
   register: (
@@ -38,6 +47,10 @@ export type RouteDeps = {
     caller: string,
   ) => Promise<RegisterOutcome>;
   forget: (id: string, caller: string) => Promise<void>;
+  waitReviews: (
+    req: WaitBatchRequest,
+    caller: string,
+  ) => Promise<WaitEntryOutcome[]>;
   stampsOf: (sessionID: string) => Promise<StampRow[] | null | undefined>;
   stateOf: (repo: string | null) => Promise<unknown>;
 };
@@ -91,6 +104,7 @@ export const startRoute = ({
   port,
   register,
   forget,
+  waitReviews,
   stampsOf,
   stateOf,
 }: RouteDeps & { host?: string; port: number }): Promise<RouteServer> =>
@@ -100,13 +114,9 @@ export const startRoute = ({
     // oxlint-disable-next-line no-restricted-properties
     const inner = http.createServer(async (request, response) => {
       const url = new URL(request.url ?? "/", `http://127.0.0.1`);
+      const deps = { register, forget, waitReviews, stampsOf, stateOf };
       try {
-        await routeRequest(
-          { register, forget, stampsOf, stateOf },
-          request,
-          response,
-          url,
-        );
+        await routeRequest(deps, request, response, url);
       } catch (error) {
         // A domain error (a bad kind, a claimed watch, a stamp write
         // that failed) is the caller's to see: the kernel's own error
@@ -137,7 +147,7 @@ export const startRoute = ({
 
 type Incoming = IncomingMessage & { method?: string };
 
-// One request's route: the two register-family posts, the two reads,
+// One request's route: the three register-family posts, the two reads,
 // and the 404 for anything else.
 const routeRequest = async (
   deps: RouteDeps,
@@ -147,7 +157,9 @@ const routeRequest = async (
 ): Promise<void> => {
   if (
     request.method === "POST" &&
-    (url.pathname === "/register" || url.pathname === "/forget")
+    (url.pathname === "/register" ||
+      url.pathname === "/forget" ||
+      url.pathname === "/wait-reviews")
   ) {
     await registerOrForget(deps, request, response, url);
     return;
@@ -185,6 +197,17 @@ const registerOrForget = async (
   if (url.pathname === "/register") {
     const outcome = await deps.register(body, sessionID);
     json(response, 200, outcome);
+    return;
+  }
+  if (url.pathname === "/wait-reviews") {
+    if (!Array.isArray(body.prs)) {
+      json(response, 400, {
+        error: "the wait-reviews request carries no prs batch",
+      });
+      return;
+    }
+    const prs = await deps.waitReviews(body as WaitBatchRequest, sessionID);
+    json(response, 200, { ok: true, prs });
     return;
   }
   const id = typeof body.id === "string" ? body.id.trim() : "";

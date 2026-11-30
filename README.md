@@ -33,9 +33,14 @@ An OpenCode plugin (`watch/mail-watcher`) and the standalone daemon behind it, w
 what they see as session mail. The forge source watches Forgejo runs and wakes its session when a pull-request review
 arrives after the watch registers; the PagerDuty source turns PagerDuty incidents into mail the same way; the Linear
 source turns ticket changes on watched Linear projects into mail under the same temporal rule — a ticket's changes wake
-only from its registration cursor onward, never the pre-registration backlog. All of the reading and every source token
-live in the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and
-proxies the watch tools to the daemon's local route.
+only from its registration cursor onward, never the pre-registration backlog. The batched reviewer's wait
+(`watcher_wait_reviews`, PRJ-403) reads each requested pull request's reviews once and answers per request immediately:
+a review request the forge still owes a verdict on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms
+its own watch row that mails once when the requested reviewer's verdict lands and dissolves, while a pull request whose
+latest interaction is already a verdict (or that carries no reviews) answers nothing-pending in the tool result and
+creates no row, so the register-backlog spend never eats a review that is pending right now. All of the reading and
+every source token live in the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no
+credential and proxies the watch tools to the daemon's local route.
 
 ### the director
 
@@ -250,13 +255,14 @@ behalf: no launchd agent, no systemd unit, no client registration. The sibling p
 (`.#memory-hub`, the sync relay; `.#memory-store-plugin`, the OpenCode capture plugin; `.#zenigata`, the pull-request
 review bot; `.#forgejo-adapter`, its forge adapter; `.#mail-watcher`, the OpenCode plugin and the watcher daemon behind
 it — the plugin reports watched Forgejo runs as session mail, wakes its session on pull-request reviews that arrive
-after the watch registers — never on the backlog the PR already carried, never on an unsubmitted draft — and turns
-PagerDuty incidents and Linear ticket changes into mail the same way, all of it read by the standalone daemon
-(`services.watcher-daemon`), which holds the tokens and serves the credential-free route the plugin proxies to;
-`.#director`, the coordination plugin; and the writs' reminder plugins, `.#plan-reminder` and `.#discovery-reminder`). A
-host without home-manager runs the daemon straight out of that package, with the recipe its own module uses on Linux —
-`<app-src>` below is the package's `lib/memory-store` path, and the recipe points the daemon's package imports at it via
-`PYTHONPATH`, the package's import root:
+after the watch registers — never on the backlog the PR already carried, never on an unsubmitted draft — answers its
+batched wait tool immediately per requested pull request (a pending review arms one row that mails once; nothing pending
+answers in the result with the latest verdict), and turns PagerDuty incidents and Linear ticket changes into mail the
+same way, all of it read by the standalone daemon (`services.watcher-daemon`), which holds the tokens and serves the
+credential-free route the plugin proxies to; `.#director`, the coordination plugin; and the writs' reminder plugins,
+`.#plan-reminder` and `.#discovery-reminder`). A host without home-manager runs the daemon straight out of that package,
+with the recipe its own module uses on Linux — `<app-src>` below is the package's `lib/memory-store` path, and the
+recipe points the daemon's package imports at it via `PYTHONPATH`, the package's import root:
 
 ```sh
 export UV_PYTHON=<nixpkgs python>/bin/python3.12

@@ -23,6 +23,7 @@ type Recorded = {
 test("the route answers register/forget/list/state as the kernel and projection answer", async () => {
   const registerCalls: Array<{ req: unknown; caller: string }> = [];
   const forgetCalls: Array<{ id: string; caller: string }> = [];
+  const waitCalls: Array<{ kind: unknown; prs: unknown; caller: string }> = [];
   const stampsReads: string[] = [];
   const stateReads: Array<string | null> = [];
   const route = await startRoute({
@@ -49,6 +50,17 @@ test("the route answers register/forget/list/state as the kernel and projection 
         throw new Error(
           `watcher_forget: watch ${id} is claimed by ses-owner; only its owner can forget it`,
         );
+    },
+    waitReviews: async (req, caller) => {
+      waitCalls.push({ kind: req.kind, prs: req.prs, caller });
+      if (req.prs.length === 0)
+        throw new Error(
+          "watcher_wait_reviews: prs must carry at least one {repo, pr}",
+        );
+      return [
+        { ok: true, pending: true, existing: false, id: "w-wait" },
+        { ok: true, pending: false, latest: null },
+      ];
     },
     stampsOf: async (sessionID) => {
       stampsReads.push(sessionID);
@@ -118,6 +130,36 @@ test("the route answers register/forget/list/state as the kernel and projection 
   const existing = await client.register({ kind: "existing" }, "ses-caller");
   assert.deepEqual(existing, { outcome: "existing", id: "w-own" });
 
+  // Wait: the batched arm's entries cross in the request's order, with
+  // the tool's kind riding the body.
+  const waited = await client.wait(
+    {
+      kind: "pr-review-wait",
+      prs: [
+        { repo: "acme/widgets", pr: "83" },
+        { repo: "acme/widgets", pr: "44" },
+      ],
+    },
+    "ses-caller",
+  );
+  assert.deepEqual(waited, {
+    ok: true,
+    prs: [
+      { ok: true, pending: true, existing: false, id: "w-wait" },
+      { ok: true, pending: false, latest: null },
+    ],
+  });
+  assert.deepEqual(waitCalls, [
+    {
+      kind: "pr-review-wait",
+      prs: [
+        { repo: "acme/widgets", pr: "83" },
+        { repo: "acme/widgets", pr: "44" },
+      ],
+      caller: "ses-caller",
+    },
+  ]);
+
   // A kernel error crosses as the kernel's own text.
   await assert.rejects(
     client.register({ kind: "boom" }, "ses-caller"),
@@ -179,6 +221,7 @@ test("the route refuses a request without a session id, an unknown route, and a 
       throw new Error("register must not be reached");
     },
     forget: async () => {},
+    waitReviews: async () => [],
     stampsOf: async () => [],
     stateOf: async () => ({}),
   });
@@ -193,6 +236,12 @@ test("the route refuses a request without a session id, an unknown route, and a 
   const noSession = await post("/register", JSON.stringify({ kind: "pr" }));
   assert.equal(noSession.status, 400);
   assert.match(noSession.json.error, /no session id/);
+  const noBatch = await post(
+    "/wait-reviews",
+    JSON.stringify({ sessionID: "ses-1" }),
+  );
+  assert.equal(noBatch.status, 400);
+  assert.match(noBatch.json.error, /no prs batch/);
   const badBody = await post("/register", "{not json");
   assert.equal(badBody.status, 400);
   assert.match(badBody.json.error, /not JSON/);
@@ -208,6 +257,7 @@ test("the route binds loopback only", async () => {
     port: 0,
     register: async () => ({}) as never,
     forget: async () => {},
+    waitReviews: async () => [],
     stampsOf: async () => [],
     stateOf: async () => ({}),
   });

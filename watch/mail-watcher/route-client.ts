@@ -61,6 +61,10 @@ export type RouteClient = {
     sessionID: string,
   ) => Promise<Record<string, unknown>>;
   forget: (id: string, sessionID: string) => Promise<Record<string, unknown>>;
+  wait: (
+    input: Record<string, unknown>,
+    sessionID: string,
+  ) => Promise<Record<string, unknown>>;
   list: (sessionID: string) => Promise<Record<string, unknown>>;
   state: (repo: string | null) => Promise<Record<string, unknown>>;
 };
@@ -128,6 +132,7 @@ export const routeClient = (config: RouteConfig): RouteClient => {
     url,
     register: (input, sessionID) => post("/register", { ...input, sessionID }),
     forget: (id, sessionID) => post("/forget", { id, sessionID }),
+    wait: (input, sessionID) => post("/wait-reviews", { ...input, sessionID }),
     list: (sessionID) =>
       call(
         url,

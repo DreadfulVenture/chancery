@@ -110,6 +110,12 @@ import {
 } from "./kernel.ts";
 import { WatchSource } from "./source.ts";
 import { forgejoReady } from "./config.ts";
+import {
+  WAIT_REVIEW_KIND,
+  normalizeWaitRequest,
+  waitPollOf,
+  waitProbeOf,
+} from "./forgejo-wait.ts";
 // The Forgejo boundary's parsers and the wakes' mail builders: the api's
 // own shapes and the mails they render, imported, not forked.
 import {
@@ -118,6 +124,7 @@ import {
   parseReviews,
   parseRunRows,
   prLifecycle,
+  REVIEWS_PER_READ,
   runIsTerminal,
   runRowOf,
 } from "./forgejo-parse.ts";
@@ -146,7 +153,13 @@ import {
   type IngestQueue,
 } from "./webhook-events.ts";
 
-const WATCH_KINDS = new Set(["run", "pr", "branch", "pr-reviews"]);
+const WATCH_KINDS = new Set([
+  "run",
+  "pr",
+  "branch",
+  "pr-reviews",
+  WAIT_REVIEW_KIND,
+]);
 // The PagerDuty and Linear sources' claims rows (kinds "pagerduty" and
 // "linear") also ride the `chancery.watches` stamp — stamped on the
 // session the config names — but they are config-owned: the poll pass
@@ -170,8 +183,8 @@ const RUNS_PER_HEAD = 20;
 // One reviews read per registered pr-reviews watch per pass: the read
 // takes the largest page the API answers, and never pages after. An
 // older review that fell off the first page is read as new if a later
-// read brings it back — the stamp keeps every wake to one.
-const REVIEWS_PER_READ = 50;
+// read brings it back — the stamp keeps every wake to one. (The budget
+// constant and the review-list parser share one home: forgejo-parse.ts.)
 const BRANCH_PAGES = 10;
 const BRANCH_PAGE_SIZE = 100;
 // The run's job list arrives whole; the verdict caps how much of it it
@@ -254,8 +267,9 @@ type ForgejoIngest = Pick<IngestQueue, "take">;
 export class ForgejoSource extends WatchSource {
   readonly id = "forgejo";
 
-  private readonly reads: ForgejoReads;
   private readonly ingest: ForgejoIngest | null;
+
+  readonly reads: ForgejoReads;
 
   constructor(reads: ForgejoReads, debug: Debug, ingest?: ForgejoIngest) {
     super(debug);
@@ -276,6 +290,12 @@ export class ForgejoSource extends WatchSource {
   claimGroupOf(kind: string): string | null {
     return kind === "pr" || kind === "branch" ? "pull" : null;
   }
+
+  // The batched wait arm's contract (PRJ-403), delegations to forgejo-wait.ts.
+  waitKinds = () => [WAIT_REVIEW_KIND] as const;
+  waitNormalize = (req: { repo?: unknown; pr?: unknown }) =>
+    normalizeWaitRequest(req);
+  waitProbe = (seed: WatchRowSeed) => waitProbeOf(this.reads, this.debug, seed);
 
   // The register request's validation: the source's own argument errors,
   // thrown for the tool to surface. The messages are today's, word for
@@ -388,6 +408,8 @@ export class ForgejoSource extends WatchSource {
     if (watch.kind === "pr-reviews") {
       return this.pollReviews(watch, cursor, pass, owner, repo);
     }
+    if (watch.kind === WAIT_REVIEW_KIND)
+      return waitPollOf(this, watch, cursor, pass, owner, repo);
     if (watch.kind === "run") {
       return this.pollRun(watch, cursor, owner, repo);
     }
@@ -465,7 +487,7 @@ export class ForgejoSource extends WatchSource {
     return { data };
   }
 
-  private async pollReviews(
+  async pollReviews(
     watch: AdoptedWatch,
     cursor: WatchCursor,
     pass: PassContext,

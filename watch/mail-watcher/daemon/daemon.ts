@@ -152,7 +152,7 @@ const statedWebhookUrl = (
 // error — the unavailable marker keeps that shape through the route.
 const startDaemonRoute = (
   composition: {
-    kernel: { register: unknown; forget: unknown };
+    kernel: { register: unknown; forget: unknown; waitReviews: unknown };
     debug: unknown;
     projectionSync: {
       projectionDb: () => { board: (repo: string | null) => unknown };
@@ -175,6 +175,13 @@ const startDaemonRoute = (
         id,
         caller,
       ),
+    waitReviews: (req, caller) =>
+      (
+        composition.kernel.waitReviews as (
+          r: unknown,
+          c: string,
+        ) => Promise<unknown>
+      )(req, caller),
     stampsOf: (sessionID) =>
       readStamps(ctx as never, composition.debug as never, sessionID),
     stateOf: async (repo) => {
