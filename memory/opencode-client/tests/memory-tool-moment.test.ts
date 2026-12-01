@@ -97,6 +97,37 @@ test("an informational fire lands as a synthetic beside the output", async () =>
   );
 });
 
+test("a malformed reply narrows at the read: junk rows ride nothing, wrong-typed fields read absent", async () => {
+  await withMoment(
+    (body, url) =>
+      url === "/tool-moment"
+        ? {
+            json: {
+              status: "ok",
+              held: "yes",
+              error: 5,
+              deliveries: ["junk", { section: 5, note: null, scope: "global" }],
+            },
+          }
+        : SILENT,
+    async ({ before, after }) => {
+      await before({ command: "git push" });
+      const text = await after({ command: "git push" });
+      assert.ok(text, "the object row still rode the block");
+      assert.doesNotMatch(
+        text,
+        /junk/,
+        "the non-object delivery is gone, not rendered as a bullet",
+      );
+      assert.match(
+        text,
+        /- \[unknown time\] \(global\)/,
+        "wrong-typed fields read as the render's fallbacks",
+      );
+    },
+  );
+});
+
 test("an unbound command fetches nothing and delivers nothing", async () => {
   await withMoment(
     (body, url) => {

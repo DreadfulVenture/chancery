@@ -208,6 +208,48 @@ test("a repo without a KB settles the session in silence", async () => {
   );
 });
 
+test("malformed reply fields read as their fallbacks, junk fact rows ride nothing", async () => {
+  await withDaemon(
+    both({
+      json: {
+        status: "ok",
+        project: "memory-store",
+        doc: "The store writes deliberate rows through one gate.",
+        doc_created_at: 5,
+        topk: [
+          "junk",
+          {
+            content: "the fold cursor is composite",
+            timestamp: 9,
+            veracity: 9,
+            author_type: null,
+          },
+        ],
+      },
+    }),
+    async ({ fire, sessionHooks, synthetics }) => {
+      await fire(sessionHooks, "prompt", {
+        sessionID: "s1",
+        prompt: { text: "fix the flaky kb test" },
+      });
+      const block = synthetics.find((s) =>
+        s.text.includes("Project knowledge:"),
+      );
+      assert.ok(block, "the doc still rode the block");
+      assert.doesNotMatch(
+        block.text,
+        /junk/,
+        "the non-object fact is gone, not rendered as a bullet",
+      );
+      assert.match(
+        block.text,
+        /- unknown-id \[unknown time\] \(unknown, unknown\) the fold cursor is composite/,
+        "wrong-typed fields read as the render's fallbacks",
+      );
+    },
+  );
+});
+
 test("a child session never asks for the block", async () => {
   await withDaemon(both(OPEN), async ({ fire, sessionHooks, emit, bodies }) => {
     await emit("session.created", {

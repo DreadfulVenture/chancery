@@ -78,6 +78,30 @@ test("a fired tier rides a synthetic system-reminder", async () => {
   );
 });
 
+test("a malformed turn reply reads as silence, and is not a refusal", async () => {
+  let calls = 0;
+  await withDaemon(
+    routes(() => {
+      calls += 1;
+      return calls === 1 ? { json: 5 } : { json: { status: "ok", section: 5 } };
+    }),
+    async ({ fire, sessionHooks, synthetics }) => {
+      await fire(sessionHooks, "prompt", prompt("first real prompt"));
+      await fire(sessionHooks, "prompt", prompt("second real prompt"));
+      assert.equal(
+        synthetics.length,
+        0,
+        "nothing the daemon sent wrong was delivered",
+      );
+      assert.equal(
+        calls,
+        2,
+        "a malformed 200 is not a refusal — the failure economics stay off",
+      );
+    },
+  );
+});
+
 test("a refused compliance turn backs off instead of taxing every prompt", async () => {
   await withDaemon(
     routes(() => ({ status: 500, json: {} })),

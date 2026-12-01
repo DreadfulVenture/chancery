@@ -1,10 +1,13 @@
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { z } from "zod";
+
 // The hook payloads and host surface the plugin reads, shaped by what
 // each hook touches. The host's own types are not importable from here,
 // so these rows are the client's declared seam: fields read as unknown
-// values, narrowed where a leg needs a concrete one.
+// values, narrowed where a leg needs a concrete one. The daemon replies
+// validate through the zod schemas below.
 export type Row = { [key: string]: unknown };
 
 export const asRow = (value: unknown): Row =>
@@ -41,36 +44,79 @@ export type HostEvent = { type: string; data?: Record<string, unknown> };
 // The event a tool call maps to, or the hook sees no moment.
 export type MomentEvent = { kind: string; command?: unknown; tool?: string };
 
+// The daemon-reply schemas: the one validator each reply passes at the
+// fetch leg, and the source the reply types below infer from. Every
+// field degrades to its own absence — absent, empty, or wrong-typed
+// reads undefined (or the row's empty-string fallbacks), a row that is
+// not an object rides nothing, and a reply that is not an object reads
+// as an empty reply — so a malformed daemon reply renders its
+// fallbacks instead of failing the leg or taxing it a backoff.
+const absentString = z
+  .string()
+  .catch("")
+  .transform((value) => value || undefined);
+
+const deliveryRow = z.object({
+  section: z.string().catch(""),
+  created_at: absentString,
+  scope: z.string().catch(""),
+  project: absentString,
+  note: z.string().catch(""),
+  rule_id: z.union([z.string(), z.number()]).optional().catch(undefined),
+});
+
+type MomentDelivery = z.infer<typeof deliveryRow>;
+
 // The daemon's tool-moment response: the hold leg reads held and error;
 // the deliveries array parks in the pending map for the after-hook.
-export type ToolMomentResponse = {
-  held?: boolean;
-  error?: string;
-  deliveries?: MomentDelivery[];
-};
+export const toolMomentReply = z
+  .object({
+    held: z.boolean().optional().catch(undefined),
+    error: absentString,
+    deliveries: z
+      .array(deliveryRow.optional().catch(undefined))
+      .optional()
+      .catch(undefined)
+      .transform((rows) => rows?.filter((row) => row !== undefined)),
+  })
+  .catch({ held: undefined, error: undefined, deliveries: undefined });
 
-export type SessionOpenData = {
-  project?: string;
-  doc_created_at?: string;
-  inputs_count?: number;
-  doc?: string;
-  topk?: Array<{
-    id?: string;
-    timestamp?: string;
-    veracity?: string;
-    author_type?: string;
-    content: string;
-  }>;
-};
+export type ToolMomentResponse = z.infer<typeof toolMomentReply>;
 
-export type MomentDelivery = {
-  section: string;
-  created_at?: string;
-  scope: string;
-  project?: string;
-  note: string;
-  rule_id?: string | number;
-};
+const factRow = z.object({
+  id: absentString,
+  timestamp: absentString,
+  veracity: absentString,
+  author_type: absentString,
+  content: z.string().catch(""),
+});
+
+export const sessionOpenReply = z
+  .object({
+    project: absentString,
+    doc_created_at: absentString,
+    inputs_count: z.number().optional().catch(undefined),
+    doc: absentString,
+    topk: z
+      .array(factRow.optional().catch(undefined))
+      .optional()
+      .catch(undefined)
+      .transform((rows) => rows?.filter((row) => row !== undefined)),
+  })
+  .catch({
+    project: undefined,
+    doc_created_at: undefined,
+    inputs_count: undefined,
+    doc: undefined,
+    topk: undefined,
+  });
+
+type SessionOpenData = z.infer<typeof sessionOpenReply>;
+
+// The compliance turn reply: the framed section is the whole read.
+export const complianceReply = z
+  .object({ section: z.string().catch("") })
+  .catch({ section: "" });
 
 // A capture-queue row: the payload enqueued for the daemon's drain. The
 // daemon's own envelope fields ride through the index signature.

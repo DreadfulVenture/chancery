@@ -13,7 +13,10 @@ test-memory: ## Run hermetic memory-store tests
 test-plugin: ## Run the OpenCode memory client tests
 	# The client imports the director module across packages, whose zod import
 	# resolves from coordinate/director/node_modules — install it before the run.
+	# The client's own reply schemas import zod, whose types and runtime resolve
+	# from the client's own node_modules.
 	@npm ci --prefix coordinate/director --no-audit --prefer-offline
+	@npm ci --prefix memory/opencode-client --no-audit --prefer-offline
 	@node --test memory/opencode-client/tests/*.test.ts
 
 .PHONY: test-watcher

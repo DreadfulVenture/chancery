@@ -4,5 +4,8 @@
   "type": "module",
   "engines": {
     "node": ">=24"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }

@@ -26,9 +26,12 @@ import {
   TOOLS_WITH_CWD,
   type CaptureRecord,
   type ConfigGetter,
-  type SessionOpenData,
   type ToolMomentResponse,
   asRow,
+  asString,
+  complianceReply,
+  sessionOpenReply,
+  toolMomentReply,
 } from "./memory-core.ts";
 
 // The core the entry's hooks drive: createCore's bound legs. The entry
@@ -101,7 +104,7 @@ export function coreState(input: {
   // (the per-session value), never a model-supplied argument.
   const declared = (
     process.env.MEMORY_INITIATOR ||
-    setting.settings.initiator ||
+    asString(setting.settings.initiator) ||
     ""
   ).toLowerCase();
   return {
@@ -393,7 +396,7 @@ export async function doToolMoment(
       );
       return null;
     }
-    return (await response.json()) as ToolMomentResponse;
+    return toolMomentReply.parse(await response.json());
   } catch (error) {
     state.toolMomentBusyUntil.set(
       sessionID,
@@ -481,8 +484,8 @@ export async function doComplianceTurn(
       );
       return null;
     }
-    const data = (await response.json()) as { section?: string } | null;
-    return data && data.section ? formatCompliance(data.section) : null;
+    const section = complianceReply.parse(await response.json()).section;
+    return section ? formatCompliance(section) : null;
   } catch (error) {
     state.complianceBusyUntil.set(
       sessionID,
@@ -581,9 +584,9 @@ export async function doSessionOpen(
       );
       return;
     }
-    const data = (await response.json()) as SessionOpenData | null;
+    const data = sessionOpenReply.parse(await response.json());
     state.sessionOpenDone.add(sessionID);
-    if (!data || !data.doc) return;
+    if (!data.doc) return;
     return formatSessionOpen(data);
   } catch (error) {
     console.error(`[memory] session-open failed: ${error}`);
@@ -668,7 +671,7 @@ export function doAssistantText(
   state.assistantParts.set(sessionID, parts);
 }
 
-export function doSessionIdle(state: CoreState, sessionID: string): void {
+export function doSessionIdle(state: StampState, sessionID: string): void {
   const parts = state.assistantParts.get(sessionID);
   if (!parts || !state.topLevelSessions.has(sessionID)) return;
   const text = parts.join(" ").trim();
