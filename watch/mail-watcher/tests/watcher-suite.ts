@@ -183,7 +183,9 @@ export function fakeContext(
 
 // The fake forge: one loopback REST server answering /api/v1 routes from
 // the fixtures below. Every request is recorded (route and query); a
-// route whose gate is held waits; an outage fails everything.
+// route whose gate is held answers what the request arrived to and
+// sends the composed bytes when the gate opens; an outage fails
+// everything.
 type ForgeState = {
   runs: Map<number, RunSpec>;
   jobs: Map<number, JobSpec[]>;
@@ -229,9 +231,14 @@ export async function startForge(state: ForgeState) {
   const server = http.createServer((req, res) => {
     const route = new URL(req.url ?? "/", "http://x");
     state.auth.push(String(req.headers.authorization ?? ""));
+    // A gated route composes its answer against the state the request
+    // arrived with and holds the composed bytes until the gate opens:
+    // the straddle tests need a response that predates a later state
+    // change, which compose-at-open cannot answer.
+    let out: typeof res = res;
     const reject = (code: number, text: string) => {
-      res.writeHead(code, { "content-type": "text/plain" });
-      res.end(state.echo ? `${text}${state.echo}` : text);
+      out.writeHead(code, { "content-type": "text/plain" });
+      out.end(state.echo ? `${text}${state.echo}` : text);
     };
     if (state.outage) {
       reject(500, "forge outage");
@@ -251,12 +258,12 @@ export async function startForge(state: ForgeState) {
       ? [...state.gates.keys()].find((fragment) => path.includes(fragment))
       : undefined;
     const answerJson = (body: unknown) => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
+      out.writeHead(200, { "content-type": "application/json" });
+      out.end(JSON.stringify(body));
     };
     const answerText = (text: string) => {
-      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-      res.end(state.echo ? `${text}${state.echo}` : text);
+      out.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      out.end(state.echo ? `${text}${state.echo}` : text);
     };
     const respond = () => {
       const limit = Math.max(1, Number(route.searchParams.get("limit") ?? 30));
@@ -362,9 +369,19 @@ export async function startForge(state: ForgeState) {
     const gate = gateKey ? state.gates.get(gateKey) : undefined;
     if (gate) {
       state.held.push(gateKey!);
-      void gate.then(() => {
-        respond();
-      });
+      const held: Array<() => void> = [];
+      out = {
+        writeHead: (...args: Parameters<typeof res.writeHead>) => {
+          held.push(() => res.writeHead(...args));
+        },
+        end: (...args: Parameters<typeof res.end>) => {
+          held.push(() => res.end(...args));
+          void gate.then(() => {
+            for (const send of held) send();
+          });
+        },
+      } as unknown as typeof res;
+      respond();
       return;
     }
     respond();

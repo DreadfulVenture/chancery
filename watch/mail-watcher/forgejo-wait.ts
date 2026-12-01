@@ -200,6 +200,7 @@ type WaitPollHost = {
     pass: PassContext,
     owner: string,
     repo: string,
+    fresh?: boolean,
   ): Promise<unknown>;
   reads: {
     prRecord: (owner: string, name: string, index: number) => Promise<unknown>;
@@ -212,8 +213,14 @@ type WaitPollHost = {
 // one mail, then the row dissolves; the verdict outranks the close in
 // one pass. No verdict: the close read — a closed pull request ends the
 // wait with its one lifecycle mail through the same terminal machinery.
-// The ingested review deliveries (PRJ-542) ride the reused reviews
-// machinery, so a webhook-delivered verdict wakes without the poll gap.
+// The pass's two reads are not one snapshot: the close read can answer
+// state the reviews page predates (the approval that caused the merge
+// lands on the forge between them). A stale page wakes nobody, so
+// before the close dissolves the row the reviews page is re-read fresh,
+// past this pass's memo — a verdict the forge already carries outranks
+// the close that would lose it. The ingested review deliveries (PRJ-542)
+// ride the reused reviews machinery, so a webhook-delivered verdict
+// wakes without the poll gap.
 export const waitPollOf = async (
   host: WaitPollHost,
   watch: AdoptedWatch,
@@ -225,7 +232,7 @@ export const waitPollOf = async (
   const reviews = await host.pollReviews(watch, cursor, pass, owner, repo);
   const wake = waitWakeOf(watch, reviews);
   if (wake.length > 0) return wake;
-  return waitCloseOf(
+  const close = await waitCloseOf(
     host.reads.prRecord,
     host.debug,
     cursor,
@@ -233,12 +240,18 @@ export const waitPollOf = async (
     repo,
     Number(watch.ref),
   );
+  if (close === null || close.length === 0) return close;
+  const fresh = await host.pollReviews(watch, cursor, pass, owner, repo, true);
+  const freshWake = waitWakeOf(watch, fresh);
+  if (freshWake.length > 0) return freshWake;
+  return close;
 };
 
 // The armed row's close read: a closed pull request ends the wait —
 // one lifecycle mail (merged, or closed unmerged), then the row
 // dissolves on its terminal delivery. A verdict landing the same pass
-// outranks the close (the caller checks the wake first). The unread
+// outranks the close (the caller checks the wake first, and re-reads
+// the reviews fresh before the close delivers). The unread
 // record throws — the pass skips, the row stays, the outage discipline;
 // a record that parses open answers null, the row keeps polling.
 export const waitCloseOf = async (

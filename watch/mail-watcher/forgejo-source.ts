@@ -454,9 +454,8 @@ export class ForgejoSource extends WatchSource {
   // The reviews read, shared with the projection's sync through the
   // per-pass memo — a pass that already read this PR's reviews for the
   // projection (or for another wake) reads them no second time, and a
-  // read that already failed this pass fails the wake without a retry.
-  // `failed` marks this call's own failing read: its error is the
-  // answer when nothing queued survived the drain.
+  // read that already failed this pass fails the wake without a retry
+  // (its error is the answer when nothing queued survived the drain).
   private async reviewsPage(
     watch: AdoptedWatch,
     cursor: WatchCursor,
@@ -464,8 +463,11 @@ export class ForgejoSource extends WatchSource {
     memoKey: string,
     owner: string,
     repo: string,
+    fresh = false,
   ): Promise<{ data: unknown | null; failed?: true; error?: unknown }> {
-    let data = pass.memo.get(memoKey);
+    // A fresh read skips the memo: the wait arm's close path ranks
+    // against the forge's state at the close read, not a stale page.
+    let data = fresh ? undefined : pass.memo.get(memoKey);
     if (data === undefined) {
       try {
         data = await this.reads.reviewsOf(
@@ -493,6 +495,7 @@ export class ForgejoSource extends WatchSource {
     pass: PassContext,
     owner: string,
     repo: string,
+    fresh = false,
   ): Promise<WatchEvent[] | null> {
     // The poll budget: one reviews read per registered watch per pass.
     // The read takes the tool's largest page; whatever it brings that
@@ -511,6 +514,7 @@ export class ForgejoSource extends WatchSource {
       memoKey,
       owner,
       repo,
+      fresh,
     );
     if (read.failed) {
       const fromQueue = this.drainedReviews(queued, cursor);

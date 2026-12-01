@@ -13,6 +13,7 @@ import {
   boot,
   fakeContext,
   forgeState,
+  gated,
   settle,
   stampedWatches,
   startForge,
@@ -634,6 +635,65 @@ test("a merged pull request with a same-pass verdict mails the verdict only", as
           fixture.mails[0].text.includes(
             "review 182 by zenigata — APPROVED on acme/widgets#83",
           ),
+        );
+        assert.deepEqual(stampedWatches(fixture, "ses-1"), []);
+        await settle(80);
+        assert.equal(fixture.mails.length, 1, "the close mails nothing after");
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forge.close();
+  }
+});
+
+test("a close read that answers past the pass's reviews page still loses to the verdict", async () => {
+  const state = forgeState();
+  const forge = await startForge(state);
+  try {
+    state.prHeads.set("83", "sha-83");
+    state.reviews.set("83", [request(160)]);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forge.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_wait_reviews").execute(
+          { prs: [{ repo: "acme/widgets", pr: "83" }] },
+          { sessionID: "ses-1" },
+        );
+        await settle(40);
+
+        // The straddle a loaded pass can race into (CI run 502's
+        // failure): the pass's reviews page answers the request marker
+        // alone, and the close read answers after the merge lands — the
+        // two reads of one pass straddle the change. The fake's gate
+        // composes at request time, so holding the routes through the
+        // change replays it: the held reviews response predates the
+        // merge, the close read does not.
+        const gate = gated();
+        state.gates.set("/pulls/83", gate.gate);
+        await waitFor(() => state.held.length > 0);
+        state.reviews.set("83", [
+          request(160),
+          { id: 182, reviewer: "zenigata", state: "APPROVED" },
+        ]);
+        state.prStates.set("83", {
+          state: "closed",
+          merged: true,
+          merged_at: "2026-11-28T12:00:00Z",
+        });
+        state.gates.delete("/pulls/83");
+        gate.open();
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(
+          fixture.mails[0].text.includes(
+            "review 182 by zenigata — APPROVED on acme/widgets#83",
+          ),
+          fixture.mails[0].text,
         );
         assert.deepEqual(stampedWatches(fixture, "ses-1"), []);
         await settle(80);
