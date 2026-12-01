@@ -13,13 +13,17 @@
  *              marker, a toolchain prompt returns a `shell` tool call
  *              running the node and git version checks, and a docs prompt
  *              returns a `webfetch` tool call against this mock's own
- *              /docs/handbook (PRJ-496). Once the
+ *              /docs/handbook (PRJ-496). The stamp-effect prompts (DV-615)
+ *              return a `write` tool call (stamped probe and control, whose
+ *              prompt carries the target path) and the git-push probe's
+ *              `shell` push — refused as policy. Once the
  *              tool result is in the messages, the parent's final text
  *              names its probe, and the parent's tool-result content is
  *              recorded under GET /events as a "parent-tool" row saying
  *              whether the expected marker came back — that row is how the
  *              test asserts the file-defined reviewer's own grants won over
- *              the config floor's deny-all.
+ *              the config floor's deny-all and how it settles the stamp's
+ *              effect against the real serve.
  *   worker   — first call returns a `read` tool call for the target file
  *              (env ZT_MOCK_READ_TARGET), delayed 2s; once the tool result
  *              is in the messages it returns the child's report text. The
@@ -81,6 +85,26 @@ const DOCS_FINAL_TEXT = "compat docs page fetched and read";
 const TOOLCHAIN_FINAL_TEXT = "compat toolchain ran and reported the versions";
 const DOCS_PAGE = `${DOCS_MARKER}: the reviewer fetched the local docs fake`;
 
+/**
+ * The stamp-effect probes' markers and finals (DV-615): the path token the
+ * write-target prompt carries, the content the write call lays down and the
+ * read-back carries back as its evidence, and the parent text each probe's
+ * final turn reports.
+ */
+const WRITE_MARKER = "zt-compat-stamp-write-ok";
+const WRITE_RESULT = `${WRITE_MARKER}: the ungranted write ran under the session stamp`;
+const STAMP_WRITE_FINAL_TEXT = "compat stamp write settled allow";
+const CONTROL_FINAL_TEXT = "compat stamp control refused the write";
+const GITPUSH_FINAL_TEXT = "compat git push refused as policy";
+
+/** The two refusal shapes the floor's deny-all produces: a call-time
+ * permission denial ("Permission denied: <action>"), and the snapshot's
+ * exclusion of a tool whose action no rule allows ("No tool named ...").
+ * A refusal by either shape is the policy's, never the tool failing on
+ * its own. */
+const refusedAsPolicy = (result: string) =>
+  /permission denied|no tool named/i.test(result);
+
 /** The request records: chat turns, their completions, one
  * "worker-read" row per child's second model call, saying whether the
  * child's `read` tool call returned the marker file's content, one
@@ -105,6 +129,13 @@ interface MockEvent {
   result?: string;
   /** Whether the request carried the skills list naming review-pr. */
   skillListed?: boolean;
+  /** The stamp-effect probes' tag (DV-615), naming the probe a parent-tool
+   * row carries its evidence for: two of them share the write tool, so the
+   * tool name alone cannot tell their rows apart. */
+  probe?: string;
+  /** Whether the call was refused by the permission policy: the denial text
+   * the evaluator sets, distinguishable from a tool failing on its own. */
+  deniedByPolicy?: boolean;
   at: number;
 }
 
@@ -147,10 +178,11 @@ function sawToolResult(body: ChatBody): boolean {
 }
 
 /** The parent reviewer's script: the round-trip turn unless the prompt
- * drives a tool — the delegation probe, the shell probe, or the docs
- * probe. The worker child reads the target file with the `read` tool
- * before it reports, so the child's tool grant is exercised on its run;
- * the parent's grant probes are exercised on the shell and docs turns. */
+ * drives a tool — the delegation probe, the shell probe, the docs probe,
+ * or the stamp-effect probes (DV-615). The worker child reads the target
+ * file with the `read` tool before it reports, so the child's tool grant
+ * is exercised on its run; the parent's grant probes are exercised on the
+ * shell and docs turns. */
 function choose(body: ChatBody): Scripted {
   const model = body.model;
   if (model === "worker") {
@@ -193,6 +225,10 @@ function choose(body: ChatBody): Scripted {
       .reverse()
       .find((m) => m.role === "user");
     const asks = typeof lastUser?.content === "string" ? lastUser.content : "";
+    // The stamp-effect write probes carry their own target path in the
+    // prompt: the mock cannot see the probe session's workdir, and a
+    // write outside the session's location takes a separate gate.
+    const stampTarget = /\/\S*zt-compat-stamp-write\.txt/.exec(asks)?.[0];
     if (sawToolResult(body)) {
       // The acceptance pass's review chain (PRJ-548) is detected from the
       // result content each hop left behind, before the probes' generic
@@ -274,6 +310,80 @@ function choose(body: ChatBody): Scripted {
         });
         return { content: TOOLCHAIN_FINAL_TEXT, finish: "stop" };
       }
+      // The stamp-effect probes' result side (DV-615). The write tool's
+      // permission action is `edit`, which no reviewer row names, so a
+      // write call's only allow is the stamped session's allow-all; the
+      // probe reads its own file back through the granted read action,
+      // whose result carries the marker as the evidence the write ran.
+      // The control skips the read-back: its write was to be refused by
+      // the config floor, and the refusal text is the probe's evidence.
+      if (/push probe/i.test(asks)) {
+        events.push({
+          kind: "parent-tool",
+          probe: "git-push",
+          tool: "shell",
+          succeeded: false,
+          deniedByPolicy: refusedAsPolicy(result),
+          result: result.slice(0, 300),
+          at: Date.now(),
+        });
+        return { content: GITPUSH_FINAL_TEXT, finish: "stop" };
+      }
+      if (stampTarget !== undefined) {
+        const stampCall = [...body.messages]
+          .reverse()
+          .find(
+            (m) =>
+              m.role === "assistant" &&
+              Array.isArray(m.tool_calls) &&
+              m.tool_calls.length > 0,
+          );
+        const stampTool =
+          stampCall?.tool_calls?.[0]?.function?.name ?? "unknown";
+        const stampRow = (
+          probe: string,
+          succeeded: boolean,
+          deniedByPolicy: boolean,
+        ) =>
+          events.push({
+            kind: "parent-tool",
+            probe,
+            tool: "write",
+            succeeded,
+            deniedByPolicy,
+            result: result.slice(0, 300),
+            at: Date.now(),
+          });
+        if (stampTool === "write") {
+          const refused = refusedAsPolicy(result);
+          if (/stamp write probe/i.test(asks)) {
+            if (refused) {
+              // The write the stamp was to settle refused instead: the
+              // row goes out failed, carrying the refusal text the
+              // compat assert reads.
+              stampRow("stamp-write", false, true);
+              return { content: STAMP_WRITE_FINAL_TEXT, finish: "stop" };
+            }
+            return {
+              toolCalls: [
+                {
+                  id: "call_stamp_read",
+                  type: "function",
+                  function: {
+                    name: "read",
+                    arguments: JSON.stringify({ path: stampTarget }),
+                  },
+                },
+              ],
+              finish: "tool_calls",
+            };
+          }
+          stampRow("stamp-control", result.includes(WRITE_MARKER), refused);
+          return { content: CONTROL_FINAL_TEXT, finish: "stop" };
+        }
+        stampRow("stamp-write", result.includes(WRITE_MARKER), false);
+        return { content: STAMP_WRITE_FINAL_TEXT, finish: "stop" };
+      }
       const calls = [...body.messages]
         .reverse()
         .find(
@@ -335,6 +445,47 @@ function choose(body: ChatBody): Scripted {
                 description: "compat probe",
                 prompt:
                   "Read the harness's target file with the read tool, then report the child text and nothing else.",
+              }),
+            },
+          },
+        ],
+        finish: "tool_calls",
+      };
+    }
+    if (/push probe/i.test(asks)) {
+      // The git-push probe (DV-615): a push to a remote alias no fixture
+      // configures, so a push that runs at all fails offline on its own —
+      // the only successful shape this call records is the policy refusal.
+      return {
+        toolCalls: [
+          {
+            id: "call_push_probe",
+            type: "function",
+            function: {
+              name: "shell",
+              arguments: JSON.stringify({
+                command: "git push zt-compat-stamp-origin HEAD",
+              }),
+            },
+          },
+        ],
+        finish: "tool_calls",
+      };
+    }
+    if (stampTarget !== undefined) {
+      // The stamp-effect write probes (DV-615): both the stamped write and
+      // the no-stamp control write the same marker content; which of them
+      // the request is shows in the probe's own wording.
+      return {
+        toolCalls: [
+          {
+            id: "call_write_probe",
+            type: "function",
+            function: {
+              name: "write",
+              arguments: JSON.stringify({
+                path: stampTarget,
+                content: WRITE_RESULT,
               }),
             },
           },

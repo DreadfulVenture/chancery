@@ -33,9 +33,10 @@
  */
 
 import { strict as assert } from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const serveUrl = process.env.ZT_RUNTIME_SERVE_URL;
 const serveKey = process.env.ZT_RUNTIME_SERVE_KEY;
@@ -56,11 +57,9 @@ const watchdog = setTimeout(() => {
 }, 240_000);
 watchdog.unref?.();
 
-const { opencodeSessionDriver } = await import(
-  join(distPath, "adapters/opencode.js")
-);
+const adapterModule = await import(join(distPath, "adapters/opencode.js"));
 
-const driver = opencodeSessionDriver({
+const driver = adapterModule.opencodeSessionDriver({
   baseUrl: serveUrl,
   apiKey: serveKey,
   turnPollSeconds: 0.5,
@@ -254,6 +253,151 @@ assert.ok(
 assert.ok(
   toolchainOk.at(-1).succeeded === true,
   "the session shell failed or came back without the versions: with the runner's coreutils-only PATH and the nologin stub as $SHELL, this is red when the config's `shell` key stops winning the spawn layer (the serve inherits the account's login shell and dies below PATH, the deployed failure) or when the wrapper's --suffix PATH stops carrying node and git",
+);
+
+// --- The stamp-effect probes (DV-615) -------------------------------------
+//
+// Every probe below this line rode a grant the reviewer's own definition
+// carries, so they pass with or without the session stamp — the wire test
+// proves placement, nothing proved settlement (review 874). The stamped
+// probes settle a permission request whose outcome changes at the session
+// layer:
+//
+//   - the ungranted write: the write tool's permission action is `edit`,
+//     which no reviewer row names, so the call's only allow is the
+//     stamp's allow-all. The probe reads the file back through the
+//     granted read action, whose result carries the written marker as
+//     the evidence the write ran.
+//   - the no-stamp control: the same write, created with the permissions
+//     field absent, so the config floor's deny-all is what answers it.
+//     The deny manifests in the shape the snapshot gives it at this
+//     serve (v2.3.0): a wholly-denied action's tool is absent from the
+//     session's tool list, so the call comes back as the unavailable-tool
+//     error — a refusal by the policy either way. The control is what
+//     keeps the stamped probe's green from being the floor's absence:
+//     the floor present and the stamp gone reads refused, the floor gone
+//     and the stamp gone parks the ask to the turn budget.
+//   - the git push: the definition's own deny row restated after the
+//     allow-all — the row that is the stamp because the array, not a
+//     principle, holds it (review 885). The command targets a remote
+//     alias nothing configures, so a push that runs at all fails offline
+//     on its own; the expected settlement is the policy refusal, loud,
+//     while the turn continues.
+
+// The control's create is the driver's own wire shape minus the stamp —
+// the permissions field absent. The client is the packaged driver's own
+// pinned one, imported through the entry file the pin's own package
+// declaration names (the bare specifier resolves through an exports map
+// whose import entry this read follows), so the control rides the same
+// client a drift would leave the driver with.
+const clientDir = join(distPath, "..", "node_modules", "@opencode/client");
+const clientEntry = join(
+  clientDir,
+  JSON.parse(readFileSync(join(clientDir, "package.json"), "utf8")).exports["."]
+    .import,
+);
+const { OpenCode: compatClient } = await import(
+  pathToFileURL(clientEntry).href
+);
+
+const controlCreated = await compatClient
+  .make({
+    baseUrl: serveUrl,
+    headers: {
+      Authorization: `Basic ${Buffer.from(`opencode:${serveKey}`).toString("base64")}`,
+    },
+  })
+  .session.create({
+    location: { directory: workDir },
+    agent: "zenigata-reviewer",
+    metadata: { chancery_origin: adapterModule.originRecord(null) },
+  });
+const control = controlCreated.id;
+
+const writePath = join(workDir, "zt-compat-stamp-write.txt");
+
+try {
+  await driver.prompt(
+    control,
+    `Stamp control probe: run the write call the script gives you on ${writePath}.`,
+  );
+} catch (error) {
+  assert.fail(
+    `the control turn failed before settling (${String(error)}): an ask-shaped answer parks the tool fiber until the turn budget — the config floor's deny-all was not standing and no session row settled the write`,
+  );
+}
+const controlOutput = await driver.readOutput(control);
+assert.match(
+  controlOutput,
+  /compat stamp control/,
+  `the control turn did not settle to its final text: ${JSON.stringify(controlOutput)}`,
+);
+await driver.dispose(control);
+
+const controlRows = (await (await fetch(mockEvents)).json()).filter(
+  (event: { probe?: string }) => event.probe === "stamp-control",
+);
+assert.ok(
+  controlRows.length > 0,
+  "the control's write call never recorded an evidence row on the mock's feed",
+);
+assert.ok(
+  controlRows.at(-1).succeeded === false,
+  "the control's ungranted write succeeded without the stamp: the result would carry the marker only if the write ran, so the floor's deny-all is not answering an unstamped session's ungranted call",
+);
+assert.ok(
+  controlRows.at(-1).deniedByPolicy === true,
+  `the control's write was not refused as policy (the tool result read: ${JSON.stringify(controlRows.at(-1).result)}): the config floor's deny-all did not answer the unstamped write, either as a call-time denial or as the tool absent from the session's snapshot`,
+);
+
+const stamped = await driver.createSession(workDir, "zenigata-reviewer");
+await driver.prompt(
+  stamped,
+  `Stamp write probe: run write and read-back on ${writePath}.`,
+);
+const stampedOutput = await driver.readOutput(stamped);
+assert.match(
+  stampedOutput,
+  /compat stamp write/,
+  `the stamped write probe's turn did not settle to its final text: ${JSON.stringify(stampedOutput)}`,
+);
+await driver.dispose(stamped);
+
+const stampRows = (await (await fetch(mockEvents)).json()).filter(
+  (event: { probe?: string }) => event.probe === "stamp-write",
+);
+assert.ok(
+  stampRows.length > 0,
+  "the stamped write probe never recorded an evidence row on the mock's feed",
+);
+assert.ok(
+  stampRows.at(-1).succeeded === true,
+  `the ungranted write did not settle as allow under the stamp (the tool result read: ${JSON.stringify(stampRows.at(-1).result)}): the call is covered by no reviewer grant and no review-flow row, so an allow here is the session stamp's work — a serve that accepts the create and drops the permissions field lands red here naming it`,
+);
+
+const pushSession = await driver.createSession(workDir, "zenigata-reviewer");
+await driver.prompt(
+  pushSession,
+  "Git push probe: attempt the shell push the script gives you.",
+);
+const pushOutput = await driver.readOutput(pushSession);
+assert.match(
+  pushOutput,
+  /compat git push/,
+  `the git-push probe's turn did not settle to its final text: ${JSON.stringify(pushOutput)}`,
+);
+await driver.dispose(pushSession);
+
+const pushRows = (await (await fetch(mockEvents)).json()).filter(
+  (event: { probe?: string }) => event.probe === "git-push",
+);
+assert.ok(
+  pushRows.length > 0,
+  "the git-push probe never recorded an evidence row on the mock's feed",
+);
+assert.ok(
+  pushRows.at(-1).deniedByPolicy === true,
+  `the scripted git push was not refused as policy (the tool result read: ${JSON.stringify(pushRows.at(-1).result)}): the stamp's restated git-push deny row did not hold, so the call either ran or failed on its own instead of dying as the session's policy`,
 );
 
 console.log("zt runtime-compat: compat ok");

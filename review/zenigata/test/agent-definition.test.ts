@@ -1,3 +1,4 @@
+import { UNATTENDED_PERMISSIONS } from "../src/adapters/stamp.js";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
@@ -31,6 +32,40 @@ describe("the reviewer definition's permission rows", () => {
     expect(frontmatter).toContain(
       '{ action: "shell", resource: "git push*", effect: "deny" }',
     );
+  });
+});
+
+/**
+ * The unattended session stamp's allow-all outranks every earlier row it
+ * matches, agent-level included, so the definition's deny rows survive it
+ * only by restatement (review 885): a deny added to this frontmatter
+ * retires silently under the allow-all unless the stamp's restatement
+ * carries it. The restatement rows are shipped as the stamp's own module
+ * exactly so this assertion can hold them to the definition.
+ */
+describe("the stamp's restatement contains the reviewer's denies", () => {
+  it("restates every deny row the reviewer definition carries", () => {
+    const denies = [
+      ...frontmatter.matchAll(
+        /\{ action: "([^"]+)", resource: "([^"]+)", effect: "deny" \}/g,
+      ),
+    ].map((match) => ({ action: match[1], resource: match[2] }));
+    expect(
+      denies.length,
+      "no deny row parsed from the definition's frontmatter: the containment must read the definition's real rows, not an empty read",
+    ).not.toBe(0);
+    for (const row of denies) {
+      const restated = UNATTENDED_PERMISSIONS.some(
+        (stampRow) =>
+          stampRow.effect === "deny" &&
+          stampRow.action === row.action &&
+          stampRow.resource === row.resource,
+      );
+      expect(
+        restated,
+        `the stamp's restatement does not carry the definition's deny row (action ${row.action}, resource ${row.resource}): under the allow-all that row retires without a record`,
+      ).toBe(true);
+    }
   });
 });
 
