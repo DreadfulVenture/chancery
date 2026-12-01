@@ -36,17 +36,18 @@ arrives after the watch registers; the PagerDuty source turns PagerDuty incident
 source turns ticket changes on watched Linear projects into mail under the same temporal rule — a ticket's changes wake
 only from its registration cursor onward, never the pre-registration backlog. The GitHub source follows pull requests
 (`github-pr`), issues (`github-issue`), and pushed branches (`github-branch`) by polling the REST API. A `github-pr` or
-`github-branch` watch wakes once when its head commit's CI reaches a verdict, reading both the check runs and the
-combined commit status, and holding while an Actions workflow is still queued or awaiting a maintainer's approval. A new
-head pushed arms a fresh verdict. The director registers a `github-branch` watch at dispatch when a worktree's origin is
-on github.com, and the forge `branch` watch for a forge origin. The batched reviewer's wait (`watcher_wait_reviews`,
-PRJ-403) reads each requested pull request's reviews once and answers per request immediately: a review request the
-forge still owes a verdict on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms its own watch row
-that mails once when the requested reviewer's verdict lands and dissolves, while a pull request whose latest interaction
-is already a verdict (or that carries no reviews) answers nothing-pending in the tool result and creates no row, so the
-register-backlog spend never eats a review that is pending right now. All of the reading and every source token live in
-the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and proxies the
-watch tools to the daemon's local route.
+`github-branch` watch wakes once when its head commit's CI reaches a verdict, reading the GitHub Actions workflow runs
+and the combined commit status, and holding while a workflow run is still queued or awaiting a maintainer's approval.
+Check runs that third-party apps post do not count toward the verdict; external CI that posts commit statuses does. A
+new head pushed arms a fresh verdict. The director registers a `github-branch` watch at dispatch when a worktree's
+origin is on github.com, and the forge `branch` watch for a forge origin. The batched reviewer's wait
+(`watcher_wait_reviews`, PRJ-403) reads each requested pull request's reviews once and answers per request immediately:
+a review request the forge still owes a verdict on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms
+its own watch row that mails once when the requested reviewer's verdict lands and dissolves, while a pull request whose
+latest interaction is already a verdict (or that carries no reviews) answers nothing-pending in the tool result and
+creates no row, so the register-backlog spend never eats a review that is pending right now. All of the reading and
+every source token live in the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no
+credential and proxies the watch tools to the daemon's local route.
 
 ### the director
 
@@ -266,6 +267,18 @@ provides:
   `github-issue`, `github-branch`, and with them the director's GitHub CI watch at dispatch) work only when the file
   carries the github block and a github token is set, in the block or `GITHUB_TOKEN` (the environment is the place for
   it, as above); without them a register of a GitHub kind throws.
+- The GitHub token can be a fine-grained personal access token scoped to the watched repositories. It needs these
+  repository permissions, each with read access:
+  - Metadata, which GitHub grants every fine-grained token.
+  - Contents: the branch head a `github-branch` watch reads.
+  - Pull requests: a `github-pr` watch's pull request, its reviews, and its comments.
+  - Issues: a `github-issue` watch's issue and its comments.
+  - Actions: the workflow runs on a head, for the CI verdict.
+  - Commit statuses: the head's combined commit status, for the CI verdict.
+
+  This list follows GitHub's published permissions table; no live fine-grained token has been tested against the watcher
+  yet.
+
 - The secrets in the environment, from a file the service manager reads: `FORGEJO_TOKEN` (the watcher is off without
   it), `SLACK_TOKEN`, `GITHUB_TOKEN`, `PAGERDUTY_TOKEN`, `LINEAR_TOKEN`, `WATCHER_WEBHOOK_SECRET` (empty or unset makes
   every webhook delivery answer 403), and `WATCHER_OPENCODE_PASSWORD`.

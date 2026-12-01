@@ -10,7 +10,7 @@ import { boot as harnessBoot } from "./watcher-harness.ts";
 // carried, plus the github block (token, optional api base) — and polls
 // the fake GitHub REST server here on 127.0.0.1. The fake serves the
 // pulls/issues/reviews/comments routes, the branch record, and a head
-// sha's check runs and combined status the way the live api does: the
+// sha's workflow runs and combined status the way the live api does: the
 // review list is ordered ascending and walks Link headers (the source's
 // tail-page read), the comment list honors direction=desc, and the
 // statusText channel carries the redaction tripwire the pagerduty red
@@ -53,10 +53,9 @@ type GhState = {
   comments: Array<Record<string, unknown>>;
   // Branch name to head sha; a name absent here answers 404.
   branches: Record<string, string>;
-  // Per head sha: the check runs, and the combined status. A sha absent
-  // from either answers that surface empty (total_count 0).
-  checkRuns: Record<string, Array<Record<string, unknown>>>;
-  checkSuites: Record<string, Array<Record<string, unknown>>>;
+  // Per head sha: the workflow runs, and the combined status. A sha
+  // absent from either answers that surface empty (total_count 0).
+  workflowRuns: Record<string, Array<Record<string, unknown>>>;
   statuses: Record<
     string,
     { state: string; statuses: Array<Record<string, unknown>> }
@@ -65,8 +64,7 @@ type GhState = {
   // rel="last" names this page — the tail the source must walk to.
   reviewsLinkLast?: number;
   outage: boolean;
-  // When true, only the check-runs, check-suites, and status routes
-  // answer 500.
+  // When true, only the workflow-run and status routes answer 500.
   ciDown: boolean;
   // When set, the CI routes' total_count claims this many rows more than
   // they serve, the way a list that shrank between pages answers.
@@ -89,8 +87,7 @@ export function ghState(): GhState {
     reviews: [],
     comments: [],
     branches: {},
-    checkRuns: {},
-    checkSuites: {},
+    workflowRuns: {},
     statuses: {},
     outage: false,
     ciDown: false,
@@ -146,27 +143,28 @@ export async function startGithub(state: GhState) {
       else reply(200, { name: branch[1], commit: { sha } });
       return;
     }
-    const commit =
-      /^\/repos\/[^/]+\/[^/]+\/commits\/([^/]+)\/(check-runs|check-suites|status)$/.exec(
-        url.pathname,
-      );
-    if (commit) {
+    const commit = /^\/repos\/[^/]+\/[^/]+\/commits\/([^/]+)\/status$/.exec(
+      url.pathname,
+    );
+    const runs = /^\/repos\/[^/]+\/[^/]+\/actions\/runs$/.test(url.pathname);
+    if (commit || runs) {
       if (state.ciDown) {
         reject(500, "ci surface down");
         return;
       }
-      const [, sha, surface] = commit;
+      if (runs && !url.searchParams.get("head_sha")) {
+        reply(422, { message: "the fake answers runs by head_sha only" });
+        return;
+      }
+      const sha = commit ? commit[1] : url.searchParams.get("head_sha")!;
       const combined = state.statuses[sha];
-      const [key, rows, extra] =
-        surface === "status"
-          ? [
-              "statuses",
-              combined?.statuses ?? [],
-              { sha, state: combined?.state ?? "pending" },
-            ]
-          : surface === "check-suites"
-            ? ["check_suites", state.checkSuites[sha] ?? [], {}]
-            : ["check_runs", state.checkRuns[sha] ?? [], {}];
+      const [key, rows, extra] = commit
+        ? [
+            "statuses",
+            combined?.statuses ?? [],
+            { sha, state: combined?.state ?? "pending" },
+          ]
+        : ["workflow_runs", state.workflowRuns[sha] ?? [], {}];
       const perPage = Math.max(
         1,
         Math.min(100, Number(url.searchParams.get("per_page") ?? 30)),
@@ -464,28 +462,22 @@ export const mkComment = (
   ...over,
 });
 
-export const mkCheckRun = (
+// A workflow run row; each id is its own workflow unless the test says
+// otherwise. display_title carries the commit or pull request title on
+// the wire, so it stands in for free text the mail must never carry.
+export const mkWorkflowRun = (
   id: number,
   over: Record<string, unknown> = {},
 ): Record<string, unknown> => ({
   id,
-  name: `job-${id}`,
+  name: `workflow-${id}`,
+  display_title: "the run title the mail must never carry",
+  workflow_id: 1000 + id,
+  event: "pull_request",
   status: "completed",
   conclusion: "success",
-  html_url: `https://github.example.invalid/acme/widgets/runs/${id}`,
-  output: { title: "the check output the mail must never carry" },
-  ...over,
-});
-
-export const mkCheckSuite = (
-  id: number,
-  over: Record<string, unknown> = {},
-): Record<string, unknown> => ({
-  id,
-  status: "completed",
-  conclusion: "success",
-  latest_check_runs_count: 1,
-  app: { id: 15368, slug: "github-actions" },
+  created_at: "2026-11-30T04:25:00Z",
+  html_url: `https://github.example.invalid/acme/widgets/actions/runs/${id}`,
   ...over,
 });
 
