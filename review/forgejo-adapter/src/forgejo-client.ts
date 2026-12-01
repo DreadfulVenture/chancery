@@ -33,6 +33,29 @@ export interface ForgejoReviewInput {
   comments: Array<{ path: string; line: number; body: string }>;
 }
 
+/**
+ * The pending side of the review-request classification (DV-620): the
+ * unanswered REQUEST_REVIEW rows naming the adapter's own login. The
+ * forge's state vocabulary and numeric id comparison stay inside the
+ * adapter — the caller receives this translated shape alone.
+ */
+export interface ForgejoPendingReviewRequest {
+  /** The logins the unanswered request names (the adapter's own login). */
+  requestedBy: string[];
+  /**
+   * The newest unanswered request's review row id, opaque to the caller
+   * but stable while the request stays unanswered: the token that keys a
+   * sweep fire's identity and renews on a fresh request.
+   */
+  requestRowId: string;
+  /**
+   * When the request was made, RFC 3339, when the forge row carries it.
+   * The caller orders its journal against this stamp; without it the
+   * request stays pending but never fires.
+   */
+  submittedAt?: string;
+}
+
 export interface ForgejoClient {
   getPullRequest(repo: string, pr: number): Promise<ForgejoPrShape>;
   getDiff(repo: string, pr: number): Promise<string>;
@@ -54,6 +77,24 @@ export interface ForgejoClient {
     inReplyTo?: string;
     body: string;
   }): Promise<void>;
+  /**
+   * The repo's open pull requests, the walk the pending sweep takes.
+   * The adapter drives the pagination with the end-on-an-empty-page
+   * discipline: a short page is not the end, because the forge's own
+   * page size governs, and the walk stops on a page that answers empty.
+   */
+  listOpenPullRequests(repo: string): Promise<Array<{ pr: number }>>;
+  /**
+   * The pending review request naming the adapter's own login, or null
+   * when none is pending (the latest interaction is a verdict, or the
+   * PR carries no reviews). One reviews page per read: a page that filled
+   * its read cannot prove the marker's presence or absence from one read,
+   * so the read refuses named rather than classify on a partial state.
+   */
+  getReviewRequest(
+    repo: string,
+    pr: number,
+  ): Promise<ForgejoPendingReviewRequest | null>;
 }
 
 export class ForgejoHttpError extends Error {
@@ -115,6 +156,109 @@ function verdictOfForgejoReview(
   return String(match.state ?? match.event ?? "").toUpperCase() === "APPROVED"
     ? "APPROVE"
     : "REQUEST_CHANGES";
+}
+
+// ---------------------------------------------------------------------------
+// The review-request classification (DV-620): the proven comparison —
+// pending iff a REQUEST_REVIEW marker's id is greater than every verdict
+// id on the page — with the states' vocabulary kept behind this boundary.
+// ---------------------------------------------------------------------------
+
+/** The state naming a review request; the requested reviewer rides its user field. */
+const REQUEST_STATE = "REQUEST_REVIEW";
+/** The states that answer a review request. A fresh request row is never the answer. */
+const VERDICT_STATES = new Set(["APPROVED", "REQUEST_CHANGES", "COMMENT"]);
+/** One reviews page's read budget: the walk and the refusal share it. */
+export const REVIEWS_PER_READ = 50;
+/** The reviews walk's page budget: pages, not rows — the pull walk's twin. */
+export const REVIEW_LIST_PAGES = 10;
+/** The open-pull walk's page size and its page cap. */
+export const PULLS_PER_PAGE = 50;
+export const PULL_LIST_PAGES = 10;
+
+interface ParsedReviewRow {
+  id: number;
+  state: string;
+  reviewer: string;
+  submittedAt?: string;
+}
+
+// The page's rows, defensively typed: a review without an integer id, a
+// state, or a reviewer is not a row this classification can name, and a
+// PENDING row is an unsubmitted draft — dropped, so a draft is neither a
+// marker nor a verdict and its id counts for nothing. Merges the parity
+// of id spellings (id/ID) the API's own records can drift between.
+function parseReviewRows(rows: unknown): ParsedReviewRow[] {
+  if (!Array.isArray(rows)) return [];
+  const parsed: ParsedReviewRow[] = [];
+  for (const row of rows) {
+    if (typeof row !== "object" || row === null) continue;
+    const record = row as Record<string, unknown>;
+    const id = Number(record.id ?? record.ID);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    const state = String(record.state ?? record.State ?? "")
+      .trim()
+      .toUpperCase();
+    if (!state || state === "PENDING") continue;
+    const user =
+      typeof record.user === "object" && record.user !== null
+        ? (record.user as Record<string, unknown>)
+        : {};
+    const reviewer = String(user.login ?? user.username ?? "")
+      .trim()
+      .toLowerCase();
+    if (!reviewer) continue;
+    const submittedAt = record.submitted_at ?? record.submittedAt;
+    parsed.push({
+      id,
+      state,
+      reviewer,
+      ...(typeof submittedAt === "string" && submittedAt !== ""
+        ? { submittedAt }
+        : {}),
+    });
+  }
+  return parsed;
+}
+
+/**
+ * The pending classification over one parsed reviews page: unanswered
+ * request markers naming the adapter's own login (case-insensitive), the
+ * newest one's id as the token, and its submitted stamp when the forge
+ * named it. Null when nothing is pending — the latest interaction is
+ * already a verdict, or the page carries no reviews at all.
+ */
+export function classifyReviewRequest(
+  rows: unknown,
+  login: string,
+): ForgejoPendingReviewRequest | null {
+  const reviews = parseReviewRows(rows);
+  const own = login.trim().toLowerCase();
+  let latestVerdictId: number | null = null;
+  for (const review of reviews) {
+    if (VERDICT_STATES.has(review.state)) {
+      latestVerdictId = Math.max(latestVerdictId ?? review.id, review.id);
+    }
+  }
+  const unanswered = reviews.filter(
+    (review) =>
+      review.state === REQUEST_STATE &&
+      review.reviewer === own &&
+      review.id > (latestVerdictId ?? Number.NEGATIVE_INFINITY),
+  );
+  if (unanswered.length === 0) {
+    return null;
+  }
+  const latest = [...unanswered].reduce((held, row) =>
+    row.id > held.id ? row : held,
+  );
+  return {
+    requestedBy: [...new Set(unanswered.map((row) => row.reviewer))],
+    requestRowId: String(latest.id),
+    ...(latest.submittedAt !== undefined
+      ? { submittedAt: latest.submittedAt }
+      : {}),
+  };
 }
 
 export class ForgejoApiClient implements ForgejoClient {
@@ -206,7 +350,17 @@ export class ForgejoApiClient implements ForgejoClient {
     return response.text();
   }
 
+  // The adapter's own login, cached for the process lifetime (DV-620
+  // review thread 21926): the login is stable while the deployment's
+  // token is, so one resolution serves every read. A forge refusal — a
+  // dead endpoint, an answer without a login — is not cached: the next
+  // read resolves again.
+  private cachedLogin?: string;
+
   private async getAuthenticatedLogin(): Promise<string | undefined> {
+    if (this.cachedLogin !== undefined) {
+      return this.cachedLogin;
+    }
     try {
       const response = await this.apiRequest("/api/v1/user", { method: "GET" });
       const raw = (await response.json().catch(() => ({}))) as Record<
@@ -214,10 +368,110 @@ export class ForgejoApiClient implements ForgejoClient {
         unknown
       >;
       const login = raw.login ?? raw.username ?? raw.name;
-      return typeof login === "string" && login !== "" ? login : undefined;
+      if (typeof login === "string" && login !== "") {
+        this.cachedLogin = login;
+      }
+      return this.cachedLogin;
     } catch {
       return undefined;
     }
+  }
+
+  // The reviews walk: pages to an empty page, like the open-pull walk,
+  // and classifies over the complete set (DV-620 review thread 21924) —
+  // a walk that ends on an empty page survives any forge-level page
+  // cap, because complete ends empty; a budget that ends full refuses
+  // instead of classifying short of the truth. A read the forge refused
+  // rides its HTTP status; a parse refusal names the answer shape.
+  private async readReviewRows(
+    owner: string,
+    name: string,
+    pr: number,
+  ): Promise<unknown[]> {
+    const route = (page: number) =>
+      `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}/reviews?limit=${REVIEWS_PER_READ}&page=${page}`;
+    const rows: unknown[] = [];
+    for (let page = 1; page <= REVIEW_LIST_PAGES; page += 1) {
+      const response = await this.apiRequest(route(page), { method: "GET" });
+      const pageRows = await response.json().catch(() => null);
+      if (!Array.isArray(pageRows)) {
+        throw new Error(
+          `the reviews answer for ${owner}/${name}#${pr} page ${page} is not a review list`,
+        );
+      }
+      rows.push(...pageRows);
+      if (pageRows.length === 0) {
+        return rows;
+      }
+    }
+    throw new Error(
+      `the reviews walk for ${owner}/${name}#${pr} filled its ${REVIEW_LIST_PAGES}-page budget; the set may be longer, so the pending state answers nothing rather than a partial classification`,
+    );
+  }
+
+  async getReviewRequest(
+    repo: string,
+    pr: number,
+  ): Promise<ForgejoPendingReviewRequest | null> {
+    const { owner, name } = splitRepo(repo);
+    // The classification filters markers by the adapter's own login; a
+    // login the forge will not name leaves the marker set unfilterable,
+    // so the answer would silently read settled. The read throws instead.
+    const login = await this.getAuthenticatedLogin();
+    if (!login) {
+      throw new Error(
+        "the adapter login could not be resolved; the review-request state cannot be filtered",
+      );
+    }
+    return classifyReviewRequest(
+      await this.readReviewRows(owner, name, pr),
+      login,
+    );
+  }
+
+  async listOpenPullRequests(repo: string): Promise<Array<{ pr: number }>> {
+    const { owner, name } = splitRepo(repo);
+    const ownerPath = encodeURIComponent(owner);
+    const namePath = encodeURIComponent(name);
+    const prs: Array<{ pr: number }> = [];
+    for (let page = 1; page <= PULL_LIST_PAGES; page += 1) {
+      const response = await this.apiRequest(
+        `/api/v1/repos/${ownerPath}/${namePath}/pulls?state=open&page=${page}&limit=${PULLS_PER_PAGE}`,
+        { method: "GET" },
+      );
+      let rows: unknown;
+      try {
+        rows = await response.json();
+      } catch {
+        throw new Error(
+          `the open-pull list for ${repo} page ${page} is not JSON`,
+        );
+      }
+      if (!Array.isArray(rows)) {
+        throw new Error(
+          `the open-pull list for ${repo} page ${page} is not a list`,
+        );
+      }
+      for (const row of rows) {
+        if (typeof row !== "object" || row === null) continue;
+        const number = Number((row as Record<string, unknown>).number);
+        if (!Number.isInteger(number) || number <= 0) continue;
+        prs.push({ pr: number });
+      }
+      // The forged-for-empty end: a page that answers empty is the walk's
+      // end; a short page is not, because the forge's own page size governs.
+      if (rows.length === 0) {
+        return prs;
+      }
+    }
+    // Every page filled its read and the budget ended without an empty
+    // page: the set may be longer, and a partial list would quietly miss
+    // pull requests (the filled-page discipline the review-request read
+    // holds). The walk refuses named instead of answering short of the
+    // truth.
+    throw new Error(
+      `the open-pull walk for ${repo} filled its ${PULL_LIST_PAGES}-page budget; the set may be longer, so the walk answers nothing rather than a partial list`,
+    );
   }
 
   async getPostedReview(

@@ -37,7 +37,10 @@ import { runReview } from "../src/review.js";
 import { runReply } from "../src/replies.js";
 import { journalPath } from "../src/journal.js";
 import type { Logger } from "../src/ctx.js";
-import type { ForgeAdapter } from "../src/contracts/forge.js";
+import type {
+  ForgeAdapter,
+  PendingReviewRequest,
+} from "../src/contracts/forge.js";
 import type { SessionDriver } from "../src/contracts/session.js";
 import type { MemoryGateway } from "../src/contracts/memory.js";
 import { MemoryFake } from "./memory-fake.js";
@@ -254,6 +257,16 @@ export interface HarnessOptions {
   /** Wrap the ForgeDouble before injection (test hooks on the forge side). */
   wrapForge?: (inner: ForgeDouble) => ForgeAdapter;
   /**
+   * Seed the double's pending review-request state before the server
+   * boots, so the pending sweep's boot pass sees it the way a restart
+   * would (DV-620). The requests may name PRs not in the fixture.
+   */
+  pendingRequests?: Array<{
+    repo: string;
+    pr: number;
+    pending: PendingReviewRequest | null;
+  }>;
+  /**
    * Test seams for the intake's background chains: force a pipeline
    * rejection to exercise the rejected-run surface (the journaling catch
    * on each chain) without staging a failure inside a real run.
@@ -299,6 +312,9 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
         },
       ],
     });
+  }
+  for (const request of options.pendingRequests ?? []) {
+    forge.setPendingReviewRequest(request.repo, request.pr, request.pending);
   }
   const sessions = new SessionDouble(options.script);
   const memory = options.memory ?? new MemoryFake();

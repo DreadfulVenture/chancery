@@ -9,6 +9,10 @@
  *   GET  {base}/review?repo=&pr=&head=      -> PostedReviewLookup JSON
  *                                              (404 when no review by the
  *                                              bot exists for that head)
+ *   GET  {base}/pulls?repo=<repo>           -> [{pr}] JSON, the open-pull
+ *                                              walk the pending sweep takes
+ *   GET  {base}/review-request?repo=&pr=    -> PendingReviewRequest JSON
+ *                                              (404 when nothing is pending)
  *   POST {base}/review                      -> ReviewPayload JSON body,
  *                                              responds PostedReview JSON
  *   POST {base}/reply                       -> {repo, pr, inReplyTo, body},
@@ -19,10 +23,10 @@
  * characters of the response body. Every request times out after
  * fetchTimeoutMs (default 30 s) via AbortSignal.timeout; the review post
  * additionally honors a caller-supplied AbortSignal (the run's deadline)
- * composed with it. The PR and posted
- * review responses are shape-checked with zod; the write endpoints trust the
- * adapter's 2xx, except the reply's response, which must carry the posted
- * reply's id ({commentId}) for the bot's reply index.
+ * composed with it. The PR, posted review, pending review request, and
+ * open-pull responses are shape-checked with zod; the write endpoints trust
+ * the adapter's 2xx, except the reply's response, which must carry the
+ * posted reply's id ({commentId}) for the bot's reply index.
  */
 
 import { z } from "zod";
@@ -31,6 +35,7 @@ import type {
   PostedReview,
   PostedReviewLookup,
   PrShape,
+  PendingReviewRequest,
   ReviewPayload,
 } from "../contracts/forge.js";
 import { redactSecrets } from "../redact.js";
@@ -61,6 +66,18 @@ export const PostedReviewLookupSchema = PostedReviewSchema.extend({
     z.object({ path: z.string(), line: z.number(), body: z.string() }),
   ),
 });
+
+/** The pending review request's answer shape (DV-620). */
+export const PendingReviewRequestSchema = z.object({
+  requestedBy: z.array(z.string()),
+  requestRowId: z.string(),
+  submittedAt: z.string().optional(),
+});
+
+/** The open-pull walk's answer shape. */
+export const OpenPullsSchema = z.array(
+  z.object({ pr: z.number().int().positive() }),
+);
 
 export interface ForgeAdapterOptions {
   baseUrl: string;
@@ -222,6 +239,43 @@ export class ForgeAdapterClient implements ForgeAdapter {
     body: string;
   }): Promise<void> {
     await this.postJson("/failure", input);
+  }
+
+  async listOpenPullRequests(
+    repo: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<Array<{ pr: number }>> {
+    const query = new URLSearchParams({ repo });
+    const value = await this.getJson(
+      `/pulls?${query}`,
+      (raw) => OpenPullsSchema.parse(raw),
+      opts?.signal,
+    );
+    return value;
+  }
+
+  async getReviewRequest(
+    repo: string,
+    pr: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<PendingReviewRequest | null> {
+    const query = new URLSearchParams({ repo, pr: String(pr) });
+    try {
+      const response = await this.request(
+        `/review-request?${query}`,
+        { method: "GET" },
+        opts?.signal,
+      );
+      return PendingReviewRequestSchema.parse(await response.json());
+    } catch (error) {
+      // 404 means "nothing pending on this pull request" — the contract's
+      // 404-for-null convention, matched on the error before it leaves
+      // the client, as the posted-review lookup does.
+      if (error instanceof ForgeHttpError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
   }
 }
 

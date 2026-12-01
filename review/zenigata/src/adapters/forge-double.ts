@@ -13,6 +13,7 @@ import type {
   PostedReview,
   PostedReviewLookup,
   PrShape,
+  PendingReviewRequest,
   ReviewPayload,
 } from "../contracts/forge.js";
 import { whenAborted } from "../with-timeout.js";
@@ -220,6 +221,50 @@ export class ForgeDouble implements ForgeAdapter {
   /** Move the head so a review produced earlier refuses to post. */
   setHead(repo: string, pr: number, sha: string): void {
     this.lookup(repo, pr).headSha = sha;
+  }
+
+  /**
+   * The pending sweep's reads (DV-620): the open-pull walk answers the
+   * repo's seeded PRs by index order, and the pending state answers a
+   * set-by-test override, null when none was set.
+   */
+  private readonly pendingReviewRequests = new Map<
+    string,
+    PendingReviewRequest | null
+  >();
+
+  /** Seed a repo's pending review request (null clears the pending state). */
+  setPendingReviewRequest(
+    repo: string,
+    pr: number,
+    pending: PendingReviewRequest | null,
+  ): void {
+    this.pendingReviewRequests.set(`${key(repo, pr)}@pending`, pending);
+  }
+
+  async listOpenPullRequests(
+    repo: string,
+    _opts?: { signal?: AbortSignal },
+  ): Promise<Array<{ pr: number }>> {
+    const byIndex = new Set<number>();
+    for (const [k] of this.prs) {
+      const separator = k.lastIndexOf("#");
+      if (k.slice(0, separator) !== repo) continue;
+      const index = Number(k.slice(separator + 1));
+      if (Number.isInteger(index)) byIndex.add(index);
+    }
+    return [...byIndex].sort((a, b) => a - b).map((pr) => ({ pr }));
+  }
+
+  async getReviewRequest(
+    repo: string,
+    pr: number,
+    _opts?: { signal?: AbortSignal },
+  ): Promise<PendingReviewRequest | null> {
+    const seeded = this.prs.get(key(repo, pr));
+    if (!seeded) return null;
+    const pending = this.pendingReviewRequests.get(`${key(repo, pr)}@pending`);
+    return pending ?? null;
   }
 
   private postGate?: Promise<void>;

@@ -30,6 +30,10 @@ const reviewQuerySchema = z.object({
   head: z.string().min(1),
 });
 
+const repoQuerySchema = z.object({
+  repo: z.string().min(1),
+});
+
 const reviewPayloadSchema = z.object({
   repo: z.string(),
   pr: z.number().int().positive(),
@@ -168,6 +172,8 @@ const outboundPaths = new Set([
   "/pr",
   "/pr/diff",
   "/review",
+  "/review-request",
+  "/pulls",
   "/reply",
   "/failure",
 ]);
@@ -200,6 +206,8 @@ function wireApp(
   app.get("/pr", (context) => readPull(context, io, true));
   app.get("/pr/diff", (context) => readPull(context, io, false));
   app.get("/review", (context) => reviewGet(context, io));
+  app.get("/review-request", (context) => reviewRequestGet(context, io));
+  app.get("/pulls", (context) => pullsGet(context, io));
   app.post("/review", (context) => reviewPost(context, io));
   app.post("/reply", (context) => replyPost(context, io));
   app.post("/failure", (context) => failurePost(context, io));
@@ -254,6 +262,40 @@ async function reviewGet(
     return context.text("no review for that head", 404);
   }
   return context.json(found);
+}
+
+// The pending review request read: the classification's answer or the
+// 404-for-null convention the /review lookup carries.
+async function reviewRequestGet(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const parsed = prQuerySchema.safeParse(queryOf(context, ["repo", "pr"]));
+  if (!parsed.success) {
+    return context.text("invalid query", 400);
+  }
+  const pending = await io.deps.forgejo.getReviewRequest(
+    parsed.data.repo,
+    parsed.data.pr,
+  );
+  if (!pending) {
+    return context.text("no pending review request", 404);
+  }
+  return context.json(pending);
+}
+
+// The open-pull list read: the walk the pending sweep takes.
+async function pullsGet(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const parsed = repoQuerySchema.safeParse(queryOf(context, ["repo"]));
+  if (!parsed.success) {
+    return context.text("invalid query", 400);
+  }
+  return context.json(
+    await io.deps.forgejo.listOpenPullRequests(parsed.data.repo),
+  );
 }
 
 // The review post: the payload read's own failure answered, the schema

@@ -14,6 +14,7 @@ import type { ForgeEvent } from "./contracts/forge.js";
 import type { Config } from "./config.js";
 import type { JournalLine, ReviewStartRecord } from "./journal.js";
 import type { StatusDb } from "./status-db.js";
+import type { PendingSweepSummary } from "./pending-sweep.js";
 import { redactSecrets } from "./redact.js";
 import type { SessionStartView, RunView } from "./page.js";
 
@@ -74,6 +75,12 @@ export interface StatusData {
   droppedStarts: { count: number; starts: DroppedStartView[] };
   runs: RunView[];
   config: StatusConfig;
+  /**
+   * The pending sweep's latest pass (DV-620): what the deployment still
+   * owes zenigata a verdict on, row per pull request. Null before the
+   * first pass, and the pass's syncedAt says how stale the set is.
+   */
+  pendingReviews: PendingSweepSummary | null;
 }
 
 type ReviewRequestedEvent = Extract<ForgeEvent, { kind: "review_requested" }>;
@@ -306,6 +313,8 @@ export function createStatusSource(deps: {
   acceptedThisBoot: (eventId: string) => boolean;
   statusDb: StatusDb;
   bootLines: JournalLine[];
+  /** The pending sweep's latest pass, as stale as its syncedAt says. */
+  pendingReviews: () => PendingSweepSummary | null;
 }): StatusSource {
   // Starts the boot walk already settled are permanent runs, never
   // restart-dropped ones: they drop out of the dropped-start view now,
@@ -323,7 +332,13 @@ export function createStatusSource(deps: {
   const droppedCandidates = [...boot.starts.values()];
   return {
     snapshot: () =>
-      statusSnapshot(deps, droppedCandidates, deps.startedAtMs, deps.port),
+      statusSnapshot(
+        deps,
+        droppedCandidates,
+        deps.startedAtMs,
+        deps.port,
+        deps.pendingReviews(),
+      ),
   };
 }
 
@@ -343,6 +358,7 @@ async function statusSnapshot(
   droppedCandidates: DroppedStartView[],
   startedAtMs: number,
   port: number,
+  pendingReviews: PendingSweepSummary | null,
 ): Promise<StatusData> {
   const { config, clock, live, statusDb } = deps;
   const dropped = droppedCandidates.filter(
@@ -361,6 +377,7 @@ async function statusSnapshot(
     sessions: [...live.views()],
     droppedStarts: { count: dropped.length, starts: dropped as never },
     runs: statusDb.recentRuns(),
+    pendingReviews,
     config: {
       listenPort: config.listenPort,
       allowedLogins: config.allowedLogins.length,

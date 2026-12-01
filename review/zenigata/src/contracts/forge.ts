@@ -59,6 +59,29 @@ export interface PostedReviewLookup extends PostedReview {
   comments: InlineComment[];
 }
 
+/**
+ * A review request the forge still owes a verdict on (DV-620): the sweep
+ * reads this answered against each open pull request. The adapter runs
+ * the forge's own state vocabulary and id comparison; this shape is what
+ * crosses the boundary.
+ */
+export interface PendingReviewRequest {
+  /** The adapter's own login, when the unanswered request names it. */
+  requestedBy: string[];
+  /**
+   * The unanswered request's row id, opaque and stable while the request
+   * stays unanswered: the token the pending sweep keys its fire on, and
+   * the signal of a fresh generation when it moves.
+   */
+  requestRowId: string;
+  /**
+   * When the request was made, ISO 8601, when the forge named it. The
+   * sweep orders its journal against this stamp; without it the request
+   * stays pending but never fires.
+   */
+  submittedAt?: string;
+}
+
 export interface ForgeAdapter {
   /**
    * The pull request's shape. `opts.signal` is a client-side-only abort
@@ -107,6 +130,25 @@ export interface ForgeAdapter {
     inReplyTo?: string;
     body: string;
   }): Promise<void>;
+  /**
+   * The repo's open pull requests, the pending sweep's walk. The adapter
+   * drives the pagination and answers the walk's whole set.
+   */
+  listOpenPullRequests(
+    repo: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<Array<{ pr: number }>>;
+  /**
+   * The pending review request naming the bot's own login, or null when
+   * none is pending — the sweep's one classification read per pull
+   * request. A read that cannot prove the answer throws; the sweep
+   * refuses that pull request named rather than classify blind.
+   */
+  getReviewRequest(
+    repo: string,
+    pr: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<PendingReviewRequest | null>;
 }
 
 /**

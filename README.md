@@ -26,7 +26,9 @@ are its clients, and the sections after this inventory describe them.
 The pull-request review bot. An operator tags a pull request for review, the bot runs a reviewer session over it, and
 the review lands on the pull request as comments — verdict, summary, and inline notes. Replies get answers in thread.
 Its forge adapter (`review/forgejo-adapter`) receives the forge's webhooks; its own docs live under
-`review/zenigata/docs/`.
+`review/zenigata/docs/`. A pending sweep re-reads the forge for review requests still owed the bot's verdict and moves
+what it finds through the same intake the webhooks take, so a webhook the forge lost heals instead of stranding the
+request.
 
 ### the mail-watcher
 

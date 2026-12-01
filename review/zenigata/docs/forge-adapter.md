@@ -44,6 +44,32 @@ The pull request's shape. The response is JSON with exactly these fields:
 The pull request's unified diff against its base, as `text/plain`. The bot parses new-side hunk ranges from it, so it
 must be a standard unified diff.
 
+### GET /pulls?repo=<repo>
+
+The repo's open pull requests, the pending sweep's walk (DV-620). The response is JSON: an array of `{pr}` rows, `pr`
+the pull request number. The adapter drives the pagination itself — walk `state=open` pages to an empty page, never
+ending on a short one — so the bot core stays out of any forge's paging rules. When the page budget ends without an
+empty page, the walk refuses named instead of answering a partial set: a repo the budget cannot finish answers as an
+error, the same way a filled reviews page does.
+
+### GET /review-request?repo=<repo>&pr=<n>
+
+The pending review request naming the bot's own login, or 404 when none is pending (the 404-for-null convention the
+`GET /review` lookup carries). The adapter reads the pull request's reviews page once and classifies it: pending iff a
+`REQUEST_REVIEW` marker naming the adapter's own login (the forge's review-request row) has a numeric id greater than
+every verdict row's on that page. The response is JSON:
+
+| Field          | Type    | Meaning                                                                                      |
+| -------------- | ------- | -------------------------------------------------------------------------------------------- |
+| `requestedBy`  | array   | The adapter's own login, when the unanswered request names it; no 200 carries anything else. |
+| `requestRowId` | string  | The newest unanswered request's review row id, stable while the request stays unanswered.    |
+| `submittedAt`  | string? | When the request was made (RFC 3339), when the forge row carries it.                         |
+
+A page that filled its read cannot prove the marker's presence or absence from one read, so this read refuses named
+instead of classifying. An adapter login the forge will not name is the same refusal: unfilterable is unreadable.
+`PENDING` draft rows count for nothing, and a `COMMENT` review counts as a verdict, matching the forge family's parser.
+Nothing forge-specific crosses this boundary: the state vocabulary and the numeric comparison live inside the adapter.
+
 ### POST /review
 
 Post the review. The request body is JSON:

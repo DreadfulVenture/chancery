@@ -10,6 +10,10 @@ Outbound (bot → adapter, `Authorization: Bearer <ZENIGATA_ADAPTER_TOKEN>`):
 
 - `GET /pr?repo=<owner/name>&pr=<n>` → PR shape JSON
 - `GET /pr/diff?repo=<owner/name>&pr=<n>` → unified diff (`text/plain`)
+- `GET /pulls?repo=<owner/name>` → the repo's open pull requests as `[{pr}]` (the pending sweep's walk; refuses named
+  when its page budget ends without an empty page)
+- `GET /review-request?repo=<owner/name>&pr=<n>` → the pending review request naming the bot's own login (200) or 404
+  when none is pending
 - `GET /review?repo=<owner/name>&pr=<n>&head=<sha>` → posted review lookup (200) or 404 when none for that head
 - `POST /review` → post review (enforces `expectedHeadSha`, idempotent per `(repo, pr, expectedHeadSha)` as a backstop),
   returns `{reviewCommentId, commentRefs}`

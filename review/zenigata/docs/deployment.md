@@ -81,13 +81,14 @@ neither the refresh key nor the pin control, because its text never changes.
 The surface has no write endpoints of its own and carries no secret — /metrics exposes durations and counters, and the
 status surface redacts at every projection (below); the endpoint is open like `/metrics` and `/healthz`.
 
-| Field           | What it holds                                                                                                                                                                                                                 |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `uptime`        | Process start (ISO), uptime in seconds, the port actually bound, and the configured adapter URL with its credentials stripped.                                                                                                |
-| `sessions`      | Review events this boot accepted and has not settled: `repo#pr`, event kind, requester, comment, the stage the pipeline last reported (`queued` while waiting for a review slot), and the accepted and last-activity moments. |
-| `droppedStarts` | Accepted-start records a bot restart dropped: the boot walk's journaled starts with no terminal review behind them, minus anything this boot accepted; a redelivery re-runs the event free.                                   |
-| `runs`          | The 10 most recent review runs, newest first, one SQL read over the status db: when the run started, `repo#pr`, outcome, verdict, per-stage durations, and the redacted failure on a failed run.                              |
-| `config`        | The redacted echo: configured listen port, allowlist sizes, retry policy, timeout values, and the agent name.                                                                                                                 |
+| Field            | What it holds                                                                                                                                                                                                                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uptime`         | Process start (ISO), uptime in seconds, the port actually bound, and the configured adapter URL with its credentials stripped.                                                                                                                                                                                                      |
+| `sessions`       | Review events this boot accepted and has not settled: `repo#pr`, event kind, requester, comment, the stage the pipeline last reported (`queued` while waiting for a review slot), and the accepted and last-activity moments.                                                                                                       |
+| `droppedStarts`  | Accepted-start records a bot restart dropped: the boot walk's journaled starts with no terminal review behind them, minus anything this boot accepted; a redelivery re-runs the event free.                                                                                                                                         |
+| `runs`           | The 10 most recent review runs, newest first, one SQL read over the status db: when the run started, `repo#pr`, outcome, verdict, per-stage durations, and the redacted failure on a failed run.                                                                                                                                    |
+| `pendingReviews` | The pending sweep's latest pass (DV-620), or `null` before the first: the review requests the forge still owes the bot a verdict on, one row per pull request naming the bot's own login, with the request's row id and the pass's disposition (`fired`, `blocked`, `pending`, `unreadable`); `syncedAt` says how stale the set is. |
+| `config`         | The redacted echo: configured listen port, allowlist sizes, retry policy, timeout values, and the agent name.                                                                                                                                                                                                                       |
 
 A session the surface shows as `queued` for a long time sits behind a full review limiter; one that stays in a stage for
 a long time is the run an operator can correlate against journalctl for that moment. The narration tail on the human
@@ -371,6 +372,22 @@ the bot's sessions are just agent-lineage clients — which the deployed memory 
   deployment does not need to do anything.
 - **Requesters.** Only logins in `allowedLogins` may trigger a review, and the forge-native review re-request is the
   whole trigger surface: the summon command is gone, so zenigata reviews when a human asks.
+- **The pending sweep's fires (DV-620).** The bot re-reads the forge hourly for review requests still owed its verdict
+  (the adapters' `GET /pulls` walk over the `allowedRepos` list, and one `GET /review-request` read per open pull
+  request). What it never heard a journal record for fires through the intake as the bot's own notice, and the event
+  names the requester `zenigata pending-sweep` — a name no forge login can claim, because no real login carries a space.
+  Listing that name in `allowedLogins` is what enables the fires: a deployment that leaves it out gets the pending set
+  answered on `/status` (the fire refused as an unlisted requester, journaled once per request generation, never
+  repeated), and a deployment that lists it gets the bot resuming its own overdue reviews. The gate trusts no wall
+  clock: a fire's acceptance carries the request's generation in its event id (`sweep-pinned-<the request's row id>`),
+  so the sweep stands down on its own past fires whatever the skew between the forge's clock and the bot's is, and the
+  submission stamp it also carries remains the best-effort check for generations the forge's webhooks already delivered
+  — a provisional one: its block holds at most a few passes before the sweep acts and the identity leg owns the
+  generation. The guard's fork and repository checks apply to a sweep fire exactly as to a webhook event.
+- **The sweep's blind spot.** A request the bot accepted and never settled — the review-start a restart dropped, or the
+  start behind a run stuck past its budget — stays blocked behind its own acceptance, and the sweep never re-fires it:
+  the lost-webhook healing does not reach a stranded start. The `droppedStarts` section of `/status` names the
+  restart-dropped ones; a stuck run shows on the sessions board a human can act on.
 
 The reply grant is deliberately asymmetric. A threaded answer goes to any commenter the adapter relays — the bot answers
 the question in its own thread regardless of who asked, bounded by the reply queue's waiter cap and its dedupe on

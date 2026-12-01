@@ -99,6 +99,14 @@ export function makeFakeForgejo(
     async postFailureComment(input) {
       calls.push(["postFailureComment", input]);
     },
+    async listOpenPullRequests(_repo) {
+      calls.push(["listOpenPullRequests", _repo]);
+      return [];
+    },
+    async getReviewRequest(repo, pr) {
+      calls.push(["getReviewRequest", repo, pr]);
+      return null;
+    },
   };
   return Object.assign(base, overrides);
 }

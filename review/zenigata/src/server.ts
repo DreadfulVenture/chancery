@@ -43,6 +43,12 @@ import {
   createSweeper,
   type SweepSummary,
 } from "./sweep.js";
+import {
+  PENDING_SWEEP_INTERVAL_MS,
+  createPendingSweeper,
+  type PendingSweepSummary,
+  type PendingSweeper,
+} from "./pending-sweep.js";
 import { EventPipeline } from "./pipeline.js";
 import { IntakeServer } from "./http/app.js";
 import { SurfaceRoute } from "./http/surface.js";
@@ -99,6 +105,12 @@ export interface ServerHandle {
    * handle surface.
    */
   sweep(): Promise<SweepSummary>;
+  /**
+   * One pending-sweep pass over the allowed repos on demand (the hourly
+   * timer calls the same pass for the same sweeper); a test seam as much
+   * as a handle surface (DV-620).
+   */
+  pendingSweep(): Promise<PendingSweepSummary>;
   close(): Promise<void>;
 }
 
@@ -127,14 +139,15 @@ export async function startServer(
       startedAtMs,
       boot,
       pipeline: boot.pipeline,
+      pendingSweeper: boot.pendingSweeper,
     }),
   );
-  // One boot pass settles before the handle is handed out: pre-restart
-  // work is retired (or kept, inside the window) before the first intake
-  // arrives. The hourly pass re-scans the journal; the timer rides the
-  // server's lifetime and stops with close().
+  // One boot retention pass settles before the handle is handed out:
+  // pre-restart work is retired (or kept, inside the window) before the
+  // first intake arrives. The hourly pass re-scans the journal; the timer
+  // rides the server's lifetime and stops with close().
   await boot.bootSweep;
-  const sweepTimer = startSweepTimer(boot.sweeper, config, logger);
+  const timers = startSweeperTimers(boot, logger);
 
   logger.info(
     `intake listening on port ${port} (state dir ${config.stateDir})`,
@@ -145,7 +158,8 @@ export async function startServer(
     port,
     awaitSettled: (eventId) => boot.pipeline.awaitSettled(eventId),
     sweep: () => boot.sweeper.sweepOnce(),
-    close: serverClose(server, sweepTimer, boot.statusDb),
+    pendingSweep: () => boot.pendingSweeper.sweepOnce(),
+    close: serverClose(server, timers, boot.statusDb),
   };
 }
 
@@ -159,11 +173,13 @@ export async function startServer(
 // accepted-event gate) and the uptime anchors.
 function serverClose(
   server: IntakeServer,
-  sweepTimer: NodeJS.Timeout,
+  timers: NodeJS.Timeout[],
   statusDb: StatusDb,
 ): () => Promise<void> {
   return async () => {
-    clearInterval(sweepTimer);
+    for (const timer of timers) {
+      clearInterval(timer);
+    }
     try {
       await server.close();
     } finally {
@@ -188,6 +204,7 @@ function statusSource(
       bootLines: JournalLine[];
     };
     pipeline: EventPipeline;
+    pendingSweeper: PendingSweeper;
   },
 ) {
   return createStatusSource({
@@ -200,6 +217,7 @@ function statusSource(
     acceptedThisBoot: (eventId) => io.pipeline.accepted(eventId),
     statusDb: io.boot.statusDb,
     bootLines: io.boot.bootLines,
+    pendingReviews: () => io.pendingSweeper.lastSummary(),
   });
 }
 
@@ -216,6 +234,7 @@ async function serverBoot(
   bootLines: JournalLine[];
   sweeper: Sweeper;
   bootSweep: Promise<SweepSummary>;
+  pendingSweeper: PendingSweeper;
 }> {
   await mkdir(config.stateDir, { recursive: true });
   await mkdir(config.worktreesDir, { recursive: true });
@@ -234,6 +253,13 @@ async function serverBoot(
   );
   const { pipeline, surface, liveSessions } = runtime;
   const sweeper = retentionSweeper(config, deps, logger, surface);
+  const pendingSweeper = createPendingSweeper({
+    config,
+    forge: deps.forge,
+    fire: (event) => pipeline.processReview(event),
+    logger,
+    clock: systemClock,
+  });
   return {
     pipeline,
     surface,
@@ -242,6 +268,7 @@ async function serverBoot(
     bootLines,
     sweeper,
     bootSweep: bootSweepOnce(sweeper, bootLines, logger),
+    pendingSweeper,
   };
 }
 
@@ -371,11 +398,7 @@ async function bootSweepOnce(
 
 // The hourly sweep timer: a pass with retirement narrates the counts; a
 // failure is said and the timer rides the server's lifetime.
-function startSweepTimer(
-  sweeper: Sweeper,
-  _config: Config,
-  logger: Logger,
-): NodeJS.Timeout {
+function startSweepTimer(sweeper: Sweeper, logger: Logger): NodeJS.Timeout {
   const timer = setInterval(() => {
     void sweeper
       .sweepOnce()
@@ -396,4 +419,77 @@ function startSweepTimer(
   }, SWEEP_INTERVAL_MS);
   timer.unref();
   return timer;
+}
+
+// The pending sweep's hourly timer (DV-620): narrated fires and failures;
+// rows ride the status surface.
+function startPendingSweepTimer(
+  sweeper: PendingSweeper,
+  logger: Logger,
+): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    void sweeper
+      .sweepOnce()
+      .then((summary) => {
+        if (summary.rows.length > 0 || summary.failures > 0) {
+          logger.info(
+            `the pending sweep answered: ${summary.rows.length} row(s), ${summary.failures} read failure(s)`,
+          );
+        }
+      })
+      .catch((error) => {
+        logger.error(
+          `the pending sweep failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
+  }, PENDING_SWEEP_INTERVAL_MS);
+  timer.unref();
+  return timer;
+}
+
+// The pending sweep's boot pass narrated: rows and failures said, the
+// failure logged and the boot not delayed (DV-620). The boot pass reuses
+// this boot's walk, as the retention pass does; later passes re-walk.
+function bootPendingSweepPass(
+  bootLines: JournalLine[],
+  sweeper: PendingSweeper,
+  logger: Logger,
+): void {
+  void sweeper
+    .sweepOnce(bootLines)
+    .then((summary) => {
+      if (summary.rows.length > 0 || summary.failures > 0) {
+        logger.info(
+          `the pending sweep answered: ${summary.rows.length} row(s), ${summary.failures} read failure(s)`,
+        );
+      }
+    })
+    .catch((error) => {
+      logger.error(
+        `the boot pending sweep failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+}
+
+// Both sweeps' background wiring: the pending boot pass rides unawaited
+// (its forge reads are bounded per read, and an outage at boot must not
+// delay the intake's readiness; the in-flight guard and the journal gate
+// make a racing intake safe), and the two hourly timers return for close.
+function startSweeperTimers(
+  boot: {
+    bootLines: JournalLine[];
+    sweeper: Sweeper;
+    pendingSweeper: PendingSweeper;
+  },
+  logger: Logger,
+): NodeJS.Timeout[] {
+  bootPendingSweepPass(boot.bootLines, boot.pendingSweeper, logger);
+  return [
+    startSweepTimer(boot.sweeper, logger),
+    startPendingSweepTimer(boot.pendingSweeper, logger),
+  ];
 }
