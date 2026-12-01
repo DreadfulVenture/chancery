@@ -40,7 +40,8 @@ import {
   SlackSource,
 } from "../slack.ts";
 // The GitHub source: the watcher's second source on the kernel contract
-// (github.ts) — tool-registered kinds (github-pr, github-issue) whose
+// (github.ts) — tool-registered kinds (github-pr, github-issue,
+// github-branch) whose
 // watches ride the registering session's stamp, the forge source's
 // registration shape.
 import { GitHubSource } from "../github.ts";

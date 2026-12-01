@@ -34,14 +34,19 @@ An OpenCode plugin (`watch/mail-watcher`) and the standalone daemon behind it, w
 what they see as session mail. The forge source watches Forgejo runs and wakes its session when a pull-request review
 arrives after the watch registers; the PagerDuty source turns PagerDuty incidents into mail the same way; the Linear
 source turns ticket changes on watched Linear projects into mail under the same temporal rule — a ticket's changes wake
-only from its registration cursor onward, never the pre-registration backlog. The batched reviewer's wait
-(`watcher_wait_reviews`, PRJ-403) reads each requested pull request's reviews once and answers per request immediately:
-a review request the forge still owes a verdict on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms
-its own watch row that mails once when the requested reviewer's verdict lands and dissolves, while a pull request whose
-latest interaction is already a verdict (or that carries no reviews) answers nothing-pending in the tool result and
-creates no row, so the register-backlog spend never eats a review that is pending right now. All of the reading and
-every source token live in the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no
-credential and proxies the watch tools to the daemon's local route.
+only from its registration cursor onward, never the pre-registration backlog. The GitHub source follows pull requests
+(`github-pr`), issues (`github-issue`), and pushed branches (`github-branch`) by polling the REST API. A `github-pr` or
+`github-branch` watch wakes once when its head commit's CI reaches a verdict, reading both the check runs and the
+combined commit status, and holding while an Actions workflow is still queued or awaiting a maintainer's approval. A new
+head pushed arms a fresh verdict. The director registers a `github-branch` watch at dispatch when a worktree's origin is
+on github.com, and the forge `branch` watch for a forge origin. The batched reviewer's wait (`watcher_wait_reviews`,
+PRJ-403) reads each requested pull request's reviews once and answers per request immediately: a review request the
+forge still owes a verdict on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms its own watch row
+that mails once when the requested reviewer's verdict lands and dissolves, while a pull request whose latest interaction
+is already a verdict (or that carries no reviews) answers nothing-pending in the tool result and creates no row, so the
+register-backlog spend never eats a review that is pending right now. All of the reading and every source token live in
+the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and proxies the
+watch tools to the daemon's local route.
 
 ### the director
 
@@ -257,7 +262,10 @@ provides:
 - `WATCHER_CONFIG`: the path of a JSON file holding the watcher block's non-secret surface (`forgeUrl`, `pollSeconds`,
   `dbPath`, the slack, github, pagerduty, and linear blocks, and optionally `webhookUrl`). Keep tokens and the webhook
   secret out of it: each source reads its token from the environment first and the file wins per key, so a token in the
-  file overrides the secret one, and a file in the nix store is world-readable.
+  file overrides the secret one, and a file in the nix store is world-readable. The GitHub kinds (`github-pr`,
+  `github-issue`, `github-branch`, and with them the director's GitHub CI watch at dispatch) work only when the file
+  carries the github block and a github token is set, in the block or `GITHUB_TOKEN` (the environment is the place for
+  it, as above); without them a register of a GitHub kind throws.
 - The secrets in the environment, from a file the service manager reads: `FORGEJO_TOKEN` (the watcher is off without
   it), `SLACK_TOKEN`, `GITHUB_TOKEN`, `PAGERDUTY_TOKEN`, `LINEAR_TOKEN`, `WATCHER_WEBHOOK_SECRET` (empty or unset makes
   every webhook delivery answer 403), and `WATCHER_OPENCODE_PASSWORD`.

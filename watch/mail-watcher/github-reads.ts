@@ -1,0 +1,248 @@
+// The GitHub source's REST client and its reads, one per surface. The
+// source (github.ts) owns what a read means; this module owns how it
+// travels: the GET, the credential, the paging walks, and the errors.
+
+import { isRecord } from "./kernel.ts";
+import { lastPageOf } from "./github-parse.ts";
+
+// The reviews page: GitHub's per_page maximum. The Link walk reaches the
+// tail page past it (the newest window), never a second page before it.
+const GH_REVIEWS_PER_READ = 100;
+// The comments page: the newest window, newest-first on the wire.
+const GH_COMMENTS_PER_READ = 50;
+// The check-run, check-suite, and status walks: per_page at the api's
+// maximum, and a page cap a head's rows never plausibly pass. A head
+// past the cap reads short of the api's total, and the verdict holds
+// rather than guess.
+const GH_LIST_PER_READ = 100;
+const GH_LIST_PAGES = 5;
+export const GH_LIST_CAP = GH_LIST_PER_READ * GH_LIST_PAGES;
+const GH_API_TIMEOUT_MS = 15_000;
+// The flat backoff when the answer carries no reset header at all.
+const GH_RATE_LIMIT_FALLBACK_MS = 60_000;
+
+export type GitHubError = Error & { rateLimitUntil?: number; status?: number };
+
+function githubClient(source: { token: string; url: string }) {
+  return {
+    get: (path: string, params?: Record<string, string | number | undefined>) =>
+      githubRequest(source, path, params),
+  };
+}
+
+// One GET per read, the adapter's credential in the header (Bearer).
+// The client is stateless. The error names the route and the status —
+// never the url's tail beyond the route and never the token;
+// server-controlled text (a status reason phrase, an error body) is kept
+// out of the error the way the other clients keep it. A rate-limited
+// answer marks its error with the api's own reset moment so the source
+// can hold its reads without parsing the status.
+const githubRequest = async (
+  source: { token: string; url: string },
+  path: string,
+  params?: Record<string, string | number | undefined>,
+): Promise<{ status: number; headers: Headers; body: unknown }> => {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  const qs = query.toString();
+  let response: Response;
+  try {
+    response = await fetch(`${source.url}${path}${qs ? `?${qs}` : ""}`, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${source.token}`,
+      },
+      signal: AbortSignal.timeout(GH_API_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`GET ${path} → ${(error as Error)?.message ?? error}`);
+  }
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    throw await githubRefusal(path, response);
+  }
+  try {
+    return {
+      status: response.status,
+      headers: response.headers,
+      body: JSON.parse(text),
+    };
+  } catch {
+    throw new Error(`GET ${path} → an unparseable JSON answer`);
+  }
+};
+
+// The refusal's error, marked with the rate-limit reset moment when the
+// api names one (an absent header parses as NaN, not 0 — Number(null)
+// is 0 and 0 is finite, so the flat-minute fallback below would never
+// fire and a proxy stripping the header while forwarding remaining: 0
+// would leave no backoff at all).
+const githubRefusal = async (
+  path: string,
+  response: Response,
+): Promise<GitHubError> => {
+  const error = new Error(
+    `GET ${path} → HTTP ${response.status}`,
+  ) as GitHubError;
+  error.status = response.status;
+  if (response.status === 403 || response.status === 429) {
+    const remaining = response.headers.get("x-ratelimit-remaining");
+    const resetHeader = response.headers.get("x-ratelimit-reset");
+    const reset = resetHeader === null ? NaN : Number(resetHeader);
+    if (remaining === "0" && Number.isFinite(reset)) {
+      error.rateLimitUntil = reset * 1000;
+    } else if (remaining === "0") {
+      error.rateLimitUntil = Date.now() + GH_RATE_LIMIT_FALLBACK_MS;
+    }
+  }
+  return error;
+};
+
+// The reads, one per surface, built over the client. Each throws named
+// on a failure — the route and the status, never the credential — and
+// the reviews read walks to the Link header's tail page.
+export type GitHubReads = {
+  record: (
+    owner: string,
+    repo: string,
+    number: number,
+    pr: boolean,
+  ) => Promise<unknown>;
+  reviews: (owner: string, repo: string, number: number) => Promise<unknown>;
+  comments: (owner: string, repo: string, number: number) => Promise<unknown>;
+  branch: (owner: string, repo: string, name: string) => Promise<unknown>;
+  checkRuns: (owner: string, repo: string, sha: string) => Promise<unknown>;
+  checkSuites: (owner: string, repo: string, sha: string) => Promise<unknown>;
+  combinedStatus: (
+    owner: string,
+    repo: string,
+    sha: string,
+  ) => Promise<unknown>;
+};
+
+export const readsOf = (config: {
+  token: string;
+  url: string;
+}): GitHubReads => {
+  const client = githubClient(config);
+
+  const record = async (
+    owner: string,
+    repo: string,
+    number: number,
+    pr: boolean,
+  ) => {
+    const answer = await client.get(
+      pr
+        ? `/repos/${owner}/${repo}/pulls/${number}`
+        : `/repos/${owner}/${repo}/issues/${number}`,
+    );
+    return answer.body;
+  };
+
+  const reviews = async (owner: string, repo: string, number: number) => {
+    const route = `/repos/${owner}/${repo}/pulls/${number}/reviews`;
+    const first = await client.get(route, { per_page: GH_REVIEWS_PER_READ });
+    const last = lastPageOf(first.headers.get("link"));
+    if (last === null || last <= 1) return first.body;
+    const tail = await client.get(route, {
+      per_page: GH_REVIEWS_PER_READ,
+      page: last,
+    });
+    return tail.body;
+  };
+
+  const comments = async (owner: string, repo: string, number: number) => {
+    const answer = await client.get(
+      `/repos/${owner}/${repo}/issues/${number}/comments`,
+      {
+        per_page: GH_COMMENTS_PER_READ,
+        sort: "created",
+        direction: "desc",
+      },
+    );
+    return answer.body;
+  };
+
+  return { record, reviews, comments, ...ciReadsOf(client) };
+};
+
+const ciReadsOf = (
+  client: ReturnType<typeof githubClient>,
+): Pick<
+  GitHubReads,
+  "branch" | "checkRuns" | "checkSuites" | "combinedStatus"
+> => {
+  // A deleted branch answers null, not a throw: the watch keeps its row
+  // and skips the pass, as the forge branch watch does.
+  const branch = async (owner: string, repo: string, name: string) => {
+    const path = name.split("/").map(encodeURIComponent).join("/");
+    try {
+      const answer = await client.get(
+        `/repos/${owner}/${repo}/branches/${path}`,
+      );
+      return answer.body;
+    } catch (error) {
+      if ((error as GitHubError)?.status === 404) return null;
+      throw error;
+    }
+  };
+
+  const checkRuns = (owner: string, repo: string, sha: string) =>
+    listPages(
+      client,
+      `/repos/${owner}/${repo}/commits/${sha}/check-runs`,
+      "check_runs",
+    );
+
+  const checkSuites = (owner: string, repo: string, sha: string) =>
+    listPages(
+      client,
+      `/repos/${owner}/${repo}/commits/${sha}/check-suites`,
+      "check_suites",
+    );
+
+  const combinedStatus = (owner: string, repo: string, sha: string) =>
+    listPages(
+      client,
+      `/repos/${owner}/${repo}/commits/${sha}/status`,
+      "statuses",
+    );
+
+  return { branch, checkRuns, checkSuites, combinedStatus };
+};
+
+// Every page up to the cap, folded into one answer under the api's own
+// total, so the verdict can tell a short read from a finished head. The
+// first page's other fields ride the answer (the combined status's
+// folded state).
+const listPages = async (
+  client: ReturnType<typeof githubClient>,
+  route: string,
+  key: "check_runs" | "check_suites" | "statuses",
+): Promise<unknown> => {
+  let first: Record<string, unknown> | undefined;
+  const rows: unknown[] = [];
+  for (let page = 1; page <= GH_LIST_PAGES; page += 1) {
+    const answer = await client.get(route, {
+      per_page: GH_LIST_PER_READ,
+      page,
+    });
+    const body = answer.body;
+    const pageRows = isRecord(body) ? body[key] : undefined;
+    if (!isRecord(body) || !Array.isArray(pageRows)) return body;
+    first ??= body;
+    rows.push(...pageRows);
+    const total = first.total_count;
+    if (
+      pageRows.length < GH_LIST_PER_READ ||
+      typeof total !== "number" ||
+      rows.length >= total
+    ) {
+      break;
+    }
+  }
+  return { ...first, [key]: rows };
+};

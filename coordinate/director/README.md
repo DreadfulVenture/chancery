@@ -19,7 +19,8 @@ coordinator unasked. The reply's `watch` field carries the registration — the 
 when the slice closes; a watch another session already owns carries `claimed: true, claimedBy` (its verdict rides mail
 to that session, not here), a self-owned one `existing: true` — or a named `{registered: false, reason}` degrade; the
 watcher family is not enrolled on every host's daemon, and the degrade is that gap's record. The dispatch never fails on
-the watch.
+the watch. An origin on GitHub gets the watcher's `github-branch` watch. Which other origins get the Forgejo branch
+watch depends on the `forgejoHosts` option (see Configure).
 
 The entry's setup also registers the per-turn delegation reminder (PRJ-519), inline in the entry so the folder ships no
 second module file. The mechanism is the built-in plan plugin's: the reminder is stored as a host synthetic with
@@ -72,9 +73,19 @@ The spelling is load-bearing: a differently spelled path to the same directory r
 same plugin id, the entry is discarded as a duplicate, and its options vanish silently (the only trace is a `failed` row
 in `opencode plugin list`).
 
-The one option today is `logLevel`: set it to `debug` to make the module emit point observations on stderr (dispatches,
-steering, registrations, wake notices). The environment is not read — a client runs with whatever its editor was
-launched from, so settings ride the config entry or nothing.
+Two options exist today:
+
+- `logLevel`: set it to `debug` to make the module emit point observations on stderr (dispatches, steering,
+  registrations, wake notices).
+- `forgejoHosts`: a list of host names, such as `["git.example.com"]`, that the mail-watcher's Forgejo source serves.
+  Hosts match case-insensitively. When it is set, a dispatched worktree whose origin is on a listed host gets the
+  Forgejo branch watch, and an origin on any other host that is not GitHub registers nothing and gets a named degrade.
+  When it is unset, the director cannot tell a Forgejo host from any other: origins on gitlab.com and bitbucket.org
+  degrade, and every other host that is not GitHub gets the Forgejo branch watch, keyed against whichever Forgejo the
+  watcher is configured for.
+
+The environment is not read — a client runs with whatever its editor was launched from, so settings ride the config
+entry or nothing.
 
 ## Ticket resolver
 

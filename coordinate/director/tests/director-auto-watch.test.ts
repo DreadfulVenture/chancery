@@ -306,6 +306,148 @@ test("a file:// origin names no forge repo: no watch registers", async () => {
   }
 });
 
+test("a github.com origin registers the watcher's github-branch kind in the same shape", async () => {
+  for (const origin of [
+    "https://github.com/acme/widgets.git",
+    "git@github.com:acme/widgets.git",
+    "ssh://git@ssh.github.com:443/acme/widgets.git",
+  ]) {
+    const repo = await seedRepo();
+    await gitIn(repo, ["remote", "add", "origin", origin]);
+    try {
+      const calls: unknown[] = [];
+      const fixture = fakeContext([], {
+        directory: repo,
+        registry: [
+          watcherRegisterTool(async (input) => {
+            calls.push(input);
+            return {
+              content: JSON.stringify({
+                ok: true,
+                existing: false,
+                id: "gh-1",
+              }),
+            };
+          }),
+        ],
+      });
+      const cleanup = await plugin.setup(fixture.ctx);
+      try {
+        const dispatched = await dispatchWorker(fixture, {
+          directory: repo,
+          brief: "do the slice work",
+        });
+        assert.deepEqual(
+          dispatched.watch,
+          {
+            registered: true,
+            id: "gh-1",
+            kind: "github-branch",
+            repo: "acme/widgets",
+            branch: "main",
+            claimed: false,
+            existing: false,
+          },
+          origin,
+        );
+        assert.deepEqual(
+          calls[0],
+          {
+            kind: "github-branch",
+            repo: "acme/widgets",
+            ref: "main",
+            note: `auto: dispatch ${dispatched.sessionID}`,
+          },
+          origin,
+        );
+      } finally {
+        await cleanup?.();
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test("an origin on a hosted service neither source watches degrades named and registers nothing", async () => {
+  const repo = await seedRepo();
+  await gitIn(repo, [
+    "remote",
+    "add",
+    "origin",
+    "https://gitlab.com/acme/widgets.git",
+  ]);
+  try {
+    const calls: unknown[] = [];
+    const fixture = fakeContext([], {
+      directory: repo,
+      registry: [
+        watcherRegisterTool(async (input) => {
+          calls.push(input);
+          return { content: JSON.stringify({ ok: true, id: "watch-1" }) };
+        }),
+      ],
+    });
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const dispatched = await dispatchWorker(fixture, {
+        directory: repo,
+        brief: "do the slice work",
+      });
+      assert.equal(dispatched.ok, true);
+      assert.equal(dispatched.watch.registered, false);
+      assert.match(dispatched.watch.reason, /on gitlab\.com, which neither/);
+      assert.equal(calls.length, 0);
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("an origin whose owner or name carries a query, a fragment, or a character outside GitHub's set degrades named and registers nothing", async () => {
+  for (const origin of [
+    "https://github.com/acme/widgets.git?ref=main",
+    "https://github.com/acme/widgets#readme",
+    "git@github.com:acme/wid%67ets.git",
+  ]) {
+    const repo = await seedRepo();
+    await gitIn(repo, ["remote", "add", "origin", origin]);
+    try {
+      const calls: unknown[] = [];
+      const fixture = fakeContext([], {
+        directory: repo,
+        registry: [
+          watcherRegisterTool(async (input) => {
+            calls.push(input);
+            return { content: JSON.stringify({ ok: true, id: "watch-1" }) };
+          }),
+        ],
+      });
+      const cleanup = await plugin.setup(fixture.ctx);
+      try {
+        const dispatched = await dispatchWorker(fixture, {
+          directory: repo,
+          brief: "do the slice work",
+        });
+        assert.equal(dispatched.ok, true, origin);
+        assert.equal(dispatched.watch.registered, false, origin);
+        assert.match(
+          dispatched.watch.reason,
+          /does not name an owner\/name repo the watcher can key/,
+          origin,
+        );
+        assert.equal(calls.length, 0, origin);
+      } finally {
+        await cleanup?.();
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+});
+
 test("the remaining named degrades: a failing registry read, a non-array one, and a reply without a watch id", async () => {
   const repo = await seedRepo();
   await gitIn(repo, [
@@ -423,4 +565,99 @@ test("a hinted branch rides verbatim: the base-validated branch short-circuits t
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
+});
+
+// The auto-watch leg for one origin under the given plugin options: the
+// reply, the register calls it made, and its debug lines.
+async function watchForOrigin(origin: string, options?: object) {
+  const repo = await seedRepo();
+  await gitIn(repo, ["remote", "add", "origin", origin]);
+  try {
+    const calls: unknown[] = [];
+    const lines: Array<{ op: string; attrs: Record<string, unknown> }> = [];
+    const fixture = fakeContext([], {
+      directory: repo,
+      registry: [
+        watcherRegisterTool(async (input) => {
+          calls.push(input);
+          return { content: JSON.stringify({ ok: true, id: "watch-1" }) };
+        }),
+      ],
+    });
+    fixture.ctx.options = options;
+    const watch = await autoWatchBranch(
+      fixture.ctx,
+      "ses-worker-1",
+      repo,
+      "main",
+      { sessionID: "ses-director" },
+      (op, attrs) => lines.push({ op, attrs }),
+    );
+    return { watch, calls, lines };
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+test("www.github.com registers github-branch, and bitbucket.org degrades named", async () => {
+  const github = await watchForOrigin("https://www.github.com/acme/widgets");
+  assert.equal(github.watch.registered, true);
+  assert.equal((github.watch as { kind?: string }).kind, "github-branch");
+  const bitbucket = await watchForOrigin("git@bitbucket.org:acme/widgets.git");
+  assert.equal(bitbucket.watch.registered, false);
+  assert.match(
+    (bitbucket.watch as { reason: string }).reason,
+    /on bitbucket\.org, which neither/,
+  );
+  assert.equal(bitbucket.calls.length, 0);
+});
+
+test("with forgejoHosts unset, an unknown hosted origin such as codeberg.org falls through to a Forgejo branch watch", async () => {
+  const { watch, calls } = await watchForOrigin(
+    "https://codeberg.org/acme/widgets.git",
+  );
+  assert.equal(watch.registered, true);
+  assert.equal((watch as { kind?: string }).kind, "branch");
+  assert.equal(calls.length, 1);
+});
+
+test("with forgejoHosts set, a listed host gets the Forgejo branch watch, matched case-insensitively", async () => {
+  const { watch, calls } = await watchForOrigin(
+    "https://Git.Example.COM/acme/widgets.git",
+    { forgejoHosts: ["GIT.example.com"] },
+  );
+  assert.equal(watch.registered, true);
+  assert.equal((watch as { kind?: string }).kind, "branch");
+  assert.deepEqual((calls[0] as { kind?: string }).kind, "branch");
+});
+
+test("with forgejoHosts set, an unlisted host such as codeberg.org degrades named, and GitHub still registers github-branch", async () => {
+  const options = { forgejoHosts: ["git.example.com"] };
+  const codeberg = await watchForOrigin(
+    "https://codeberg.org/acme/widgets.git",
+    options,
+  );
+  assert.equal(codeberg.watch.registered, false);
+  assert.match(
+    (codeberg.watch as { reason: string }).reason,
+    /on codeberg\.org, which is not GitHub and not in the director's forgejoHosts list/,
+  );
+  assert.equal(codeberg.calls.length, 0);
+  const gitlab = await watchForOrigin(
+    "https://gitlab.com/acme/widgets.git",
+    options,
+  );
+  assert.equal(gitlab.watch.registered, false);
+  assert.equal(gitlab.calls.length, 0);
+  const github = await watchForOrigin(
+    "https://github.com/acme/widgets.git",
+    options,
+  );
+  assert.equal((github.watch as { kind?: string }).kind, "github-branch");
+});
+
+test("the watch.registered debug line carries the watch's kind", async () => {
+  const { lines } = await watchForOrigin("https://github.com/acme/widgets.git");
+  const registered = lines.find((line) => line.op === "watch.registered");
+  assert.equal(registered?.attrs.kind, "github-branch");
 });

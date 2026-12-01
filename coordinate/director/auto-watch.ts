@@ -3,8 +3,15 @@
 // request does not exist yet: kind "branch", repo as owner/name, ref the
 // branch name) is registered by the dispatch itself, so a pushed head's
 // CI verdict mails the coordinator unasked instead of sitting unwatched
-// (PRJ-580's class). The watcher tools are reached the way the ticket
-// gate reaches Linear's: through the host's tool registry, looked up per
+// (PRJ-580's class). An origin on GitHub registers the watcher's
+// "github-branch" kind instead, in the same shape. Which other origins
+// get the Forgejo branch watch turns on the `forgejoHosts` plugin
+// option, the hosts the watcher's Forgejo source serves: with it set,
+// only a listed host does and every other host degrades named; without
+// it the director cannot tell a Forgejo host from any other, so only
+// gitlab.com and bitbucket.org degrade and every remaining host is taken
+// as the watcher's Forgejo. The watcher tools are reached the way
+// the ticket gate reaches Linear's: through the host's tool registry, looked up per
 // call (MCP tools register lazily as their servers connect), then called
 // directly — the mail-watcher's own tools.ts defines the surface.
 // The reply's registered shapes stay apart the way the watcher family's
@@ -18,11 +25,13 @@ import { gitRun } from "./worktree.ts";
 import type { HostContext, ToolContext, ToolDefinition } from "./types.ts";
 import type { DebugLog } from "./debug.ts";
 
+type WatchKind = "branch" | "github-branch";
+
 export type WatchReply =
   | {
       registered: true;
       id: string;
-      kind: string;
+      kind: WatchKind;
       repo: string;
       branch: string;
       claimed: true;
@@ -31,7 +40,7 @@ export type WatchReply =
   | {
       registered: true;
       id: string;
-      kind: string;
+      kind: WatchKind;
       repo: string;
       branch: string;
       claimed: false;
@@ -96,31 +105,66 @@ function replyObjectOf(
   }
 }
 
-// The owner/name a remote URL names, or undefined when the URL is not a
-// remote URL at all (a local path names no forge repo). Handled: the
-// scp-like spelling (git@host:owner/name) and any scheme
-// (https://host/owner/name), with a trailing .git. The host is dropped —
-// the watcher keys its watches by owner/name against its own configured
-// forge, so a mirror remote riding origin is the named degrade's edge
-// case, not something this parser can rule on.
-function repoSlugOf(url: string): string | undefined {
+// The host and owner/name a remote URL names, or undefined when the URL
+// is not a remote URL at all (a local path names no forge repo).
+// Handled: the scp-like spelling (git@host:owner/name) and any scheme
+// (https://host/owner/name, ssh://git@host:22/owner/name), with a
+// trailing .git. The host is read lowercase without a user or a port.
+// The owner and the name hold only letters, digits, -, _, and . (the
+// characters GitHub and Forgejo allow), so a URL carrying a query, a
+// fragment, or anything else past the name keys no repo.
+function remoteOf(url: string): { host: string; slug: string } | undefined {
   const text = url
     .trim()
     .replace(/\/+$/, "")
     .replace(/\.git$/i, "");
-  const scp = /^[^@/]+@[^:/]+:(.+)$/.exec(text);
+  const scp = /^[^@/]+@([^:/]+):(.+)$/.exec(text);
   const scheme = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/i.exec(text);
   // A local path names no forge repo: a file:// origin's tail is a
   // filesystem path, and a slug derived from it would register a watch
   // no forge can key — so file:// returns nothing and the watch
   // degrades, exactly as a remote-less directory does.
   if (scheme && /^file$/i.test(scheme[1])) return undefined;
-  const tail = scp ? scp[1] : scheme ? scheme[2] : undefined;
+  const tail = scp ? scp[2] : scheme ? scheme[2] : undefined;
   if (tail === undefined) return undefined;
+  const host = scp
+    ? scp[1]
+    : tail
+        .split("/")[0]
+        .replace(/^[^@]*@/, "")
+        .replace(/:\d*$/, "");
   const segments = tail.split("/").filter(Boolean);
   if (segments.length < 2) return undefined;
   const [owner, name] = segments.slice(-2);
-  return owner && name ? `${owner}/${name}` : undefined;
+  return isSlugPart(owner) && isSlugPart(name)
+    ? { host: host.toLowerCase(), slug: `${owner}/${name}` }
+    : undefined;
+}
+
+const isSlugPart = (part: string | undefined): boolean =>
+  !!part && /^[A-Za-z0-9_.-]+$/.test(part) && !/^\.+$/.test(part);
+
+// GitHub's own git hosts: an origin here watches through the watcher's
+// GitHub source.
+const GITHUB_HOSTS = new Set([
+  "github.com",
+  "www.github.com",
+  "ssh.github.com",
+]);
+// Hosted services that are never a Forgejo host: a Forgejo branch watch
+// keyed there would poll a repo the watcher's Forgejo does not hold.
+const NON_FORGE_HOSTS = new Set(["gitlab.com", "bitbucket.org"]);
+
+// The `forgejoHosts` option, lowercased to match remoteOf's host;
+// undefined when the option is not a list, which keeps the unset mode.
+function forgejoHostsOf(ctx: HostContext): Set<string> | undefined {
+  const hosts = ctx.options?.forgejoHosts;
+  if (!Array.isArray(hosts)) return undefined;
+  return new Set(
+    hosts
+      .filter((host): host is string => typeof host === "string")
+      .map((host) => host.trim().toLowerCase()),
+  );
 }
 
 // The auto-watch leg itself. Every gap degrades named — the watcher
@@ -141,13 +185,13 @@ export async function autoWatchBranch(
     if (read.state !== "resolved") return unresolvedWatch(read);
     const branch = await watchBranchOf(directory, branchHint);
     if ("reason" in branch) return branch;
-    const repo = await watchRepoOf(directory);
+    const repo = await watchRepoOf(directory, forgejoHostsOf(ctx));
     if ("reason" in repo) return repo;
     return await registerWatch(
       read.tool,
       sessionID,
       branch.branch,
-      repo.repo,
+      repo,
       context,
       debug,
     );
@@ -216,27 +260,44 @@ async function watchBranchOf(
   return { branch };
 }
 
-// The repo the watch keys on: the origin remote's owner/name, degraded
-// when the remote is unreadable or names no forge repo.
+// The repo the watch keys on and the kind that watches it: the origin
+// remote's owner/name, a github-branch watch on a GitHub origin and the
+// Forgejo branch watch otherwise, degraded when the remote is
+// unreadable, names no repo, or sits on a host neither source serves.
 async function watchRepoOf(
   directory: string,
-): Promise<{ repo: string } | { registered: false; reason: string }> {
-  let slug: string | undefined;
+  forgejoHosts: Set<string> | undefined,
+): Promise<
+  { repo: string; kind: WatchKind } | { registered: false; reason: string }
+> {
+  let remote: { host: string; slug: string } | undefined;
   try {
-    slug = repoSlugOf(await gitRun(directory, ["remote", "get-url", "origin"]));
+    remote = remoteOf(await gitRun(directory, ["remote", "get-url", "origin"]));
   } catch (error) {
     return {
       registered: false,
       reason: `the worktree's origin remote is unreadable: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  if (!slug)
+  if (!remote)
     return {
       registered: false,
       reason:
         "the worktree's origin remote does not name an owner/name repo the watcher can key",
     };
-  return { repo: slug };
+  if (GITHUB_HOSTS.has(remote.host))
+    return { repo: remote.slug, kind: "github-branch" };
+  if (NON_FORGE_HOSTS.has(remote.host))
+    return {
+      registered: false,
+      reason: `the worktree's origin remote is on ${remote.host}, which neither the forge source nor the GitHub source watches`,
+    };
+  if (forgejoHosts && !forgejoHosts.has(remote.host))
+    return {
+      registered: false,
+      reason: `the worktree's origin remote is on ${remote.host}, which is not GitHub and not in the director's forgejoHosts list`,
+    };
+  return { repo: remote.slug, kind: "branch" };
 }
 
 // The register call and its reply shaping: a claimed watch (another
@@ -247,15 +308,16 @@ async function registerWatch(
   registerTool: ToolDefinition,
   sessionID: string,
   branch: string,
-  repo: string,
+  target: { repo: string; kind: WatchKind },
   context: ToolContext | undefined,
   debug: DebugLog,
 ): Promise<WatchReply> {
+  const { repo, kind } = target;
   let result: { output?: unknown; content?: unknown };
   try {
     result = await registerTool.execute(
       {
-        kind: "branch",
+        kind,
         repo,
         ref: branch,
         note: `auto: dispatch ${sessionID}`.slice(0, 200),
@@ -268,7 +330,7 @@ async function registerWatch(
       reason: `watcher_register failed: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  return watchReplyOf(result, { sessionID, repo, branch }, debug);
+  return watchReplyOf(result, { sessionID, repo, branch, kind }, debug);
 }
 
 // The register reply's shape: a watch id from the structured half, then
@@ -277,7 +339,7 @@ async function registerWatch(
 // the way the watcher family's own register replies do.
 function watchReplyOf(
   result: { output?: unknown; content?: unknown } | undefined | null,
-  keyed: { sessionID: string; repo: string; branch: string },
+  keyed: { sessionID: string; repo: string; branch: string; kind: WatchKind },
   debug: DebugLog,
 ): WatchReply {
   const reply = replyObjectOf(result);
@@ -290,6 +352,7 @@ function watchReplyOf(
   debug("watch.registered", {
     session: keyed.sessionID,
     watch: id,
+    kind: keyed.kind,
     repo: keyed.repo,
     branch: keyed.branch,
   });
@@ -301,7 +364,7 @@ function watchReplyOf(
     return {
       registered: true,
       id,
-      kind: "branch",
+      kind: keyed.kind,
       repo: keyed.repo,
       branch: keyed.branch,
       claimed: true,
@@ -310,7 +373,7 @@ function watchReplyOf(
   return {
     registered: true,
     id,
-    kind: "branch",
+    kind: keyed.kind,
     repo: keyed.repo,
     branch: keyed.branch,
     claimed: false,

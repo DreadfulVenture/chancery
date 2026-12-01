@@ -1,4 +1,4 @@
-// The debug switch: the plugin options carry the one knob (the
+// The debug switch: the plugin options carry it as `logLevel` (the
 // object-form config entry); a discovered plugin carries none, so it
 // defaults off. The module doesn't read the environment: a client runs
 // with whatever its editor was launched from, so a deployment that wants

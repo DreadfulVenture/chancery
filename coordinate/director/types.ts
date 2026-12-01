@@ -227,8 +227,9 @@ export interface SessionDomain {
 }
 
 // The plugin options ride the object-form config entry; a discovered
-// plugin has none. The director's one knob is the debug switch below.
-export type PluginOptions = { logLevel?: unknown };
+// plugin has none. `logLevel` is the debug switch; `forgejoHosts` lists
+// the hosts the watcher's Forgejo source serves, for the auto-watch.
+export type PluginOptions = { logLevel?: unknown; forgejoHosts?: unknown };
 
 // The registration domains, optional like every surface the module reads:
 // the tools and the mail leg are the load requirement; the agent, skills,

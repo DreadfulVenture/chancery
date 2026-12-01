@@ -9,7 +9,8 @@ import { boot as harnessBoot } from "./watcher-harness.ts";
 // side: setup() reads the operator's config — the forge legs it always
 // carried, plus the github block (token, optional api base) — and polls
 // the fake GitHub REST server here on 127.0.0.1. The fake serves the
-// pulls/issues/reviews/comments routes the way the live api does: the
+// pulls/issues/reviews/comments routes, the branch record, and a head
+// sha's check runs and combined status the way the live api does: the
 // review list is ordered ascending and walks Link headers (the source's
 // tail-page read), the comment list honors direction=desc, and the
 // statusText channel carries the redaction tripwire the pagerduty red
@@ -50,10 +51,26 @@ type GhState = {
   issue: Record<string, unknown> | null;
   reviews: Array<Record<string, unknown>>;
   comments: Array<Record<string, unknown>>;
+  // Branch name to head sha; a name absent here answers 404.
+  branches: Record<string, string>;
+  // Per head sha: the check runs, and the combined status. A sha absent
+  // from either answers that surface empty (total_count 0).
+  checkRuns: Record<string, Array<Record<string, unknown>>>;
+  checkSuites: Record<string, Array<Record<string, unknown>>>;
+  statuses: Record<
+    string,
+    { state: string; statuses: Array<Record<string, unknown>> }
+  >;
   // When set, the reviews route's first page carries a Link header whose
   // rel="last" names this page — the tail the source must walk to.
   reviewsLinkLast?: number;
   outage: boolean;
+  // When true, only the check-runs, check-suites, and status routes
+  // answer 500.
+  ciDown: boolean;
+  // When set, the CI routes' total_count claims this many rows more than
+  // they serve, the way a list that shrank between pages answers.
+  ciTotalAhead?: number;
   // A status message the failures carry — the redaction test fills it.
   echo: string;
   // When true, reads answer 403 with the rate-limit headers until the
@@ -71,7 +88,12 @@ export function ghState(): GhState {
     issue: null,
     reviews: [],
     comments: [],
+    branches: {},
+    checkRuns: {},
+    checkSuites: {},
+    statuses: {},
     outage: false,
+    ciDown: false,
     echo: "",
     rateLimit: false,
     rateLimitReset: 0,
@@ -115,6 +137,46 @@ export async function startGithub(state: GhState) {
     }
     if (state.outage) {
       reject(500, "github outage");
+      return;
+    }
+    const branch = /^\/repos\/[^/]+\/[^/]+\/branches\/(.+)$/.exec(url.pathname);
+    if (branch) {
+      const sha = state.branches[decodeURIComponent(branch[1])];
+      if (sha === undefined) reply(404, { message: "Branch not found" });
+      else reply(200, { name: branch[1], commit: { sha } });
+      return;
+    }
+    const commit =
+      /^\/repos\/[^/]+\/[^/]+\/commits\/([^/]+)\/(check-runs|check-suites|status)$/.exec(
+        url.pathname,
+      );
+    if (commit) {
+      if (state.ciDown) {
+        reject(500, "ci surface down");
+        return;
+      }
+      const [, sha, surface] = commit;
+      const combined = state.statuses[sha];
+      const [key, rows, extra] =
+        surface === "status"
+          ? [
+              "statuses",
+              combined?.statuses ?? [],
+              { sha, state: combined?.state ?? "pending" },
+            ]
+          : surface === "check-suites"
+            ? ["check_suites", state.checkSuites[sha] ?? [], {}]
+            : ["check_runs", state.checkRuns[sha] ?? [], {}];
+      const perPage = Math.max(
+        1,
+        Math.min(100, Number(url.searchParams.get("per_page") ?? 30)),
+      );
+      const page = Math.max(1, Number(url.searchParams.get("page") ?? 1));
+      reply(200, {
+        ...extra,
+        total_count: rows.length + (state.ciTotalAhead ?? 0),
+        [key]: rows.slice((page - 1) * perPage, page * perPage),
+      });
       return;
     }
     const route =
@@ -315,6 +377,7 @@ export const ENV_KEYS = [
   "FORGEJO_TOKEN",
   "GITHUB_TOKEN",
   "GITHUB_API_URL",
+  "MEMORY_SPAN_LOG",
 ] as const;
 
 export async function withEnv(
@@ -399,6 +462,41 @@ export const mkComment = (
   html_url: `https://github.example.invalid/acme/widgets#comment-${id}`,
   body: "the body text the mail must never carry",
   ...over,
+});
+
+export const mkCheckRun = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  name: `job-${id}`,
+  status: "completed",
+  conclusion: "success",
+  html_url: `https://github.example.invalid/acme/widgets/runs/${id}`,
+  output: { title: "the check output the mail must never carry" },
+  ...over,
+});
+
+export const mkCheckSuite = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  status: "completed",
+  conclusion: "success",
+  latest_check_runs_count: 1,
+  app: { id: 15368, slug: "github-actions" },
+  ...over,
+});
+
+export const mkStatus = (
+  context: string,
+  state: string,
+): Record<string, unknown> => ({
+  context,
+  state,
+  description: "the status description the mail must never carry",
+  target_url: `https://ci.example.com/${context}`,
 });
 
 export const stampedWatches = (

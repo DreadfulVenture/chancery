@@ -9,21 +9,23 @@
 // poll pass, the registry and its adoption walk, the stamp machinery
 // (the sole writer of the `chancery.watches` rows it adopts), the
 // delivery discipline, and per-source failure isolation; this module is
-// the source logic — the poll reads per watch kind, the zod boundaries,
-// the REST client, the config read, and the verdict renders.
+// the source logic — the poll reads per watch kind, the config read, and
+// the verdict renders. The zod boundaries live in github-parse.ts and
+// the REST client in github-reads.ts.
 //
-// Two kinds, v1 scope:
+// Three kinds:
 //
 // - "github-pr" — one pull request by number. What wakes: a new review
 //   (one wake per review id, the forge pr-reviews shape — every
 //   reviewer's, the registering session's own included, because a wake
 //   is a prompt, not a re-run), a new comment (one wake per issue-comment
-//   id — a PR's comments are issue comments on GitHub), and the record's
+//   id — a PR's comments are issue comments on GitHub), the record's
 //   own change (a state move, a draft flip, a title edit the api carries
-//   only as the record's updated_at bump). The close ends the watch: one
-//   terminal mail (merged, or closed unmerged), then the row dissolves
-//   and no forget is needed — the forge pr watch's lifecycle, and a
-//   closed pull request runs nothing new. Reopening a dissolved watch
+//   only as the record's updated_at bump), and the head's CI verdict
+//   (below). The close ends the watch: one terminal mail (merged, or
+//   closed unmerged), then the row dissolves and no forget is needed —
+//   the forge pr watch's lifecycle, and a closed pull request runs
+//   nothing new. Reopening a dissolved watch
 //   takes a fresh register.
 //
 // - "github-issue" — one issue by number. The same comment and change
@@ -31,13 +33,61 @@
 //   are state changes riding the change wake's state field, and the
 //   watch ends only at watcher_forget or when its stamped session dies.
 //
+// - "github-branch" — one branch by name, the forge branch watch's
+//   GitHub twin for a pushed head with no pull request yet. Its only wake
+//   is the head's CI verdict. The head resolves fresh each pass from the
+//   branch record, so a later push presents a new head; a deleted branch
+//   skips the pass and leaves the watch in place. No terminal: the watch
+//   ends at watcher_forget or when its stamped session dies.
+//
+// The CI verdict, on github-pr and github-branch alike, reads both of
+// the surfaces a repo can report through — the head sha's check runs
+// and its combined commit status — and wakes once per head sha, under
+// the `ci@<sha>` marker, when every check run has completed and the
+// combined status is no longer pending: success when nothing failed,
+// failure when any check run or status did. A head with no check run
+// and no status has no CI yet and waits. A third read, the head's check
+// suites, holds the verdict while Actions CI is owed but has no run to
+// show for it: an Actions suite not yet completed, or one completed as
+// action_required with zero runs, which is a fork pull request waiting
+// for a maintainer to approve its workflows. Suites from other apps
+// never hold it, because installed apps commonly leave a queued suite
+// with zero runs on a commit forever; their results arrive as check
+// runs. A cancelled check run stops counting once a later run of the
+// same app and name exists, so a run a concurrency group cancelled and
+// then replaced never fails the head; every other run counts, because
+// Actions names a check run after its job and two workflows can share a
+// job name.
+// The check-run, suite, and status reads each page up to one shared
+// cap, and a short read holds the verdict; its head.ci.incomplete note
+// says whether the api's total passed the cap, the walk returned fewer
+// rows than the total, or a row failed to parse. The forge wakes once per
+// Actions run; GitHub reports one check run per job, so a wake per run
+// would mail once per job, and the verdict is the head's instead. A
+// pushed new head is a new sha, so it arms a fresh verdict, and the old
+// head's verdict never wakes once the watch has moved on. The trade: a
+// check run created after the head's others all completed is outside
+// the verdict already delivered for that sha. Like the forge's run
+// wakes, the verdict takes no register-time baseline: a watch registered
+// on a head whose CI already finished reports that verdict once. A
+// github-pr watch whose CI read fails loses only that pass's CI wake;
+// its other wakes still go.
+//
+// Both reads ask the watched repo about the head sha, so CI that reports
+// anywhere else never reaches the verdict. A commit status that external
+// CI posts to a fork's repo is invisible, because a status belongs to the
+// repo it was posted in. So is a check or status posted to the pull
+// request's test merge commit instead of its head. Actions runs for a
+// pull_request event report on the head sha in the base repo, fork pull
+// requests included, so they are read.
+//
 // The cursor is the kernel's stamp-carried delivered map — the brief's
 // "last seen item id/timestamp" lives in it, not beside it. The event id
 // is the once-only marker key, prefixed so the id namespaces can never
 // collide inside one row (`r<id>` for reviews, `c<id>` for comments,
-// `chg@<updated_at>` for the record's change, the fixed `closed` for the
-// terminal — a GitHub review id and comment id come from two
-// independent sequences). The register-time baseline spends the backlog
+// `chg@<updated_at>` for the record's change, `ci@<sha>` for a head's CI
+// verdict, the fixed `closed` for the terminal — a GitHub review id and
+// comment id come from two independent sequences). The register-time baseline spends the backlog
 // the watch already carries — the reviews and comments on the pages the
 // read serves, plus the record's change marker — and never the terminal:
 // a watch registered after a fast pipeline reports the finished result
@@ -80,8 +130,9 @@
 // The privacy contract holds the forge source's line: no free-text field
 // exists — no title, no comment body, no review body rides an event or a
 // mail. The event is pointer data and machine status; the woken session
-// fetches content on demand. (Linear's change mail carries the ticket
-// title, but linear rides the legacy leg outside the kernel boundary;
+// fetches content on demand. The CI verdict names its failing checks by
+// the check-run names and status contexts CI reports, never their
+// output. (Linear's change mail carries the ticket title, but linear rides the legacy leg outside the kernel boundary;
 // an event carrying a title here would be refused at the kernel's
 // boundary — the contract has nowhere to put one.)
 //
@@ -110,7 +161,17 @@ import {
 import { WatchSource } from "./source.ts";
 
 import {
-  lastPageOf,
+  GH_LIST_CAP,
+  readsOf,
+  type GitHubError,
+  type GitHubReads,
+} from "./github-reads.ts";
+import {
+  ciVerdictOf,
+  parseBranchHead,
+  parseCheckRunPage,
+  parseCheckSuitePage,
+  parseCombinedStatus,
   parseCommentRows,
   parseRecord,
   parseReviewRows,
@@ -118,6 +179,8 @@ import {
 } from "./github-parse.ts";
 import {
   changeEventOf,
+  ciEventOf,
+  ciMail,
   closedEventOf,
   commentEventOf,
   commentMail,
@@ -131,102 +194,18 @@ import {
 const GH_DEFAULT_URL = "https://api.github.com";
 const GH_KIND_PR = "github-pr";
 const GH_KIND_ISSUE = "github-issue";
-// The reviews page: GitHub's per_page maximum. The Link walk reaches the
-// tail page past it (the newest window), never a second page before it.
-const GH_REVIEWS_PER_READ = 100;
-// The comments page: the newest window, newest-first on the wire.
-const GH_COMMENTS_PER_READ = 50;
-const GH_API_TIMEOUT_MS = 15_000;
+const GH_KIND_BRANCH = "github-branch";
 // The rate limit's backoff ceiling: the api's own reset, never trusted
 // further than fifteen minutes out (a bad clock must not park the
 // source past a plausible window).
 const GH_RATE_LIMIT_CAP_MS = 15 * 60_000;
-// The flat backoff when the answer carries no reset header at all.
-const GH_RATE_LIMIT_FALLBACK_MS = 60_000;
 
-// One GET per read, the adapter's credential in the header in the scheme
-// the api carries (Bearer). The client is stateless, and its errors name
-// the route and the status — never the url's tail beyond the route and
-// never the token; server-controlled text (a status reason phrase, an
-// error body) is kept out of the error the way the other clients keep
-// it. A rate-limited answer marks its error with the api's own reset
-// moment so the source can hold its reads without parsing the status.
-type GitHubError = Error & { rateLimitUntil?: number };
-
-function githubClient(source: { token: string; url: string }) {
-  return {
-    get: (path: string, params?: Record<string, string | number | undefined>) =>
-      githubRequest(source, path, params),
-  };
+class FailedRead {
+  readonly error: unknown;
+  constructor(error: unknown) {
+    this.error = error;
+  }
 }
-
-// One GET per read, the adapter's credential in the header (Bearer).
-// The error names the route and the status — never the url's tail
-// beyond the route and never the token; server-controlled text is kept
-// out of the error the way the other clients keep it. A rate-limited
-// answer marks its error with the api's own reset moment so the source
-// can hold its reads without parsing the status.
-const githubRequest = async (
-  source: { token: string; url: string },
-  path: string,
-  params?: Record<string, string | number | undefined>,
-): Promise<{ status: number; headers: Headers; body: unknown }> => {
-  const query = new URLSearchParams();
-  for (const [key, value] of Object.entries(params ?? {})) {
-    if (value !== undefined) query.set(key, String(value));
-  }
-  const qs = query.toString();
-  let response: Response;
-  try {
-    response = await fetch(`${source.url}${path}${qs ? `?${qs}` : ""}`, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${source.token}`,
-      },
-      signal: AbortSignal.timeout(GH_API_TIMEOUT_MS),
-    });
-  } catch (error) {
-    throw new Error(`GET ${path} → ${(error as Error)?.message ?? error}`);
-  }
-  const text = await response.text().catch(() => "");
-  if (!response.ok) {
-    throw await githubRefusal(path, response);
-  }
-  try {
-    return {
-      status: response.status,
-      headers: response.headers,
-      body: JSON.parse(text),
-    };
-  } catch {
-    throw new Error(`GET ${path} → an unparseable JSON answer`);
-  }
-};
-
-// The refusal's error, marked with the rate-limit reset moment when the
-// api names one (an absent header parses as NaN, not 0 — Number(null)
-// is 0 and 0 is finite, so the flat-minute fallback below would never
-// fire and a proxy stripping the header while forwarding remaining: 0
-// would leave no backoff at all).
-const githubRefusal = async (
-  path: string,
-  response: Response,
-): Promise<GitHubError> => {
-  const error = new Error(
-    `GET ${path} → HTTP ${response.status}`,
-  ) as GitHubError;
-  if (response.status === 403 || response.status === 429) {
-    const remaining = response.headers.get("x-ratelimit-remaining");
-    const resetHeader = response.headers.get("x-ratelimit-reset");
-    const reset = resetHeader === null ? NaN : Number(resetHeader);
-    if (remaining === "0" && Number.isFinite(reset)) {
-      error.rateLimitUntil = reset * 1000;
-    } else if (remaining === "0") {
-      error.rateLimitUntil = Date.now() + GH_RATE_LIMIT_FALLBACK_MS;
-    }
-  }
-  return error;
-};
 
 // The config read, as the forge's readConfigOf: thrown messages are the
 // ready reasons, named once. A watcher block without a github block
@@ -282,62 +261,10 @@ const readConfigOf = (
   return { token: rawToken.trim(), url };
 };
 
-// The reads, one per surface, built over the client. Each throws named
-// on a failure — the route and the status, never the credential — and
-// the reviews read walks to the Link header's tail page.
-export type GitHubReads = {
-  record: (
-    owner: string,
-    repo: string,
-    number: number,
-    pr: boolean,
-  ) => Promise<unknown>;
-  reviews: (owner: string, repo: string, number: number) => Promise<unknown>;
-  comments: (owner: string, repo: string, number: number) => Promise<unknown>;
-};
-
-const readsOf = (config: { token: string; url: string }): GitHubReads => {
-  const client = githubClient(config);
-
-  const record = async (
-    owner: string,
-    repo: string,
-    number: number,
-    pr: boolean,
-  ) => {
-    const answer = await client.get(
-      pr
-        ? `/repos/${owner}/${repo}/pulls/${number}`
-        : `/repos/${owner}/${repo}/issues/${number}`,
-    );
-    return answer.body;
-  };
-
-  const reviews = async (owner: string, repo: string, number: number) => {
-    const route = `/repos/${owner}/${repo}/pulls/${number}/reviews`;
-    const first = await client.get(route, { per_page: GH_REVIEWS_PER_READ });
-    const last = lastPageOf(first.headers.get("link"));
-    if (last === null || last <= 1) return first.body;
-    const tail = await client.get(route, {
-      per_page: GH_REVIEWS_PER_READ,
-      page: last,
-    });
-    return tail.body;
-  };
-
-  const comments = async (owner: string, repo: string, number: number) => {
-    const answer = await client.get(
-      `/repos/${owner}/${repo}/issues/${number}/comments`,
-      {
-        per_page: GH_COMMENTS_PER_READ,
-        sort: "created",
-        direction: "desc",
-      },
-    );
-    return answer.body;
-  };
-
-  return { record, reviews, comments };
+const refUsable = (watch: AdoptedWatch): boolean => {
+  if (watch.kind === GH_KIND_BRANCH) return watch.ref.length > 0;
+  const number = Number(watch.ref);
+  return Number.isInteger(number) && number > 0;
 };
 
 // The GitHub source: the contract's class shape over the module's pure
@@ -399,21 +326,23 @@ export class GitHubSource extends WatchSource {
 
   // The per-pass read memo: one read per surface key, shared by every
   // consumer in the pass — a github-pr watch and a github-issue watch on
-  // the same number share the comments read. Null marks a read that
-  // already failed this pass; the failure rethrows so the kernel says
-  // the watch poll failed.
+  // the same number share the comments read. A read that failed this
+  // pass rethrows to every consumer, not only the first, so a later one
+  // never mistakes the failure for an honest null answer (the branch
+  // path reads null as a deleted branch).
   private async throughMemo(
     memo: Map<string, unknown>,
     key: string,
     read: () => Promise<unknown>,
   ): Promise<unknown> {
     let held = memo.get(key);
+    if (held instanceof FailedRead) throw held.error;
     if (held === undefined) {
       try {
         held = await read();
         memo.set(key, held);
       } catch (error) {
-        memo.set(key, null);
+        memo.set(key, new FailedRead(error));
         const until = this.limitNoteOf(error);
         if (until !== null) this.noteRateLimit(until);
         throw error;
@@ -447,11 +376,15 @@ export class GitHubSource extends WatchSource {
   }
 
   kinds(): readonly string[] {
-    return [GH_KIND_PR, GH_KIND_ISSUE];
+    return [GH_KIND_PR, GH_KIND_ISSUE, GH_KIND_BRANCH];
   }
 
+  // A branch claims in its own group: a branch named "12" and pull
+  // request #12 are different watches.
   claimGroupOf(kind: string): string | null {
-    return kind === GH_KIND_PR ? "github-pull" : null;
+    if (kind === GH_KIND_PR) return "github-pull";
+    if (kind === GH_KIND_BRANCH) return "github-branch";
+    return null;
   }
 
   normalize(req: RegisterRequest): WatchRowSeed {
@@ -463,7 +396,11 @@ export class GitHubSource extends WatchSource {
       );
     }
     const ref = String(req.ref || "").trim();
-    if (!/^\d+$/.test(ref)) {
+    if (kind === GH_KIND_BRANCH) {
+      if (!ref || ref.length > 200) {
+        throw new Error("watcher_register: ref must be a branch name");
+      }
+    } else if (!/^\d+$/.test(ref)) {
       throw new Error(
         `watcher_register: ref must be the numeric ${kind === GH_KIND_PR ? "pull request" : "issue"} number (got ${JSON.stringify(req.ref)})`,
       );
@@ -529,9 +466,10 @@ export class GitHubSource extends WatchSource {
     pass: PassContext,
   ): Promise<WatchEvent[] | null> {
     const [owner, repo] = watch.repo.split("/");
+    const branch = watch.kind === GH_KIND_BRANCH;
     const number = Number(watch.ref);
     const pr = watch.kind === GH_KIND_PR;
-    if (!owner || !repo || !Number.isInteger(number) || number <= 0) {
+    if (!owner || !repo || !refUsable(watch)) {
       this.debug("watch.ref.unusable", { id: watch.id, kind: watch.kind });
       return null;
     }
@@ -545,6 +483,8 @@ export class GitHubSource extends WatchSource {
       });
       return null;
     }
+
+    if (branch) return this.pollBranch(watch, cursor, pass, owner, repo);
 
     const recordKey = `github record ${pr ? "pulls" : "issues"} ${watch.repo}#${number}`;
     const record = parseRecord(
@@ -652,7 +592,144 @@ export class GitHubSource extends WatchSource {
     ];
     const change = this.changeEvent(record, cursor, reviewRows, commentRows);
     if (change) events.push(change);
+    if (pr) {
+      events.push(
+        ...(await this.prCiEvents(watch, cursor, pass, record, owner, repo)),
+      );
+    }
     return events;
+  }
+
+  // The pull request's head CI, read only while the head's verdict is
+  // unspent. A CI read that fails costs this pass its CI wake alone: the
+  // review, comment, and change wakes the pass already holds still go.
+  private async prCiEvents(
+    watch: AdoptedWatch,
+    cursor: WatchCursor,
+    pass: PassContext,
+    record: ParsedRecord,
+    owner: string,
+    repo: string,
+  ): Promise<WatchEvent[]> {
+    if (!record.headSha) {
+      this.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+      return [];
+    }
+    try {
+      return await this.ciEvents(
+        watch,
+        cursor,
+        pass,
+        record.headSha,
+        owner,
+        repo,
+      );
+    } catch (error) {
+      this.debug("head.ci.unread", { id: watch.id, error: String(error) });
+      return [];
+    }
+  }
+
+  // The branch watch's pass: the head resolves fresh each pass, so a
+  // later push presents a new head and a fresh verdict to wait on. A
+  // deleted branch skips the pass and leaves the watch in place.
+  private async pollBranch(
+    watch: AdoptedWatch,
+    cursor: WatchCursor,
+    pass: PassContext,
+    owner: string,
+    repo: string,
+  ): Promise<WatchEvent[] | null> {
+    const sha = parseBranchHead(
+      await this.throughMemo(
+        pass.memo,
+        `github branch ${watch.repo}:${watch.ref}`,
+        () => this.githubReads.branch(owner, repo, watch.ref),
+      ),
+    );
+    if (!sha) {
+      this.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+      return null;
+    }
+    return this.ciEvents(watch, cursor, pass, sha, owner, repo);
+  }
+
+  // The head's verdict, once per sha: nothing while the head has no CI
+  // or any of it is still running, and nothing once the sha's marker is
+  // spent — the reads stop there too.
+  private async ciEvents(
+    watch: AdoptedWatch,
+    cursor: WatchCursor,
+    pass: PassContext,
+    sha: string,
+    owner: string,
+    repo: string,
+  ): Promise<WatchEvent[]> {
+    if (this.isSpent(cursor, `ci@${sha}`)) return [];
+    const checks = parseCheckRunPage(
+      await this.throughMemo(
+        pass.memo,
+        `github check-runs ${watch.repo}@${sha}`,
+        () => this.githubReads.checkRuns(owner, repo, sha),
+      ),
+    );
+    const status = parseCombinedStatus(
+      await this.throughMemo(
+        pass.memo,
+        `github status ${watch.repo}@${sha}`,
+        () => this.githubReads.combinedStatus(owner, repo, sha),
+      ),
+    );
+    const suites = parseCheckSuitePage(
+      await this.throughMemo(
+        pass.memo,
+        `github check-suites ${watch.repo}@${sha}`,
+        () => this.githubReads.checkSuites(owner, repo, sha),
+      ),
+    );
+    if (!checks || !status || !suites) {
+      this.debug("head.ci.unparsed", { id: watch.id, sha });
+      return [];
+    }
+    const verdict = ciVerdictOf(checks, status, suites);
+    if (verdict.state === "incomplete") {
+      const reads = {
+        "check-runs": checks,
+        "check-suites": suites,
+        statuses: status,
+      };
+      this.noteIncomplete(watch, sha, verdict.surface, reads[verdict.surface]);
+      return [];
+    }
+    if (verdict.state !== "done") {
+      this.debug(`head.ci.${verdict.state}`, { id: watch.id, sha });
+      return [];
+    }
+    return [ciEventOf(sha, verdict)];
+  }
+
+  // A short read says why, so an operator can tell a head past the page
+  // cap, which never reaches a verdict, from a list that returned fewer
+  // rows than its own total (most likely the list changed between pages,
+  // and a later pass may read it whole) and from a row the parser dropped.
+  private noteIncomplete(
+    watch: AdoptedWatch,
+    sha: string,
+    surface: string,
+    read: { total: number; served: number },
+  ): void {
+    const { total, served } = read;
+    this.debug("head.ci.incomplete", {
+      id: watch.id,
+      sha,
+      surface,
+      reason:
+        total > GH_LIST_CAP
+          ? `the api's total of ${total} passes the ${GH_LIST_CAP}-row page cap`
+          : served < total
+            ? `the page walk returned ${served} rows of the api's total of ${total}`
+            : "a row the parser could not read",
+    });
   }
 
   // The reviews and comments neither marker spent.
@@ -707,12 +784,15 @@ export class GitHubSource extends WatchSource {
     if (event.type === "review") return reviewMail(watch, event);
     if (event.type === "comment") return commentMail(watch, event);
     if (event.type === "change") return changeMail(watch, event);
+    if (event.type === "ci") return ciMail(watch, event);
     return closedMail(watch, event);
   }
 
   // The delivery discipline's debug ops, source-named: review.* for a
   // review wake, comment.* for a comment, change.* for the record's
-  // change, lifecycle.* for the terminal close.
+  // change, ci.* for a head's CI verdict, lifecycle.* for the terminal
+  // close. The poll's own notes on a head's CI read are head.ci.*, so
+  // a filter on ci. sees only delivery.
   debugOp(
     checkpoint: DeliverCheckpoint,
     watch: AdoptedWatch,
@@ -732,7 +812,9 @@ export class GitHubSource extends WatchSource {
         ? { id: watch.id, review: event.id }
         : event.type === "comment"
           ? { id: watch.id, comment: event.id }
-          : { id: watch.id, change: event.id };
+          : event.type === "ci"
+            ? { id: watch.id, ci: event.id }
+            : { id: watch.id, change: event.id };
     return { op: `${event.type}.${checkpoint}`, attrs };
   }
 }

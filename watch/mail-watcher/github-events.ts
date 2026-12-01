@@ -1,11 +1,12 @@
 // The GitHub wakes' events and mails: the poll's reads laid into the
 // kernel's privacy contract (id, ref, url, status, measure — no
 // free-text field; the event id is the delivered marker's key), and the
-// four mail builders the verdicts render — byte for byte today's mails.
+// mail builders the verdicts render.
 
 import { mailEnvelope } from "../../coordinate/director/director.ts";
 import type { AdoptedWatch, WatchEvent } from "./kernel.ts";
 import type {
+  CiVerdict,
   ParsedComment,
   ParsedRecord,
   ParsedReview,
@@ -81,6 +82,42 @@ export const closedEventOf = (record: ParsedRecord): WatchEvent => {
   };
 };
 
+// The head's CI verdict: one per head sha, the sha in the marker key, so
+// a pushed new head arms a fresh verdict and the old head's never
+// re-wakes. The failing checks ride as refs — the names CI reports them
+// under, never their output.
+export const ciEventOf = (
+  sha: string,
+  verdict: Extract<CiVerdict, { state: "done" }>,
+): WatchEvent => ({
+  id: `ci@${sha}`,
+  type: "ci",
+  fields: [
+    { kind: "id", name: "ci", value: sha },
+    { kind: "ref", name: "sha", value: sha },
+    { kind: "status", name: "verdict", value: verdict.verdict },
+    { kind: "measure", name: "check-runs", value: String(verdict.checks) },
+    { kind: "measure", name: "statuses", value: String(verdict.statuses) },
+    ...verdict.failing.map((name) => ({
+      kind: "ref" as const,
+      name: "failing",
+      value: name,
+    })),
+    ...(verdict.failingMore > 0
+      ? [
+          {
+            kind: "measure" as const,
+            name: "failing-more",
+            value: String(verdict.failingMore),
+          },
+        ]
+      : []),
+    ...(verdict.url
+      ? [{ kind: "url" as const, name: "ci-url", value: verdict.url }]
+      : []),
+  ],
+});
+
 // The verdicts, carried by the event's fields laid back out under the
 // mail builders' own names. A field the event does not carry reads as
 // undefined — the same absence the REST row's optional fields had.
@@ -90,8 +127,13 @@ export const eventValue = (
 ): string | undefined =>
   event.fields.find((field) => field.name === name)?.value;
 
+const watchTarget = (watch: AdoptedWatch) =>
+  watch.kind === "github-branch"
+    ? `${watch.repo} branch ${watch.ref}`
+    : `${watch.repo}#${watch.ref}`;
+
 const watchHead = (watch: AdoptedWatch) =>
-  `watch ${watch.id} — ${watch.kind} ${watch.repo}#${watch.ref}${watch.note ? ` — ${watch.note}` : ""}`;
+  `watch ${watch.id} — ${watch.kind} ${watchTarget(watch)}${watch.note ? ` — ${watch.note}` : ""}`;
 
 const surface = (kind: string) => (kind === "github-pr" ? "PR" : "issue");
 
@@ -134,6 +176,28 @@ export const changeMail = (watch: AdoptedWatch, event: WatchEvent): string => {
     lines.push(`updated at ${eventValue(event, "updated-at")}`);
   if (eventValue(event, "pr-url"))
     lines.push(`url ${eventValue(event, "pr-url")}`);
+  return mailEnvelope(lines);
+};
+
+export const ciMail = (watch: AdoptedWatch, event: WatchEvent): string => {
+  const failing = event.fields
+    .filter((field) => field.name === "failing")
+    .map((field) => field.value);
+  const more = eventValue(event, "failing-more");
+  const lines = [
+    "GitHub mail — CI verdict",
+    watchHead(watch),
+    "",
+    `${watchTarget(watch)} — CI ${eventValue(event, "verdict")} on ${eventValue(event, "sha")}`,
+    `check runs ${eventValue(event, "check-runs")}, statuses ${eventValue(event, "statuses")}`,
+  ];
+  if (failing.length > 0) {
+    lines.push(
+      `failing: ${failing.join(", ")}${more ? ` (and ${more} more)` : ""}`,
+    );
+  }
+  if (eventValue(event, "ci-url"))
+    lines.push(`url ${eventValue(event, "ci-url")}`);
   return mailEnvelope(lines);
 };
 
