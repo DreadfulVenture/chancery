@@ -8,7 +8,9 @@ next review. The bot never merges, never labels, and never publishes anything be
 A review is the reviewer session's own work: the pipeline dispatches one prompt with the pull request's material, and
 the session runs its shipped skill flow — `review-pr` for the two passes over the diff, `humanizer` for the prose — and
 posts the review itself with the forge tools the deployment passes it. The pipeline records what the session reports:
-the reply's final line is the run's outcome for the journal, the runs table, and the notifications.
+the reply's final line is the run's outcome for the journal, the runs table, and the notifications. A requested review
+ends in a review or in a message: when a failed run's head moved mid-flight, one failure comment tells the requester why
+nothing landed and how to re-request (see `docs/deployment.md`, "The head-move notice").
 
 ## Architecture
 

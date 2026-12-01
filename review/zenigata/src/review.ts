@@ -37,6 +37,7 @@ import {
   type ReviewRecord,
 } from "./journal.js";
 import { outputHead } from "./review/validate.js";
+import { deliverHeadMoveNotice } from "./review/notice.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -704,30 +705,48 @@ export async function runReview(
       settleRunFailure(ctx, event, error, frame.currentStage(), state),
     );
 
-    const record = reviewRecord(
-      event,
-      state,
-      frame.startedAt,
-      ctx.config.retentionWindowSeconds > 0,
-      ctx.clock.now(),
-    );
-    // The retry policy's run counter must see this run whether it settled
-    // in this process or after a restart: the live index counts it here,
-    // and loadIndex counts it from the journal at the next boot.
-    recordSettledRun(ctx, event, state.outcome);
-    await settleLedger(ctx, record, state);
-    return {
-      outcome: state.outcome,
-      verdict: state.verdict,
-      inlineComments: state.inlineComments,
-      headSha: state.headSha,
-      phases: state.phases,
-      failure: state.failure,
-    };
+    return await settleRun(ctx, event, state, frame.startedAt);
   } finally {
     frame.clearTimer();
     await settleCleanup(ctx, event, state);
   }
+}
+
+// The settle tail: the run's record, the ledger, and the head-move
+// notice (DV-371) that delivers the requester's why once the outcome is
+// on record.
+async function settleRun(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  state: RunState,
+  startedAt: number,
+): Promise<RunSummary> {
+  const record = reviewRecord(
+    event,
+    state,
+    startedAt,
+    ctx.config.retentionWindowSeconds > 0,
+    ctx.clock.now(),
+  );
+  // The retry policy's run counter must see this run whether it settled
+  // in this process or after a restart: the live index counts it here,
+  // and loadIndex counts it from the journal at the next boot.
+  recordSettledRun(ctx, event, state.outcome);
+  await settleLedger(ctx, record, state);
+  // A failed run whose head moved owes the requester a delivered why
+  // (DV-371): the record above is the run's record, and the notice is
+  // best-effort delivery that can never fail the settled outcome.
+  if (state.outcome === "failed" && state.headSha !== undefined) {
+    await deliverHeadMoveNotice(ctx, event, state.headSha);
+  }
+  return {
+    outcome: state.outcome,
+    verdict: state.verdict,
+    inlineComments: state.inlineComments,
+    headSha: state.headSha,
+    phases: state.phases,
+    failure: state.failure,
+  };
 }
 
 // The stage tracker: one phase's duration rides the histogram at the

@@ -126,9 +126,12 @@ resolves against it in a normal two-turn thread instead of taking the no-record 
 
 Post a failure comment. Request body: `{repo, pr, inReplyTo?, body}`. `inReplyTo` is optional; when present the failure
 comment lands in that thread. A failure comment carries no verdict and never carries labels. A 2xx response means it
-posted. The review pipeline posts nothing on failure — the bot's journal is its failure surface and only a completed
-review reaches the pull request. The endpoint remains part of the adapter contract; the in-tree double implements it and
-the ForgeDouble records the calls.
+posted. The review pipeline posts nothing on failure, with one exception: when a failed run's pull request head moved
+between the run's intake and its settle and the forge holds no review of the bot's at the recorded head, the head-move
+notice posts through this endpoint so the requester learns why nothing landed and how to re-request (see
+`docs/deployment.md`). Otherwise the bot's journal is its failure surface and only a completed review reaches the pull
+request. The endpoint remains part of the adapter contract; the in-tree double implements it and the ForgeDouble records
+the calls.
 
 ## What a client abort means
 

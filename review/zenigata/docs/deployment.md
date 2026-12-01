@@ -403,6 +403,21 @@ delivered to the bot's intake. That silence is accepted deliberately (PRJ-493 re
 dead-command reply surface, and the bot posts no instruction teaching the old command's fate. Reviews still fire on a
 forge review re-request — the trigger surface the intake serves — and that is the answer humans eventually read.
 
+## The head-move notice
+
+A review that aborts because the head moved mid-flight is money spent correctly — a paid review of a branch that moved
+under the reviewer is a review of a dead head — but the strand it leaves (a review request that ends in journal silence)
+is not. So a failed run compares its recorded head with the PR's current head at settle (one bounded adapter read), and
+a genuinely moved head posts one failure comment: the requester is mentioned by name, both heads are carried, and the
+body states the re-fire path — the one re-fire wording the reply texts and this notice share. The claim is gated on what
+actually landed: when the forge already holds the bot's review at the recorded head (bookkeeping can settle a run failed
+after the session's post succeeded), the notice skips — the review was delivered, and a "posted nothing" comment would
+sit under the review it denies. The notice fires only for failed runs that recorded a head; a posted run never takes one
+(its review landed — a head move afterwards is a further push, and pushes do not notify), and a skipped run never takes
+one (nothing ran, nothing was spent). It is free to deliver — no review run, no session — and the reads and the post are
+bounded at 30 seconds; a failure of any of them logs and leaves the run journal-only, exactly as before. A requested
+review ends in a review or in a message.
+
 ## The adapter's expected-head duty
 
 The adapter MUST refuse `POST /review` when the pull request's head no longer matches the payload's `expectedHeadSha`.

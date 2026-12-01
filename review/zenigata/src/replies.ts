@@ -62,15 +62,23 @@ const replyOutputSchema = z.object({
 });
 
 /**
+ * The re-fire sentences every post path states when it names the trigger
+ * surface: exactly the shipped set — a forge review re-request runs the
+ * review, PR comments trigger nothing, each forge delivery runs at most
+ * once under the current retry policy. The reply texts and the head-move
+ * notice import this one wording.
+ */
+export const REFIRE_SENTENCES =
+  "Reviews fire on a forge review re-request. PR comments trigger nothing. Each forge delivery runs at most once.";
+
+/**
  * Posted in the thread when the reply points at a comment the bot has no
- * record of. The trigger sentence names the shipped re-fire set exactly:
- * a forge review re-request runs the review — each forge delivery runs at
- * most once under the current retry policy.
+ * record of.
  */
 const NO_RECORD_REPLY = [
   "I have no record of the comment this reply points at; it may predate my records.",
   "",
-  "Reviews fire on a forge review re-request. PR comments trigger nothing. Each forge delivery runs at most once.",
+  REFIRE_SENTENCES,
 ].join("\n");
 
 /** Posted in the thread when the answer run itself fails. */

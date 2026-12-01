@@ -1,6 +1,10 @@
 // The review family's scenarios, split from the flow suite (PRJ-582).
 
-import { makeReviewRequested } from "../src/adapters/forge-double.js";
+import {
+  ForgeDouble,
+  makeReviewRequested,
+} from "../src/adapters/forge-double.js";
+import type { ForgeAdapter } from "../src/contracts/forge.js";
 import {
   addReviewWorktree,
   canonicalCloneDir,
@@ -13,6 +17,7 @@ import {
   happyScript,
   PR,
   REPO,
+  SEEDED_POSTED_BODY,
   expectGone,
   intakeUrl,
   postReviewEvent,
@@ -475,5 +480,179 @@ describe("review flow", () => {
     expect(defaulted.sessions.prompts[0]?.text).toContain(
       "# The inspector's report",
     );
+  });
+
+  it("delivers the head-move notice when a failed run's head moved mid-flight", async () => {
+    const movedSha = "b".repeat(40);
+    // The intake read returns the seeded shape; every later read — the
+    // settle-time comparison — sees the moved head.
+    const h = await harness({
+      script: [FAILED_REPLY],
+      wrapForge: (inner: ForgeDouble): ForgeAdapter => ({
+        getPullRequest: async (repo, pr, opts) => {
+          const shape = await inner.getPullRequest(repo, pr, opts);
+          inner.setHead(repo, pr, movedSha);
+          return shape;
+        },
+        getPostedReview: (repo, pr, headSha, opts) =>
+          inner.getPostedReview(repo, pr, headSha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: (input) => inner.postFailureComment(input),
+      }),
+    });
+
+    await postReviewEvent(h);
+
+    expect(h.forge.postedFailures).toHaveLength(1);
+    const notice = h.forge.postedFailures[0];
+    expect(notice.body).toContain("@example-user");
+    expect(notice.body).toContain(h.fixture.headSha);
+    expect(notice.body).toContain(movedSha);
+    expect(notice.body).toContain("forge review re-request");
+    expect(notice.body).toContain("runs at most once");
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+  });
+
+  it("posts nothing when a failed run's head did not move", async () => {
+    const h = await harness({ script: [FAILED_REPLY] });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    expect(h.forge.postedFailures).toHaveLength(0);
+  });
+
+  it("skips the notice when the forge holds the bot's review at the recorded head", async () => {
+    const movedSha = "b".repeat(40);
+    const h = await harness({
+      script: [FAILED_REPLY],
+      wrapForge: (inner: ForgeDouble): ForgeAdapter => ({
+        getPullRequest: async (repo, pr, opts) => {
+          const shape = await inner.getPullRequest(repo, pr, opts);
+          inner.setHead(repo, pr, movedSha);
+          return shape;
+        },
+        getPostedReview: (repo, pr, headSha, opts) =>
+          inner.getPostedReview(repo, pr, headSha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: (input) => inner.postFailureComment(input),
+      }),
+    });
+    // The session's post succeeded though the record went on to settle
+    // failed (a bookkeeping refusal, or the deadline race lost to a late
+    // bookkeeping): the forged review sits at the recorded head, and the
+    // head moved afterwards.
+    await h.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: h.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: SEEDED_POSTED_BODY,
+      comments: [],
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    expect(h.forge.postedFailures).toHaveLength(0);
+  });
+
+  it("never takes the notice on a posted run, whatever the head did after", async () => {
+    const movedSha = "b".repeat(40);
+    const h = await harness({
+      script: happyScript(),
+      wrapForge: (inner: ForgeDouble): ForgeAdapter => ({
+        getPullRequest: async (repo, pr, opts) => {
+          const shape = await inner.getPullRequest(repo, pr, opts);
+          inner.setHead(repo, pr, movedSha);
+          return shape;
+        },
+        getPostedReview: (repo, pr, headSha, opts) =>
+          inner.getPostedReview(repo, pr, headSha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: (input) => inner.postFailureComment(input),
+      }),
+    });
+    // The session's own post, seeded before the event fires: the
+    // bookkeeping lookup finds it under the intake-time head.
+    await h.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: h.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: SEEDED_POSTED_BODY,
+      comments: [],
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "posted" });
+    expect(h.forge.postedFailures).toHaveLength(0);
+  });
+
+  it("settles the run when the notice's post fails", async () => {
+    const movedSha = "b".repeat(40);
+    const h = await harness({
+      script: [FAILED_REPLY],
+      wrapForge: (inner: ForgeDouble): ForgeAdapter => ({
+        getPullRequest: async (repo, pr, opts) => {
+          const shape = await inner.getPullRequest(repo, pr, opts);
+          inner.setHead(repo, pr, movedSha);
+          return shape;
+        },
+        getPostedReview: (repo, pr, headSha, opts) =>
+          inner.getPostedReview(repo, pr, headSha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: async () => {
+          throw new Error("the forge refused the comment");
+        },
+      }),
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    expect(h.forge.postedFailures).toHaveLength(0);
+  });
+
+  it("settles the run when the notice's settle-time read fails", async () => {
+    let reads = 0;
+    const h = await harness({
+      script: [FAILED_REPLY],
+      wrapForge: (inner: ForgeDouble): ForgeAdapter => ({
+        getPullRequest: async (repo, pr, opts) => {
+          reads += 1;
+          if (reads > 1) {
+            throw new Error("the PR read failed");
+          }
+          return inner.getPullRequest(repo, pr, opts);
+        },
+        getPostedReview: (repo, pr, headSha, opts) =>
+          inner.getPostedReview(repo, pr, headSha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: (input) => inner.postFailureComment(input),
+      }),
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    expect(h.forge.postedFailures).toHaveLength(0);
   });
 });
