@@ -20,7 +20,7 @@ import {
   slackClient,
   slackRow,
   slackState,
-  startForgeFake,
+  startForgejoFake,
   startSlack,
   tool,
   tsAt,
@@ -108,7 +108,7 @@ test("readConfig: an absent block is silent, a present one carries token and url
 test("a burst wider than the page wakes what it served and says the tail's loss on its line", async () => {
   const state = slackState();
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -116,7 +116,7 @@ test("a burst wider than the page wakes what it served and says the tail's loss 
   };
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -158,7 +158,7 @@ test("a burst wider than the page wakes what it served and says the tail's loss 
   } finally {
     console.error = original;
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the slack client holds a 429's Retry-After, retries the read, and throws when the retry is refused too", async () => {
@@ -205,10 +205,10 @@ test("a prepare read that never arrives keeps the marker unspent; the message re
   state.messages = [{ ts: tsAt(1), text: "the pre-watch history", user: "U1" }];
   state.users = { U1: "Ada Lovelace" };
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -274,7 +274,7 @@ test("a prepare read that never arrives keeps the marker unspent; the message re
     });
   } finally {
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("an empty message renders no body section and no loss line; null stays the unreadable's answer", async () => {
@@ -282,10 +282,10 @@ test("an empty message renders no body section and no loss line; null stays the 
   state.messages = [{ ts: tsAt(1), text: "the pre-watch history", user: "U1" }];
   state.users = { U1: "Ada Lovelace" };
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -328,7 +328,7 @@ test("an empty message renders no body section and no loss line; null stays the 
     });
   } finally {
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the boundary and the cursor math, composed directly: parseHistoryPage, classifyMessages, floorOf, tsValue", () => {

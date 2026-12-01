@@ -15,7 +15,7 @@ import {
   openReader,
   plain,
   settle,
-  startForge,
+  startForgejo,
   waitFor,
 } from "./projection-suite.ts";
 
@@ -25,12 +25,12 @@ test("a walk that cannot finish keeps the repo's rows and says why", async () =>
     makePr({ index: i + 1, title: `pr ${i + 1}` }),
   );
   state.repos.set("acme/widgets", many);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -55,7 +55,7 @@ test("a walk that cannot finish keeps the repo's rows and says why", async () =>
         line.includes("the open-pr list read failed on page 2"),
       );
       assert.equal(refusals.length, 1, logged.join("\n"));
-      // The walk recovers: the mirror lands the forge's current answer.
+      // The walk recovers: the mirror lands Forgejo's current answer.
       state.listPagesFails = new Set();
       state.repos.set(
         "acme/widgets",
@@ -73,7 +73,7 @@ test("a walk that cannot finish keeps the repo's rows and says why", async () =>
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("two open prs sharing a head keep that head's status rows once, named by the first pr", async () => {
@@ -90,12 +90,12 @@ test("two open prs sharing a head keep that head's status rows once, named by th
     }),
     makePr({ index: 47, headSha: shared }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -124,7 +124,7 @@ test("two open prs sharing a head keep that head's status rows once, named by th
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a reviews page that fills its limit refuses that pr's write", async () => {
@@ -141,12 +141,12 @@ test("a reviews page that fills its limit refuses that pr's write", async () => 
       reviews: [review(1), review(2), review(3)],
     }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -189,7 +189,7 @@ test("a reviews page that fills its limit refuses that pr's write", async () => 
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a status page that fills its limit refuses that sha's write", async () => {
@@ -199,12 +199,12 @@ test("a status page that fills its limit refuses that sha's write", async () => 
   state.repos.set("acme/widgets", [
     makePr({ index: 49, headSha: sha, statuses: [leaf(1), leaf(2)] }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -247,21 +247,21 @@ test("a status page that fills its limit refuses that sha's write", async () => 
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
-test("a pr the list drops but the forge calls open keeps its row with a fresh stamp", async () => {
+test("a pr the list drops but Forgejo calls open keeps its row with a fresh stamp", async () => {
   const state = mcpState();
   state.repos.set("acme/widgets", [
     makePr({ index: 43 }),
     makePr({ index: 44, title: "still open" }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -308,7 +308,7 @@ test("a pr the list drops but the forge calls open keeps its row with a fresh st
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a pr the direct read finds merged closes in the projection with its mergedAt set", async () => {
@@ -317,12 +317,12 @@ test("a pr the direct read finds merged closes in the projection with its merged
     makePr({ index: 43 }),
     makePr({ index: 44, title: "to merge" }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -368,7 +368,7 @@ test("a pr the direct read finds merged closes in the projection with its merged
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a pr the direct read finds gone is removed with its rows", async () => {
@@ -390,12 +390,12 @@ test("a pr the direct read finds gone is removed with its rows", async () => {
       statuses: [{ context: "ci/test", state: "success" }],
     }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -410,7 +410,7 @@ test("a pr the direct read finds gone is removed with its rows", async () => {
         () => reader.rows("select count(*) as n from review_log")[0]?.n === 1,
       );
       // The list stops naming 44 and the direct read 404s: the pr is
-      // gone from the forge, and every row of it leaves.
+      // gone from Forgejo, and every row of it leaves.
       state.repos.set("acme/widgets", [makePr({ index: 43 })]);
       state.records.set(44, { notFound: true });
       await waitFor(
@@ -431,7 +431,7 @@ test("a pr the direct read finds gone is removed with its rows", async () => {
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a repo whose walk refuses keeps its review rows and reads no PR directly", async () => {
@@ -452,12 +452,12 @@ test("a repo whose walk refuses keeps its review rows and reads no PR directly",
       statuses: [{ context: "ci/test", state: "success" }],
     }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -525,6 +525,6 @@ test("a repo whose walk refuses keeps its review rows and reads no PR directly",
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

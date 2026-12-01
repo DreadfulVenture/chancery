@@ -1,7 +1,7 @@
 // The webhook receiver (PRJ-542): the daemon's second HTTP server, and
 // a different trust domain from the loopback route beside it. The route
 // serves the host's own processes; the receiver serves an external
-// forge's deliveries, and everything it accepts rides the signature
+// Forgejo's deliveries, and everything it accepts rides the signature
 // first. The two servers share the daemon process and nothing else —
 // no dependency of this module reaches the route's handlers, and the
 // route's callers can never reach this surface by accident. The HTTP
@@ -9,7 +9,7 @@
 // shape for product servers): routing and the refusal surfaces on the
 // framework, the verification and the ingest on this module.
 //
-// The discipline, on the forge's delivery history the way linear-sync's
+// The discipline, on Forgejo's delivery history the way linear-sync's
 // own receiver shaped it:
 //
 // - Every delivery is verified before it is read: HMAC-SHA256 over the
@@ -17,20 +17,20 @@
 //   X-Forgejo-Signature (an optional `sha256=` prefix tolerated). A
 //   missing, malformed, or wrong signature is 403; a body that does not
 //   parse to a JSON record is 400; a receiver fault is 500 — named
-//   statuses, so the forge's delivery history shows the failure and
+//   statuses, so Forgejo's delivery history shows the failure and
 //   not a blind retry loop.
 // - The secret is fail closed: a receiver with no secret configured
 //   (WATCHER_WEBHOOK_SECRET absent or empty in the daemon's
 //   environment — the secrets file's job, never the rendered settings)
 //   refuses every delivery with 403 rather than serving an unverified
-//   one. The forge keeps seeing the named failure.
+//   one. Forgejo keeps seeing the named failure.
 // - A verified delivery is answered 200 quickly: the body normalizes to
 //   zero or one ingest entry, the push wakes the pass loop, and the
 //   response goes out — the pass's reads and mails never wait inside
 //   the request.
 //
 // The bind defaults to loopback (the adopter-first
-// shape: zero infra change, polling stays the backstop for a forge that
+// shape: zero infra change, polling stays the backstop for a Forgejo instance that
 // cannot reach the host). Making the receiver reachable — an LAN
 // allow-list, a tunnel front — is the deployment's choice, and the hook
 // registration it calls for is a hand step either way: the deployment
@@ -51,7 +51,7 @@ import {
 
 export type { IngestEntry };
 
-// The delivery body's cap: a forge record the receiver refuses before
+// The delivery body's cap: a Forgejo record the receiver refuses before
 // reading is a failed delivery in the history, not a memory event.
 const BODY_LIMIT_BYTES = 1024 * 1024;
 
@@ -119,7 +119,7 @@ export class WebhookReceiver {
       ),
     );
     this.app.onError((error, c) => {
-      // A receiver fault is named, never a stack: the forge's delivery
+      // A receiver fault is named, never a stack: Forgejo's delivery
       // history shows the failure and the daemon's log carries the
       // reason.
       console.error(`[forgejo-watcher] the webhook receiver failed: ${error}`);
@@ -131,7 +131,7 @@ export class WebhookReceiver {
   }
 
   // The fail-closed answer: no secret configured, every delivery
-  // refused with the reason the forge's delivery history will show.
+  // refused with the reason Forgejo's delivery history will show.
   private refused(c: Context<{ Bindings: HttpBindings }>): Response {
     return c.json(
       {
@@ -146,7 +146,7 @@ export class WebhookReceiver {
     c: Context<{ Bindings: HttpBindings }>,
   ): Promise<Response> {
     // Fail closed: no secret in the daemon's environment, no verified
-    // delivery, ever. The 403 keeps the forge's delivery history saying
+    // delivery, ever. The 403 keeps Forgejo's delivery history saying
     // what is wrong instead of silently dropping.
     if (!this.secret) return this.refused(c);
     const raw = Buffer.from(await c.req.arrayBuffer());
@@ -258,7 +258,7 @@ export const startWebhookReceiver = async ({
 // One round reads one hooks list per watched repo; the rounds are
 // throttled, the first one after start gives a fresh deployment a
 // moment to register, and a read that fails says so on its debug line
-// and is silent — a forge outage is not a missing hook.
+// and is silent — a Forgejo outage is not a missing hook.
 export const startHookDiagnosis = ({
   watches,
   hooksOf,
@@ -300,7 +300,7 @@ export const startHookDiagnosis = ({
   };
 };
 
-// One diagnosis round: the watched forge repos' hooks lists, each
+// One diagnosis round: the watched Forgejo repos' hooks lists, each
 // checked against the receiver's url; a repo without an active hook
 // naming the receiver is said on its line — the hand registration the
 // deployment owns.
@@ -335,7 +335,7 @@ const diagnoseRepos = async (
     }
     if (hookNamesReceiver(rows, wanted)) continue;
     console.error(
-      `[forgejo-watcher] webhook hook missing on ${repo}: no active forge hook names this receiver (${wanted}); events arrive only by the polling backstop — register the repo's webhook by hand: url ${wanted}, the secret in WATCHER_WEBHOOK_SECRET, the workflow_run, workflow_job, pull_request, and pull_request_review events`,
+      `[forgejo-watcher] webhook hook missing on ${repo}: no active Forgejo hook names this receiver (${wanted}); events arrive only by the polling backstop — register the repo's webhook by hand: url ${wanted}, the secret in WATCHER_WEBHOOK_SECRET, the workflow_run, workflow_job, pull_request, and pull_request_review events`,
     );
   }
 };

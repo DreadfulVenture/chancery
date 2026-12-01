@@ -17,11 +17,11 @@ import {
   openReader,
   plain,
   settle,
-  startForge,
+  startForgejo,
   waitFor,
 } from "./projection-suite.ts";
 
-test("forge_state serves the board in one call and says what staleness means", async () => {
+test("forgejo_state serves the board in one call and says what staleness means", async () => {
   const state = mcpState();
   const sha = `s43${"3".repeat(36)}`;
   state.repos.set("acme/widgets", [
@@ -39,16 +39,16 @@ test("forge_state serves the board in one call and says what staleness means", a
       statuses: [{ context: "ci/test", state: "success" }],
     }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
-      const stateTool = fixture.tools.get("forge_state")!;
+      const stateTool = fixture.tools.get("forgejo_state")!;
       // Before any pass: an empty board, still a good answer.
       const empty = JSON.parse(
         (await stateTool.execute({}, { sessionID: "ses-1" })).content,
@@ -118,18 +118,18 @@ test("forge_state serves the board in one call and says what staleness means", a
       });
       // The tool's description says the staleness contract plainly.
       assert.ok(stateTool.description.includes("syncedAt"));
-      assert.ok(stateTool.description.includes("live forge read"));
+      assert.ok(stateTool.description.includes("live Forgejo read"));
     } finally {
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("an unopenable projection file costs the sync and the tool, never the watches", async () => {
   const state = mcpState();
   state.repos.set("acme/widgets", [makePr({ index: 43 })]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   try {
     // A directory's path that is already a file: the projection's parent
     // mkdir fails immediately (ENOTDIR), on every host.
@@ -140,7 +140,7 @@ test("an unopenable projection file costs the sync and the tool, never the watch
     writeFileSync(blocker, "");
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(join(blocker, "pr-state.db"), forge.url),
+      fixtureOptions(join(blocker, "pr-state.db"), forgejo.url),
     );
     const logged: string[] = [];
     const original = console.error;
@@ -174,7 +174,7 @@ test("an unopenable projection file costs the sync and the tool, never the watch
       const answer = JSON.parse(
         (
           await fixture.tools
-            .get("forge_state")!
+            .get("forgejo_state")!
             .execute({}, { sessionID: "ses-1" })
         ).content,
       );
@@ -196,7 +196,7 @@ test("an unopenable projection file costs the sync and the tool, never the watch
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a review read that fails leaves its rows; a status read that fails leaves its rows", async () => {
@@ -217,12 +217,12 @@ test("a review read that fails leaves its rows; a status read that fails leaves 
       statuses: [{ context: "ci/test", state: "success" }],
     }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -236,7 +236,7 @@ test("a review read that fails leaves its rows; a status read that fails leaves 
       await waitFor(
         () => reader.rows("select count(*) as n from review_log")[0]?.n === 1,
       );
-      // The forge drops the review and the CI goes red, but both reads
+      // Forgejo drops the review and the CI goes red, but both reads
       // fail this pass: the projection keeps the last truth it read and
       // says why, once per reason.
       state.repos.set("acme/widgets", [
@@ -274,7 +274,7 @@ test("a review read that fails leaves its rows; a status read that fails leaves 
         1,
         logged.join("\n"),
       );
-      // The reads recover: the mirror catches up — the review the forge
+      // The reads recover: the mirror catches up — the review Forgejo
       // no longer carries leaves, and the status turns red.
       state.reviewsFails = new Set();
       state.statusesFails = new Set();
@@ -290,7 +290,7 @@ test("a review read that fails leaves its rows; a status read that fails leaves 
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("open prs sitting past a filled first page survive the sync", async () => {
@@ -302,12 +302,12 @@ test("open prs sitting past a filled first page survive the sync", async () => {
     makePr({ index: i + 1, title: `pr ${i + 1}` }),
   );
   state.repos.set("acme/widgets", many);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -331,6 +331,6 @@ test("open prs sitting past a filled first page survive the sync", async () => {
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

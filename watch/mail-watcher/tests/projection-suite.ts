@@ -163,7 +163,7 @@ export function fakeContext(
   return { ctx, tools, sessions, mails };
 }
 
-// The fake forge: a REST server on loopback answering the routes the
+// The fake Forgejo: a REST server on loopback answering the routes the
 // watcher reads, with the fixtures' paging honored — a page shorter than
 // the limit asked is the tail, an empty page the end.
 export function mcpState(): FakeState {
@@ -179,7 +179,7 @@ export function mcpState(): FakeState {
   };
 }
 
-export async function startForge(state: FakeState) {
+export async function startForgejo(state: FakeState) {
   const server = http.createServer((req, res) => {
     const route = new URL(req.url ?? "/", "http://x");
     const fail = (code: number, text: string) => {
@@ -320,8 +320,8 @@ export async function startForge(state: FakeState) {
 
 export const fixtureOptions = (dbPath: string, url: string) => ({
   watcher: {
-    forgeUrl: url,
-    forgeToken: "fake-token",
+    forgejoUrl: url,
+    forgejoToken: "fake-token",
     pollSeconds: 0.05,
     dbPath,
   },

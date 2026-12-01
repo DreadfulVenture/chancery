@@ -10,7 +10,7 @@ import { routeClient, routeConfig } from "../route-client.ts";
 // The daemon end to end (PRJ-540): the standalone process against
 // loopback fakes only. The three legs:
 //
-// - a fake forge on 127.0.0.1 serving the /api/v1 reads the watcher
+// - a fake Forgejo on 127.0.0.1 serving the /api/v1 reads the watcher
 //   makes (the open-PR list, the pull record, its reviews, the commit
 //   statuses, the branch list), mutable so the test drives state
 //   changes;
@@ -25,8 +25,8 @@ import { routeClient, routeConfig } from "../route-client.ts";
 //   fallback leg this test pins, and the auth header proves the
 //   password rode it).
 //
-// The credential assertions are the point: the forge token exists only
-// on the daemon→forge leg (the fake forge's authorization headers) and
+// The credential assertions are the point: the Forgejo token exists only
+// on the daemon→Forgejo leg (the fake Forgejo's authorization headers) and
 // appears in no session write, no mail, and no route request; the route
 // requests carry no authorization at all.
 
@@ -37,7 +37,7 @@ type Captured = {
   body: string;
 };
 
-const TOKEN = "sekrit-forge-token-9f2";
+const TOKEN = "sekrit-forgejo-token-9f2";
 const HOST_PASSWORD = "sekrit-host-password-4c7";
 
 async function waitFor(
@@ -57,9 +57,9 @@ async function waitFor(
   throw new Error("waitFor: condition never held");
 }
 
-// The fake forge: one repo, one pull request (index 7), its reviews,
+// The fake Forgejo: one repo, one pull request (index 7), its reviews,
 // and the reads the projection walks. setPull/setReviews drive changes.
-async function startForge() {
+async function startForgejo() {
   const pulls: Record<number, Record<string, unknown>> = {
     7: {
       index: 7,
@@ -254,8 +254,8 @@ async function startFakeHost() {
   };
 }
 
-test("the daemon polls the forge, delivers mail through the session API, and keeps every credential off the route", async () => {
-  const forge = await startForge();
+test("the daemon polls Forgejo, delivers mail through the session API, and keeps every credential off the route", async () => {
+  const forgejo = await startForgejo();
   const host = await startFakeHost();
   const stateHome = mkdtempSync(join(tmpdir(), "watcher-daemon-"));
   mkdirSync(join(stateHome, "opencode"), { recursive: true });
@@ -273,7 +273,7 @@ test("the daemon polls the forge, delivers mail through the session API, and kee
   try {
     daemon = await startDaemon({
       watcherBlock: {
-        forgeUrl: forge.url,
+        forgejoUrl: forgejo.url,
         pollSeconds: 0.02,
         dbPath: join(stateHome, "pr-state.db"),
       },
@@ -313,7 +313,7 @@ test("the daemon polls the forge, delivers mail through the session API, and kee
 
     // The pull request closes merged: one terminal mail, then the
     // watch dissolves itself.
-    forge.setPull(7, {
+    forgejo.setPull(7, {
       state: "closed",
       merged: true,
       merged_at: "2026-11-26T10:00:00Z",
@@ -334,13 +334,13 @@ test("the daemon polls the forge, delivers mail through the session API, and kee
 
     // A pr-reviews watch: the review the PR already carries is the
     // spent backlog — no wake — and a new review wakes once.
-    forge.setPull(7, {
+    forgejo.setPull(7, {
       state: "open",
       merged: false,
       merged_at: null,
       closed_at: null,
     });
-    forge.setReviews([
+    forgejo.setReviews([
       {
         id: 1,
         user: { login: "backlog-reviewer" },
@@ -360,7 +360,7 @@ test("the daemon polls the forge, delivers mail through the session API, and kee
       0,
       "the backlog review never wakes",
     );
-    forge.setReviews([
+    forgejo.setReviews([
       {
         id: 1,
         user: { login: "backlog-reviewer" },
@@ -393,14 +393,14 @@ test("the daemon polls the forge, delivers mail through the session API, and kee
       "the delivered marker is on the stamp",
     );
 
-    // forge_state reads the projection behind the route.
+    // forgejo_state reads the projection behind the route.
     const board = (await client.state("acme/widgets")) as { ok: boolean };
     assert.equal(board.ok, true);
 
-    // The credential flow: the forge token appears only on the
-    // daemon→forge leg. No session write, no mail, and no route request
+    // The credential flow: the Forgejo token appears only on the
+    // daemon→Forgejo leg. No session write, no mail, and no route request
     // ever carries it; the route requests carry no authorization at all.
-    for (const call of forge.calls) {
+    for (const call of forgejo.calls) {
       if (call.path.startsWith("/api/v1/")) {
         assert.equal(call.headers.authorization, `token ${TOKEN}`);
       }
@@ -408,14 +408,14 @@ test("the daemon polls the forge, delivers mail through the session API, and kee
     for (const call of host.calls) {
       assert.ok(
         !call.body.includes(TOKEN),
-        "the forge token must never reach the session API",
+        "the Forgejo token must never reach the session API",
       );
       assert.ok(!call.headers.authorization?.includes(TOKEN));
     }
     for (const mail of host.mails) {
       assert.ok(
         !mail.text.includes(TOKEN),
-        "the forge token must never ride a wake",
+        "the Forgejo token must never ride a wake",
       );
     }
     // A register the daemon cannot serve: the error text names the
@@ -429,7 +429,7 @@ test("the daemon polls the forge, delivers mail through the session API, and kee
     );
   } finally {
     await daemon?.stop();
-    await forge.close();
+    await forgejo.close();
     await host.close();
     if (priorStateHome === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = priorStateHome;

@@ -20,7 +20,7 @@ import {
   optionsWith,
   register,
   settle,
-  startForgeFake,
+  startForgejoFake,
   startGithub,
   waitFor,
   withEnv,
@@ -34,10 +34,10 @@ test("a post-registration review wakes its registering session exactly once, wit
   state.reviews = [mkReview(101)];
   state.comments = [mkComment(501)];
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -115,7 +115,7 @@ test("a post-registration review wakes its registering session exactly once, wit
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a new comment wakes once by its own id, and the comment body never rides the mail", async () => {
@@ -123,10 +123,10 @@ test("a new comment wakes once by its own id, and the comment body never rides t
   state.pull = mkPull();
   state.comments = [mkComment(501)];
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -164,7 +164,7 @@ test("a new comment wakes once by its own id, and the comment body never rides t
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a state change with no item wakes once as the record's change, carrying the state and the draft line", async () => {
@@ -173,10 +173,10 @@ test("a state change with no item wakes once as the record's change, carrying th
   state.reviews = [mkReview(101)];
   state.comments = [mkComment(501)];
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -216,17 +216,17 @@ test("a state change with no item wakes once as the record's change, carrying th
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a comment's arrival is the bump's one wake: no change wake beside it, and no second one on the next pass", async () => {
   const state = ghState();
   state.pull = mkPull();
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -265,17 +265,17 @@ test("a comment's arrival is the bump's one wake: no change wake beside it, and 
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a closed pull request ends the watch: one terminal mail, the row dissolves, no forget needed", async () => {
   const state = ghState();
   state.pull = mkPull();
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -313,7 +313,7 @@ test("a closed pull request ends the watch: one terminal mail, the row dissolves
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a watch registered on an already-closed pull request still delivers the close", async () => {
@@ -327,10 +327,10 @@ test("a watch registered on an already-closed pull request still delivers the cl
     updated_at: closedAt,
   });
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -356,17 +356,17 @@ test("a watch registered on an already-closed pull request still delivers the cl
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a github-issue watch follows state changes without ever dissolving", async () => {
   const state = ghState();
   state.issue = mkIssue();
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -416,6 +416,6 @@ test("a github-issue watch follows state changes without ever dissolving", async
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 });

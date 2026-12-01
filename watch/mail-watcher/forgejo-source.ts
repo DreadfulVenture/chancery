@@ -6,7 +6,7 @@
 // discipline, and per-source failure isolation. This module is the
 // Forgejo source: the source logic (the poll reads per watch kind, the
 // zod boundaries, the verdict renders) and the register validation. The
-// REST client (forge-client.ts), the config (config.ts), the family's
+// REST client (forgejo-client.ts), the config (config.ts), the family's
 // tool surface (tools.ts), the projection wiring (projection-sync.ts),
 // and the composition (composer.ts, behind the plugin entry) are their
 // own modules beside this one.
@@ -29,7 +29,7 @@
 // prompt, not a re-run, and no loop exists. The wake is for reviews that
 // arrive after the watch, never the backlog: register spends the reviews
 // page the PR carries at creation (the register path's own baseline
-// read; when the forge cannot answer, the first poll pass spends its
+// read; when Forgejo cannot answer, the first poll pass spends its
 // page instead), and an unsubmitted draft (PENDING) is filtered before
 // any of it. It follows no lifecycle: it reads reviews until
 // watcher_forget. A `run` or `branch` watch ends only
@@ -38,8 +38,8 @@
 // session, the adopted row is dropped, and nothing is delivered nowhere.
 //
 // The REST reads and their shapes (the zod boundary; a shape that drifts
-// parses to null and the pass is skipped — a poll that cannot read the
-// forge never invents a verdict or a row):
+// parses to null and the pass is skipped — a poll that cannot read
+// Forgejo never invents a verdict or a row):
 // - `GET /repos/{owner}/{repo}/pulls?state=open&page&limit` — the
 //   open-PR list the projection walks; the state filter rides the wire
 //   (verified live 2026-11-18: the deployed route's x-total-count
@@ -69,7 +69,7 @@
 //   of `{id, status, head_sha, title, html_url, …}`; and
 //   `GET …/actions/runs/{run_id}` — one run's record.
 // - `GET …/actions/runs/{run_id}/jobs` — the run's full job list (the
-//   forge answers it whole; the verdict caps its read at
+//   Forgejo answers it whole; the verdict caps its read at
 //   JOBS_READ_CAP and says so past it); and
 //   `GET …/jobs/{job_id}/logs?max_bytes` — the failing job's plaintext
 //   log (a JSON `{content}` wrapper accepted), the tail lines the
@@ -200,7 +200,7 @@ const branchSha = async (watch, debug, branchesOf) => {
   // The listing is walked page by page until the branch answers. A page
   // that comes back short ends the walk, so a deleted branch resolves
   // to a clean, unexpired nothing. This is a search, not a sweep: a
-  // page the forge clamped shorter than asked costs a missed branch
+  // page Forgejo clamped shorter than asked costs a missed branch
   // only in the head's next resolution, never a deleted row.
   for (let page = 1; page <= BRANCH_PAGES; page += 1) {
     const data = await branchesOf(owner, repo, page, BRANCH_PAGE_SIZE);
@@ -220,7 +220,7 @@ const branchSha = async (watch, debug, branchesOf) => {
 
 export { parsePullRecord, prLifecycle, REVIEWS_PER_READ };
 
-// The REST reads the source polls with, over the forge client (the
+// The REST reads the source polls with, over the Forgejo client (the
 // composer builds them; the tests dial loopback fakes).
 type ForgejoReads = {
   prRecord: (owner: string, name: string, index: number) => Promise<unknown>;
@@ -331,7 +331,7 @@ export class ForgejoSource extends WatchSource {
   // reviews the pull request already carries are the backlog, spent at
   // creation — the watch wakes on reviews that arrive after it, never
   // on the page it registered against. The baseline read is one read,
-  // through the same client a pass reads with; when the forge cannot
+  // through the same client a pass reads with; when Forgejo cannot
   // answer it (an outage, an answer that does not parse), the kernel
   // stamps the watch baseline-pending, and the first poll pass spends
   // its page instead — the backlog never wakes, whatever the timing.
@@ -466,7 +466,7 @@ export class ForgejoSource extends WatchSource {
     fresh = false,
   ): Promise<{ data: unknown | null; failed?: true; error?: unknown }> {
     // A fresh read skips the memo: the wait arm's close path ranks
-    // against the forge's state at the close read, not a stale page.
+    // against Forgejo's state at the close read, not a stale page.
     let data = fresh ? undefined : pass.memo.get(memoKey);
     if (data === undefined) {
       try {
@@ -536,7 +536,7 @@ export class ForgejoSource extends WatchSource {
     ];
   }
 
-  // A register whose own baseline read could not run (the forge was
+  // A register whose own baseline read could not run (Forgejo was
   // down, the entry unusable) left the baseline to this pass: the
   // page as it stands is the backlog, spent whole, waking nobody.
   private baselineReviews(
@@ -846,7 +846,7 @@ export class ForgejoSource extends WatchSource {
 
   // The verdict's detail reads — the job states and the failing job's
   // log tail — taken BEFORE the stamp write so that nothing but the mail
-  // follows it. The forge answers the run's full job list in one read;
+  // follows it. Forgejo answers the run's full job list in one read;
   // the verdict caps how much of it it takes and says so past the cap.
   // The answer is opaque to the kernel; render lays it into the mail.
   async prepare(watch: AdoptedWatch, event: WatchEvent) {
@@ -911,7 +911,7 @@ export class ForgejoSource extends WatchSource {
       : [];
     if (!failing.length) return null;
     try {
-      // Omitting offset is the forge's tail read; the client tails the
+      // Omitting offset is Forgejo's tail read; the client tails the
       // lines locally besides, so a route that answers the whole log
       // still costs the mail only its tail.
       const text = await this.reads.jobLog(

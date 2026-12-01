@@ -19,7 +19,7 @@
 // sandbox cannot read the operator's home — feeds the daemon its own
 // WATCHER_OPENCODE_URL / WATCHER_OPENCODE_PASSWORD environment instead;
 // the environment wins over the registration file. The password is a
-// host credential, never a forge credential: it stays inside the daemon
+// host credential, never a Forgejo credential: it stays inside the daemon
 // process, rides no route the watcher proxy sees, and never rides an
 // error message or a log line.
 

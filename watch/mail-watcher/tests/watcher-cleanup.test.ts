@@ -7,20 +7,20 @@ import {
   NAMED,
   boot,
   fakeContext,
-  forgeState,
+  forgejoState,
   gated,
   makeRun,
   routeCount,
   settle,
   stampedWatches,
-  startForge,
+  startForgejo,
   tool,
   waitFor,
   withEnv,
 } from "./watcher-suite.ts";
 test("a failing job beyond the read cap keeps its log tail out of the mail, and the cut is said", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -36,7 +36,7 @@ test("a failing job beyond the read cap keeps its log tail out of the mail, and 
     state.jobs.set(18199, jobs);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -61,16 +61,16 @@ test("a failing job beyond the read cap keeps its log tail out of the mail, and 
     });
   } finally {
     console.error = original;
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a missing run answers as a 404; the watch waits and delivers once the run exists", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -92,12 +92,12 @@ test("a missing run answers as a 404; the watch waits and delivers once the run 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
-test("the forge's own error text never carries the token, and the log's route names no credential", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+test("Forgejo's own error text never carries the token, and the log's route names no credential", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -110,7 +110,7 @@ test("the forge's own error text never carries the token, and the log's route na
     state.outage = true;
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -136,16 +136,16 @@ test("the forge's own error text never carries the token, and the log's route na
       failure.includes("GET /repos/acme/widgets/actions/runs/18197"),
       failure,
     );
-    assert.ok(!failure.includes("forge-token"), failure);
+    assert.ok(!failure.includes("forgejo-token"), failure);
     assert.ok(!failure.includes("hunter2"), failure);
   } finally {
     console.error = original;
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("cleanup waits for a poll pass in flight, and a pass that outlasts the wait writes nothing after", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -156,7 +156,7 @@ test("cleanup waits for a poll pass in flight, and a pass that outlasts the wait
     const run = async (openAfterMs: number | null) => {
       const fixture = fakeContext(
         [{ id: "ses-1", metadata: {} }],
-        NAMED(forge.url),
+        NAMED(forgejo.url),
       );
       let writes = 0;
       const update = fixture.ctx.session.update;
@@ -203,19 +203,19 @@ test("cleanup waits for a poll pass in flight, and a pass that outlasts the wait
     assert.equal(slow.end.writes, slow.after.writes + 1);
   } finally {
     console.error = original;
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a stamp write in flight at cleanup still sends its verdict's mail", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.runs.set(18201, makeRun({ id: 18201, status: "failure" }));
     state.jobs.set(18201, [{ id: 140001, name: "test", status: "failure" }]);
     state.logs.set(140001, "the failing line");
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -247,19 +247,19 @@ test("a stamp write in flight at cleanup still sends its verdict's mail", async 
       18201: true,
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a verdict read still in flight at cleanup writes no stamp, leaving it for the next load", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.runs.set(18202, makeRun({ id: 18202, status: "failure" }));
     state.jobs.set(18202, [{ id: 140002, name: "test", status: "failure" }]);
     state.logs.set(140002, "the failing line");
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     const log = gated();
     // The debug line the stopped pass leaves is the signal it finished.
@@ -298,16 +298,16 @@ test("a verdict read still in flight at cleanup writes no stamp, leaving it for 
     const delivered = stampedWatches(fixture, "ses-1")[0].delivered ?? {};
     assert.deepEqual(Object.keys(delivered), []);
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a stamp an old instance writes after a new one adopted keeps the verdict to one mail", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.runs.set(18203, makeRun({ id: 18203, status: "success" }));
     const listRows: SessionRow[] = [{ id: "ses-1", metadata: {} }];
-    const fixture = fakeContext(listRows, NAMED(forge.url));
+    const fixture = fakeContext(listRows, NAMED(forgejo.url));
     const update = fixture.ctx.session.update;
     let writes = 0;
     const logged: string[] = [];
@@ -384,19 +384,19 @@ test("a stamp an old instance writes after a new one adopted keeps the verdict t
       18203: true,
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a stamp write that throws after it was applied still mails the verdict once", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   const original = console.error;
   console.error = () => {};
   try {
     state.runs.set(18204, makeRun({ id: 18204, status: "success" }));
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     const update = fixture.ctx.session.update;
     let writes = 0;
@@ -426,19 +426,19 @@ test("a stamp write that throws after it was applied still mails the verdict onc
     });
   } finally {
     console.error = original;
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a registration dispose that throws still lets cleanup finish its steps", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   const original = console.error;
   const logged: string[] = [];
   console.error = (...args: unknown[]) => {
     logged.push(args.map(String).join(" "));
   };
   try {
-    const fixture = fakeContext([], NAMED(forge.url));
+    const fixture = fakeContext([], NAMED(forgejo.url));
     fixture.ctx.tool.transform = async (fn: any) => {
       fn({ add: () => {} });
       return {
@@ -466,6 +466,6 @@ test("a registration dispose that throws still lets cleanup finish its steps", a
     );
   } finally {
     console.error = original;
-    await forge.close();
+    await forgejo.close();
   }
 });

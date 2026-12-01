@@ -170,7 +170,7 @@ export type ReadyResult<C> =
 export type DeliverCheckpoint = "unstamped" | "already" | "delivered";
 
 // A source adapter. ready() receives the watcher's options block and
-// reads its own namespace within it (the forge source's keys are the
+// reads its own namespace within it (the Forgejo source's keys are the
 // block's own — today's surface; a new source reads config[id]).
 export interface WatchSource {
   readonly id: string;
@@ -180,7 +180,7 @@ export interface WatchSource {
   /**
    * The claim group a kind belongs to, when a second register on the
    * same repo+ref must return the claimed watch instead of a second
-   * owner (the forge source's pr and branch share one group). Null when
+   * owner (the Forgejo source's pr and branch share one group). Null when
    * the kind is never claimed.
    */
   claimGroupOf(kind: string): string | null;
@@ -191,7 +191,7 @@ export interface WatchSource {
   normalize(req: RegisterRequest): WatchRowSeed;
   /**
    * The register-time baseline read, when the kind has one (the
-   * forge source's pr-reviews): the events the source already carries
+   * Forgejo source's pr-reviews): the events the source already carries
    * at register are the spent backlog. Answers the spent ids; null
    * means the read could not run — the row is stamped baseline-pending
    * and the first poll pass spends its page instead. A throw reads the

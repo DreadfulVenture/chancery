@@ -1,6 +1,6 @@
-// The ci_log entity (PRJ-406): one row per commit status the forge
+// The ci_log entity (PRJ-406): one row per commit status Forgejo
 // answered for an open pull request's head sha on a watched repo. The
-// class owns the table's drizzle definition, its DDL, its forge-boundary
+// class owns the table's drizzle definition, its DDL, its Forgejo-boundary
 // zod schema, and its read and write; the composer (projection.js) hands
 // it the shared drizzle handle and owns the per-repo transaction around
 // it.
@@ -13,7 +13,7 @@
 // failed or was refused replaces nothing — the sha's rows stay, as stale
 // as their syncedAt says. The list's silence never deletes: a PR the
 // list did not name retires its head sha's rows only by the sweep's
-// direct word from the forge for that PR (the PR closed or is gone),
+// direct word from Forgejo for that PR (the PR closed or is gone),
 // and only while no open PR still shares the head. The rows' pr
 // identity is the open PR whose head the sha is — the list's first
 // naming it; two PRs sharing a head keep that head's rows once. loggedAt
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS ci_log (
 );
 `;
 
-// The wire shape, validated at the forge boundary before it touches the
+// The wire shape, validated at the Forgejo boundary before it touches the
 // entity. The leaf's state is `status` on the gitea-shaped record and
 // `state` on the combined-status flavor; the answer arrives either as
 // the statuses array itself or wrapped in it. A leaf that fails is left
@@ -123,7 +123,7 @@ export class CiLog {
    * The write: per head sha with a good statuses answer, that sha's rows
    * in, wholesale, and every context the read no longer named out. The
    * list's silence removes nothing: the sweep's verdicts retire a PR's
-   * head sha's rows only by the forge's own word for that PR (a close or
+   * head sha's rows only by Forgejo's own word for that PR (a close or
    * a gone), and only while no open PR shares the head. A null answer is
    * a statuses read that failed, and a page that fills its limit cannot
    * prove the sha's contexts complete: both refuse, and that sha's rows

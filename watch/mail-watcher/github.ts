@@ -1,11 +1,11 @@
 // The GitHub source: the watcher's second source on the kernel contract
-// (kernel.ts), beside the forge
+// (kernel.ts), beside the Forgejo
 // source in forgejo-source.ts and composed in composer.ts. Where the
 // PagerDuty and Linear sources are
 // config-mapped (the operator maps each watched thing to a director
 // session), the GitHub kinds are tool-registered: a register request
 // carries the repo as owner/name and the number, and the watch rides the
-// registering session's stamp like any forge watch. The kernel owns the
+// registering session's stamp like any Forgejo watch. The kernel owns the
 // poll pass, the registry and its adoption walk, the stamp machinery
 // (the sole writer of the `chancery.watches` rows it adopts), the
 // delivery discipline, and per-source failure isolation; this module is
@@ -16,7 +16,7 @@
 // Three kinds:
 //
 // - "github-pr" — one pull request by number. What wakes: a new review
-//   (one wake per review id, the forge pr-reviews shape — every
+//   (one wake per review id, the Forgejo pr-reviews shape — every
 //   reviewer's, the registering session's own included, because a wake
 //   is a prompt, not a re-run), a new comment (one wake per issue-comment
 //   id — a PR's comments are issue comments on GitHub), the record's
@@ -24,7 +24,7 @@
 //   only as the record's updated_at bump), and the head's CI verdict
 //   (below). The close ends the watch: one terminal mail (merged, or
 //   closed unmerged), then the row dissolves and no forget is needed —
-//   the forge pr watch's lifecycle, and a closed pull request runs
+//   the Forgejo pr watch's lifecycle, and a closed pull request runs
 //   nothing new. Reopening a dissolved watch
 //   takes a fresh register.
 //
@@ -33,7 +33,7 @@
 //   are state changes riding the change wake's state field, and the
 //   watch ends only at watcher_forget or when its stamped session dies.
 //
-// - "github-branch" — one branch by name, the forge branch watch's
+// - "github-branch" — one branch by name, the Forgejo branch watch's
 //   GitHub twin for a pushed head with no pull request yet. Its only wake
 //   is the head's CI verdict. The head resolves fresh each pass from the
 //   branch record, so a later push presents a new head; a deleted branch
@@ -61,13 +61,13 @@
 // The run and status reads each page up to one shared cap, and a short
 // read holds the verdict; its head.ci.incomplete note says whether the
 // api's total passed the cap, the walk returned fewer rows than the
-// total, or a row failed to parse. The forge wakes once per Actions run;
-// a GitHub head commonly carries several workflow runs, so the verdict
-// is the head's instead. A pushed new head is a new sha, so it arms a
+// total, or a row failed to parse. The Forgejo source wakes once per
+// Actions run; a GitHub head commonly carries several workflow runs, so
+// the verdict is the head's instead. A pushed new head is a new sha, so it arms a
 // fresh verdict, and the old head's verdict never wakes once the watch
 // has moved on. The trade: a workflow run created after the head's
 // others all completed is outside the verdict already delivered for
-// that sha. Like the forge's run
+// that sha. Like the Forgejo source's run
 // wakes, the verdict takes no register-time baseline: a watch registered
 // on a head whose CI already finished reports that verdict once. A
 // github-pr watch whose CI read fails loses only that pass's CI wake;
@@ -109,7 +109,7 @@
 // wake (the linear window-fallback's own trade), and a straddling edit
 // wakes on its own pass.
 //
-// The reviews read diverges from the forge source's page-1-only shape on
+// The reviews read diverges from the Forgejo source's page-1-only shape on
 // purpose: GitHub's review list is ordered ascending, so page 1 holds
 // the oldest reviews and a page-1-only read would blind the watch to new
 // reviews on any pull request past the page size. The read walks to the
@@ -127,7 +127,7 @@
 // without a read — the pass skips, the markers keep their once, and the
 // first pass after expiry reads normally. No in-pass retries.
 //
-// The privacy contract holds the forge source's line: no free-text field
+// The privacy contract holds the Forgejo source's line: no free-text field
 // exists — no title, no comment body, no review body rides an event or a
 // mail. The event is pointer data and machine status; the woken session
 // fetches content on demand. The CI verdict names its failing checks by
@@ -206,7 +206,7 @@ class FailedRead {
   }
 }
 
-// The config read, as the forge's readConfigOf: thrown messages are the
+// The config read, as the Forgejo source's readConfigOf: thrown messages are the
 // ready reasons, named once. A watcher block without a github block
 // never reaches here (the composer builds nothing) — the thrown line
 // says so for the ready path's honesty.
@@ -290,7 +290,7 @@ export class GitHubSource extends WatchSource {
     super(deps.debug);
   }
 
-  // The config read, as the forge's: thrown messages are the ready
+  // The config read, as the Forgejo source's: thrown messages are the ready
   // reasons, named once (the kernel's own disabled-source line carries
   // them). A watcher block without a github block never reaches here
   // (the composer builds nothing) — the thrown line says so for the
@@ -500,7 +500,7 @@ export class GitHubSource extends WatchSource {
       return this.baselineEvents(watch, cursor, pass, pr, number, record);
     }
     // The close ends a github-pr watch: the record read alone decides it
-    // (the forge pr lifecycle's shape — the close pass reads no items),
+    // (the Forgejo pr lifecycle's shape — the close pass reads no items),
     // one terminal mail, then the row dissolves.
     if (pr && record.state === "closed") {
       return [closedEventOf(record)];

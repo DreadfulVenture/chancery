@@ -15,7 +15,7 @@ import {
   slackRow,
   slackState,
   stampedWatches,
-  startForgeFake,
+  startForgejoFake,
   startSlack,
   tool,
   tsAt,
@@ -30,10 +30,10 @@ test("a message that arrives after the watch wakes its subscriber exactly once, 
   state.messages = [{ ts: tsAt(1), text: "the pre-watch history", user: "U1" }];
   state.users = { U1: "Ada Lovelace" };
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -142,7 +142,7 @@ test("a message that arrives after the watch wakes its subscriber exactly once, 
     });
   } finally {
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a register whose baseline read could not run leaves the backlog to the first pass, spent whole", async () => {
@@ -150,10 +150,10 @@ test("a register whose baseline read could not run leaves the backlog to the fir
   state.outage = true;
   state.messages = [{ ts: tsAt(1), text: "the pre-watch history" }];
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -199,20 +199,20 @@ test("a register whose baseline read could not run leaves the backlog to the fir
     });
   } finally {
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("two sessions subscribed to one channel each wake exactly once per message", async () => {
   const state = slackState();
   state.messages = [{ ts: tsAt(1), text: "the pre-watch history" }];
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([
       { id: "ses-1", metadata: {} },
       { id: "ses-2", metadata: {} },
     ]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -261,16 +261,16 @@ test("two sessions subscribed to one channel each wake exactly once per message"
     });
   } finally {
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("subtype and hidden rows never wake, and a bot message wakes with its username", async () => {
   const state = slackState();
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -313,7 +313,7 @@ test("subtype and hidden rows never wake, and a bot message wakes with its usern
     });
   } finally {
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a sender the directory cannot name rides the raw id, and the directory read is memoized per pass", async () => {
@@ -322,10 +322,10 @@ test("a sender the directory cannot name rides the raw id, and the directory rea
   // user_not_found and the wake falls back to the raw id.
   state.users = { U1: "Ada Lovelace" };
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: SLACK_TOKEN,
       url: slack.url,
     });
@@ -375,7 +375,7 @@ test("a sender the directory cannot name rides the raw id, and the directory rea
     });
   } finally {
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("an api error or an outage keeps its pass, names the method, and leaks no credential", async () => {
@@ -388,7 +388,7 @@ test("an api error or an outage keeps its pass, names the method, and leaks no c
       state.echo = " (upstream hunter2)";
     }
     const slack = await startSlack(state);
-    const forge = await startForgeFake();
+    const forgejo = await startForgejoFake();
     const logged: string[] = [];
     const original = console.error;
     console.error = (...args: unknown[]) => {
@@ -396,7 +396,7 @@ test("an api error or an outage keeps its pass, names the method, and leaks no c
     };
     try {
       const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-      fixture.ctx.options = optionsWith(forge.url, {
+      fixture.ctx.options = optionsWith(forgejo.url, {
         token: SLACK_TOKEN,
         url: slack.url,
       });
@@ -445,14 +445,14 @@ test("an api error or an outage keeps its pass, names the method, and leaks no c
     } finally {
       console.error = original;
       await slack.close();
-      await forge.close();
+      await forgejo.close();
     }
   }
 });
-test("a slack block without a token disables the slack source with its named line; the forge source still stands", async () => {
+test("a slack block without a token disables the slack source with its named line; the Forgejo source still stands", async () => {
   const state = slackState();
   const slack = await startSlack(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -460,7 +460,7 @@ test("a slack block without a token disables the slack source with its named lin
   };
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, { url: slack.url });
+    fixture.ctx.options = optionsWith(forgejo.url, { url: slack.url });
     await withEnv(
       { WATCHER_POLL_SECONDS: "0.05", SLACK_TOKEN: undefined },
       async () => {
@@ -474,7 +474,7 @@ test("a slack block without a token disables the slack source with its named lin
             ),
             logged.join("\n"),
           );
-          // The forge source stands: its tools are registered and a watch
+          // The Forgejo source stands: its tools are registered and a watch
           // registers against them.
           assert.ok(tool(fixture, "watcher_register"));
           const reply = JSON.parse(
@@ -506,6 +506,6 @@ test("a slack block without a token disables the slack source with its named lin
   } finally {
     console.error = original;
     await slack.close();
-    await forge.close();
+    await forgejo.close();
   }
 });

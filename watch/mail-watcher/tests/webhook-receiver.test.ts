@@ -103,7 +103,7 @@ test("a correctly signed delivery is answered 200 and queued; the signature ride
   }
 });
 
-test("a wrong, missing, malformed, or unsecreted signature is 403, said so the forge's delivery history shows it", async () => {
+test("a wrong, missing, malformed, or unsecreted signature is 403, said so Forgejo's delivery history shows it", async () => {
   const { receiver, queued } = await startReceiver();
   try {
     const raw = Buffer.from(deliveryPayload, "utf8");

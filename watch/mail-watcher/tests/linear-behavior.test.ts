@@ -16,7 +16,7 @@ import {
   mkIssue,
   optionsWith,
   settle,
-  startForgeFake,
+  startForgejoFake,
   startLinear,
   waitFor,
   withEnv,
@@ -77,7 +77,7 @@ test("a window wider than the page cap: the served set wakes once, the cursor ho
     }),
   );
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -85,7 +85,7 @@ test("a window wider than the page cap: the served set wakes once, the cursor ho
   };
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -144,7 +144,7 @@ test("a window wider than the page cap: the served set wakes once, the cursor ho
   } finally {
     console.error = original;
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a bump whose comment window is full of fresh comments falls back to the ticket's change wake, spending every fresh id", async () => {
@@ -152,10 +152,10 @@ test("a bump whose comment window is full of fresh comments falls back to the ti
   const issueId = "9f1b2c3d-0000-4000-8000-000000000abc";
   state.issues = [mkIssue({ id: issueId })];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -202,7 +202,7 @@ test("a bump whose comment window is full of fresh comments falls back to the ti
     });
   } finally {
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a stamp write that reports failure after applying owes its mail, and the next pass delivers it once", async () => {
@@ -210,7 +210,7 @@ test("a stamp write that reports failure after applying owes its mail, and the n
   const issueId = "9f1b2c3d-0000-4000-8000-000000000abc";
   state.issues = [mkIssue({ id: issueId })];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
     const realUpdate = fixture.ctx.session.update;
@@ -230,7 +230,7 @@ test("a stamp write that reports failure after applying owes its mail, and the n
       }
       return realUpdate(input);
     };
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -274,14 +274,14 @@ test("a stamp write that reports failure after applying owes its mail, and the n
     });
   } finally {
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a gone wake target is said once, reads nothing, and stamps nothing", async () => {
   const state = lnState();
   state.issues = [mkIssue({ updatedAt: new Date().toISOString() })];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -290,7 +290,7 @@ test("a gone wake target is said once, reads nothing, and stamps nothing", async
   try {
     // No session at all: the wake target is not a live session.
     const fixture = fakeContext([]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-gone" }],
@@ -323,7 +323,7 @@ test("a gone wake target is said once, reads nothing, and stamps nothing", async
   } finally {
     console.error = original;
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a page that claims more without a cursor to walk with keeps its pass and holds its window", async () => {
@@ -339,7 +339,7 @@ test("a page that claims more without a cursor to walk with keeps its pass and h
     }),
   ];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -348,7 +348,7 @@ test("a page that claims more without a cursor to walk with keeps its pass and h
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
     const bootAt = Date.now();
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -390,7 +390,7 @@ test("a page that claims more without a cursor to walk with keeps its pass and h
   } finally {
     console.error = original;
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a node the boundary cannot name holds the window, and the set it did name still wakes", async () => {
@@ -405,7 +405,7 @@ test("a node the boundary cannot name holds the window, and the set it did name 
     }),
   ];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -414,7 +414,7 @@ test("a node the boundary cannot name holds the window, and the set it did name 
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
     const bootAt = Date.now();
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -454,14 +454,14 @@ test("a node the boundary cannot name holds the window, and the set it did name 
   } finally {
     console.error = original;
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a claims row whose cursor does not parse keeps its pass, said once, and heals when the cursor is repaired", async () => {
   const state = lnState();
   state.issues = [mkIssue({})];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -488,7 +488,7 @@ test("a claims row whose cursor does not parse keeps its pass, said once, and he
         },
       },
     ]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -526,14 +526,14 @@ test("a claims row whose cursor does not parse keeps its pass, said once, and he
   } finally {
     console.error = original;
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a claims row without a cursor re-bases to the read moment, said on its line, and the re-base persists", async () => {
   const state = lnState();
   state.issues = [mkIssue({})];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -559,7 +559,7 @@ test("a claims row without a cursor re-bases to the read moment, said on its lin
         },
       },
     ]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -590,7 +590,7 @@ test("a claims row without a cursor re-bases to the read moment, said on its lin
   } finally {
     console.error = original;
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a config url carrying a query or a fragment turns the source off, said on its line", async () => {

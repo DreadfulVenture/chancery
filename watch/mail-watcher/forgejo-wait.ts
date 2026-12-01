@@ -1,12 +1,12 @@
-// The forge family's wait arm (PRJ-403): the source side of
+// The Forgejo family's wait arm (PRJ-403): the source side of
 // watcher_wait_reviews — the batch entry's validation, the arm-time
-// probe, and the armed row's poll helpers, beside the forge source (the
+// probe, and the armed row's poll helpers, beside the Forgejo source (the
 // class delegates; this module holds the pure pieces).
 //
 // The pending signal is the reviews page the pr-reviews poll already
 // reads: an unanswered review request answers as a row with state
 // REQUEST_REVIEW, carrying the requested reviewer in its user field
-// (verified against the forge's review conversion, 2026-11-28). The
+// (verified against Forgejo's review conversion, 2026-11-28). The
 // probe classifies by ids, never row order: pending iff a request
 // marker's id is greater than every verdict id on the page — the
 // ticket's "a REQUEST_REVIEW marker with no verdict after it". Pending
@@ -78,7 +78,7 @@ export const normalizeWaitRequest = (entry: {
   return { kind: WAIT_REVIEW_KIND, repo, ref, note: null };
 };
 
-// The probe's reads — the narrow slice of the forge client's reads the
+// The probe's reads — the narrow slice of the Forgejo client's reads the
 // arm takes: one reviews page (and the class's close read takes the
 // pull record on its own pass).
 type WaitReads = {
@@ -128,7 +128,7 @@ const classifyReviews = (
 };
 
 // The arm-time read: one reviews page, one live read per entry. A read
-// the forge will not answer — an outage, an answer the parser cannot
+// Forgejo will not answer — an outage, an answer the parser cannot
 // name — throws for the per-PR error entry, so nothing arms blind.
 export const waitProbeOf = async (
   reads: WaitReads,
@@ -192,7 +192,7 @@ export const waitWakeOf = (
 
 // The pieces the class hands its wait pass: its reviews machinery (the
 // page read and the webhook drain), its record read, and its debug —
-// the members the forge source makes public for this hand-over.
+// the members the Forgejo source makes public for this hand-over.
 type WaitPollHost = {
   pollReviews(
     watch: AdoptedWatch,
@@ -215,9 +215,9 @@ type WaitPollHost = {
 // wait with its one lifecycle mail through the same terminal machinery.
 // The pass's two reads are not one snapshot: the close read can answer
 // state the reviews page predates (the approval that caused the merge
-// lands on the forge between them). A stale page wakes nobody, so
+// lands on Forgejo between them). A stale page wakes nobody, so
 // before the close dissolves the row the reviews page is re-read fresh,
-// past this pass's memo — a verdict the forge already carries outranks
+// past this pass's memo — a verdict Forgejo already carries outranks
 // the close that would lose it. The ingested review deliveries (PRJ-542)
 // ride the reused reviews machinery, so a webhook-delivered verdict
 // wakes without the poll gap.

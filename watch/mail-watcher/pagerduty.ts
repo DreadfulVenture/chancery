@@ -2,7 +2,7 @@
 // operator maps each watched PagerDuty service to a director session in
 // the watcher's config — no on-call derivation, no session registering
 // the watch. The poll pass reads PagerDuty's REST API with the
-// discipline the forge reads carry (plain HTTP with the token header,
+// discipline the Forgejo reads carry (plain HTTP with the token header,
 // every response through zod at the boundary, paging walked to the
 // route's end), and each triggered incident id the claims machinery has
 // not seen wakes exactly once, landing on the session the config names
@@ -14,7 +14,7 @@
 // concrete source (Forgejo, PagerDuty, then Linear in PRJ-475), and it
 // rides the watcher's existing shape — the same poll pass, the same
 // stamp machinery (each service's claims row is a `chancery.watches`
-// row on the target session's stamp, beside the forge watches'), the
+// row on the target session's stamp, beside the Forgejo watches'), the
 // same mark-first mail-second discipline. The extraction the pattern
 // earns is the watcher kernel's source contract, and both legs migrate
 // onto it in later slices; the Linear source rides the same legacy shape.
@@ -34,15 +34,15 @@
 // which answers null — the source off — on any config it cannot serve),
 // the REST client and its page walk, the zod boundary, and the
 // incident-to-wake mapping. The composer (composer.ts) reads the config,
-// builds the instance beside the forge client, and calls poll() from
+// builds the instance beside the Forgejo client, and calls poll() from
 // the poll pass; the stamp machinery (patchStamps, readStamps,
 // failedWrites, the stopped flag) is passed in, never forked.
 //
 // The config, on the watcher's plugins entry (options winning per key,
-// the forge's credential pattern):
+// the Forgejo source's credential pattern):
 //
 //   "watcher": {
-//     "forgeUrl": "https://forge.example.com", "forgeToken": "…",
+//     "forgejoUrl": "https://forge.example.com", "forgejoToken": "…",
 //     "pagerduty": {
 //       "token": "…",   // or PAGERDUTY_TOKEN in the host's environment
 //       "url": "…",     // optional; the REST api base, default https://api.pagerduty.com
@@ -55,11 +55,11 @@
 // The watch key is the PagerDuty service id: GET /incidents filters on
 // service_ids[] and carries no escalation-policy filter, so the docs
 // pick the service id (read 2026-11-19). The token rides the watcher's
-// credential pattern like forgeToken — env, per-entry override — and
+// credential pattern like forgejoToken — env, per-entry override — and
 // never reaches an error message or a log line. A missing token, an
 // unusable url, or zero watchable services disables the PagerDuty
-// source at init with a named line; the forge source keeps running. The
-// plugin throws at init only for its forge-side config.
+// source at init with a named line; the Forgejo source keeps running. The
+// plugin throws at init only for its Forgejo-side config.
 
 import { mailEnvelope } from "../../coordinate/director/director.ts";
 
@@ -77,7 +77,7 @@ const PD_INCIDENTS_PER_READ = 100;
 const PD_INCIDENT_PAGES = 10;
 // The leg's pass budget (review 339's 16310, comment 16411): the most
 // time the PagerDuty leg may spend STARTING upstream reads inside one
-// shared poll pass — the forge watches and the projection sync share
+// shared poll pass — the Forgejo watches and the projection sync share
 // that pass and wait behind it, and with each page carrying its own 15s
 // timeout the unbounded worst case is services × pages × 15s. The check
 // runs before each page read and never after, so the bound is the
@@ -724,7 +724,7 @@ export class PagerDutySource {
   }
 
   /**
-   * Mark first, deliver second — the forge wakes' own discipline,
+   * Mark first, deliver second — the Forgejo wakes' own discipline,
    * pointed at the config-mapped target.
    */
   async settleIncident(

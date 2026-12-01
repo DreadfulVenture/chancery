@@ -17,7 +17,7 @@ import { ReviewLog, DDL as reviewLogDdl } from "./review-log.ts";
  * Opens the projection's SQLite file (created when missing, parent
  * directory included) and returns its sync, stale, board and close.
  * Throws to the caller when the file cannot be opened — the watcher
- * treats that as a per-pass failure and retries, and the forge_state
+ * treats that as a per-pass failure and retries, and the forgejo_state
  * tool says the projection is unavailable.
  */
 export function openProjectionDb(path) {
@@ -44,11 +44,11 @@ function projectionOf(file, entities) {
     sync,
     // The sweep's candidates: the repo's open rows whose syncedAt
     // predates the pass's stamp — the rows the pass's open-PR list did
-    // not name, each owed a direct word from the forge before it closes
+    // not name, each owed a direct word from Forgejo before it closes
     // or leaves. Rows already carrying a verified terminal state are
     // final and never re-swept.
     stale: (repo, before) => entities.prState.staleOpen(repo, before),
-    // The board the forge_state tool serves: the entities' current rows,
+    // The board the forgejo_state tool serves: the entities' current rows,
     // one repo's or every repo's, each as stale as its syncedAt.
     board: (repo) => ({
       prs: entities.prState.board(repo),
@@ -74,7 +74,7 @@ function projectionOf(file, entities) {
 
 // One repo's write, one transaction: the three entities' applies, and
 // the rollback guard on any throw. The entity args are explicit — each
-// entity validates its own scope at the forge boundary, and a page that
+// entity validates its own scope at the Forgejo boundary, and a page that
 // fills cannot prove its scope complete, so it refuses too. Returns the
 // reasons the sync is incomplete, for the pass's reason-change log; an
 // empty list is a clean mirror.

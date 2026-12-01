@@ -33,23 +33,25 @@ request.
 ### the mail-watcher
 
 An OpenCode plugin (`watch/mail-watcher`) and the standalone daemon behind it, watching event sources and delivering
-what they see as session mail. The forge source watches Forgejo runs and wakes its session when a pull-request review
-arrives after the watch registers; the PagerDuty source turns PagerDuty incidents into mail the same way; the Linear
-source turns ticket changes on watched Linear projects into mail under the same temporal rule — a ticket's changes wake
-only from its registration cursor onward, never the pre-registration backlog. The GitHub source follows pull requests
-(`github-pr`), issues (`github-issue`), and pushed branches (`github-branch`) by polling the REST API. A `github-pr` or
-`github-branch` watch wakes once when its head commit's CI reaches a verdict, reading the GitHub Actions workflow runs
-and the combined commit status, and holding while a workflow run is still queued or awaiting a maintainer's approval.
-Check runs that third-party apps post do not count toward the verdict; external CI that posts commit statuses does. A
-new head pushed arms a fresh verdict. The director registers a `github-branch` watch at dispatch when a worktree's
-origin is on github.com, and the forge `branch` watch for a forge origin. The batched reviewer's wait
-(`watcher_wait_reviews`, PRJ-403) reads each requested pull request's reviews once and answers per request immediately:
-a review request the forge still owes a verdict on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms
-its own watch row that mails once when the requested reviewer's verdict lands and dissolves, while a pull request whose
-latest interaction is already a verdict (or that carries no reviews) answers nothing-pending in the tool result and
-creates no row, so the register-backlog spend never eats a review that is pending right now. All of the reading and
-every source token live in the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no
-credential and proxies the watch tools to the daemon's local route.
+what they see as session mail. A forge is the generic term for a git host plus its CI runners (Forgejo, GitHub, and so
+on). Code that works only against Forgejo says Forgejo; forge is kept for the generic sense. The Forgejo source watches
+Forgejo runs and wakes its session when a pull-request review arrives after the watch registers; the PagerDuty source
+turns PagerDuty incidents into mail the same way; the Linear source turns ticket changes on watched Linear projects into
+mail under the same temporal rule — a ticket's changes wake only from its registration cursor onward, never the
+pre-registration backlog. The GitHub source follows pull requests (`github-pr`), issues (`github-issue`), and pushed
+branches (`github-branch`) by polling the REST API. A `github-pr` or `github-branch` watch wakes once when its head
+commit's CI reaches a verdict, reading the GitHub Actions workflow runs and the combined commit status, and holding
+while a workflow run is still queued or awaiting a maintainer's approval. Check runs that third-party apps post do not
+count toward the verdict; external CI that posts commit statuses does. A new head pushed arms a fresh verdict. The
+director registers a `github-branch` watch at dispatch when a worktree's origin is on github.com, and the Forgejo
+`branch` watch for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each requested
+pull request's reviews once and answers per request immediately: a review request Forgejo still owes a verdict on — an
+unanswered REQUEST_REVIEW marker with no verdict after it — arms its own watch row that mails once when the requested
+reviewer's verdict lands and dissolves, while a pull request whose latest interaction is already a verdict (or that
+carries no reviews) answers nothing-pending in the tool result and creates no row, so the register-backlog spend never
+eats a review that is pending right now. All of the reading and every source token live in the standalone daemon
+(`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and proxies the watch tools to the
+daemon's local route.
 
 ### the director
 
@@ -257,12 +259,12 @@ route, and OpenCode gives options only to plugins its config names, so the deplo
 address, for example
 `{ "package": "<store path>/lib/mail-watcher", "options": { "watcher": { "daemonUrl": "http://127.0.0.1:8473" } } }`. It
 must not also be copied into a scanned `plugins/` directory, or it loads twice. The daemon, `bin/watcher-daemon` in the
-same package, holds every source token and does all the forge (and GitHub, Slack, PagerDuty, Linear) reading itself; the
-operator's ruling of 2026-11-26 is the shape: forge credentials never land in the opencode environment. Without the
-daemon running, the tools error named on the call. The deployment runs the daemon under its own service manager and
+same package, holds every source token and does all the Forgejo (and GitHub, Slack, PagerDuty, Linear) reading itself;
+the operator's ruling of 2026-11-26 is the shape: Forgejo credentials never land in the opencode environment. Without
+the daemon running, the tools error named on the call. The deployment runs the daemon under its own service manager and
 provides:
 
-- `WATCHER_CONFIG`: the path of a JSON file holding the watcher block's non-secret surface (`forgeUrl`, `pollSeconds`,
+- `WATCHER_CONFIG`: the path of a JSON file holding the watcher block's non-secret surface (`forgejoUrl`, `pollSeconds`,
   `dbPath`, the slack, github, pagerduty, and linear blocks, and optionally `webhookUrl`). Keep tokens and the webhook
   secret out of it: each source reads its token from the environment first and the file wins per key, so a token in the
   file overrides the secret one, and a file in the nix store is world-readable. The GitHub kinds (`github-pr`,
@@ -287,7 +289,7 @@ provides:
 - `WATCHER_OPENCODE_URL`, the opencode server the daemon stamps sessions and delivers mail through. Without it the
   daemon reads the host's opencode service registration file, which a sandboxed service usually cannot see.
 - `WATCHER_ROUTE_PORT` for the loopback route the plugin's `daemonUrl` points at, and `WATCHER_WEBHOOK_PORT` and
-  `WATCHER_WEBHOOK_BIND` for the webhook receiver, which binds loopback unless told otherwise. A forge webhook per
+  `WATCHER_WEBHOOK_BIND` for the webhook receiver, which binds loopback unless told otherwise. A Forgejo webhook per
   watched repo is a hand step; the daemon reports a watched repo whose hook is missing.
 - A private, writable state directory for `dbPath`, the pr-state database, and a restart when the secrets file changes.
 

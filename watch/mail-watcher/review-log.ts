@@ -1,6 +1,6 @@
-// The review_log entity (PRJ-406): one row per review the forge answered
+// The review_log entity (PRJ-406): one row per review Forgejo answered
 // for an open pull request on a watched repo. The class owns the table's
-// drizzle definition, its DDL, its forge-boundary zod schema, and its
+// drizzle definition, its DDL, its Forgejo-boundary zod schema, and its
 // read and write; the composer (projection.js) hands it the shared
 // drizzle handle and owns the per-repo transaction around it.
 //
@@ -11,7 +11,7 @@
 // the PR now carries none) leaves. A read that failed or was refused
 // replaces nothing — the PR's rows stay, as stale as their syncedAt says.
 // The list's silence never deletes: a PR the list did not name retires
-// its rows only by the sweep's direct word from the forge for that PR —
+// its rows only by the sweep's direct word from Forgejo for that PR —
 // the PR closed or is gone. Every row stamps syncedAt with the sync
 // moment.
 //
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS review_log (
 );
 `;
 
-// The wire shape, validated at the forge boundary before it touches the
+// The wire shape, validated at the Forgejo boundary before it touches the
 // entity — the same page the wake's parseReviews reads, kept whole here.
 // A row that fails is left out with the rest of the page (the watcher's
 // parseReviews precedent); a page where nothing parses is a read that
@@ -126,7 +126,7 @@ export class ReviewLog {
    * a page that fills its limit cannot prove the PR's reviews complete
    * (older pages may follow that the wake's one-read budget never
    * chases): both refuse, and that PR's rows keep theirs. The sweep's
-   * verdicts retire a PR's rows only by the forge's own word for it (a
+   * verdicts retire a PR's rows only by Forgejo's own word for it (a
    * close or a gone). Returns the reasons the apply is incomplete; an
    * empty list is a clean write.
    */

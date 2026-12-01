@@ -17,6 +17,10 @@
 // debug ops. Credentials ride the configuration (each source's own namespace
 // with the environment fallback) and never reach an error message or a log
 // line.
+//
+// A forge is the generic term for a git host plus its CI runners
+// (Forgejo, GitHub, and so on). Code that works only against Forgejo says
+// Forgejo; forge is kept for the generic sense.
 
 import type {
   AdoptedWatch,
@@ -69,7 +73,7 @@ export abstract class WatchSource implements WatchSourceContract {
   }
 
   // The register's kind half: trim, and reject outside the source's kinds.
-  // The message is today's forge and github wording — the kinds list read
+  // The message is today's Forgejo and github wording — the kinds list read
   // off the source itself. A source whose pinned message differs overrides
   // this (the slack kind's quoted wording).
   protected checkKind(req: RegisterRequest): string {
@@ -116,7 +120,7 @@ export abstract class WatchSource implements WatchSourceContract {
   ): Promise<Record<string, boolean> | null>;
 
   // The named line when the register-time baseline read cannot run. The
-  // default op is the forge's; a source with its own op overrides this.
+  // default op is the Forgejo source's; a source with its own op overrides this.
   protected noteBaselineUnread(_seed: WatchRowSeed, error: unknown): void {
     this.debug("register.baseline.unread", { error: String(error) });
   }

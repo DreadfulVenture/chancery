@@ -1,17 +1,17 @@
 // The pr_state entity (PRJ-406): one row per open pull request on a
-// watched repo — the board the forge_state tool serves. The class owns
-// the table's drizzle definition, its DDL, its forge-boundary zod schema,
+// watched repo — the board the forgejo_state tool serves. The class owns
+// the table's drizzle definition, its DDL, its Forgejo-boundary zod schema,
 // and its read and write; the composer (projection.js) hands it the
 // shared drizzle handle and owns the per-repo transaction around it.
 //
 // Invariants: a pure mirror — no derived judgments, no logic beyond
-// mapping, no own-state beyond the rows the forge returned. The open set
+// mapping, no own-state beyond the rows Forgejo returned. The open set
 // the walk proves upserts wholesale; the list's silence never deletes —
 // a row the list did not name closes, leaves, or keeps only by the
-// sweep's direct word from the forge for that specific PR (the
+// sweep's direct word from Forgejo for that specific PR (the
 // operator's correction: an API race or a paging artifact must never
 // cost a row). A closed row is final: its terminal state and timestamps
-// are the forge's own verified word, and the sweep never re-sweeps it.
+// are Forgejo's own verified word, and the sweep never re-sweeps it.
 // Every write stamps syncedAt with the sync moment.
 //
 // The DDL and the drizzle mirror below must move together in one edit —
@@ -65,8 +65,8 @@ CREATE TABLE IF NOT EXISTS pr_state (
 );
 `;
 
-// The wire shape, validated at the forge boundary before it touches the
-// entity. Loose (z.looseObject), so a future forge field still loads; the
+// The wire shape, validated at the Forgejo boundary before it touches the
+// entity. Loose (z.looseObject), so a future Forgejo field still loads; the
 // fields a row needs before the mirror can name it are the strict ones.
 // The PR's identity is `index`, with `number` accepted as the flavor some
 // surfaces carry.
@@ -139,10 +139,10 @@ export class PrState {
 
   /**
    * The write: the repo's proven-complete open set in, wholesale; the
-   * list's silence removes nothing. The sweep's verdicts — the forge's
+   * list's silence removes nothing. The sweep's verdicts — Forgejo's
    * own word per un-named PR — close a row in place (its terminal state
-   * and timestamps), remove it when the forge has none, or refresh its
-   * stamp when the forge still says open. Returns the reasons the apply
+   * and timestamps), remove it when Forgejo has none, or refresh its
+   * stamp when Forgejo still says open. Returns the reasons the apply
    * is incomplete; an empty list is a clean write.
    */
   apply({ repo, open, now, sweep }) {
@@ -187,7 +187,7 @@ export class PrState {
       .run();
   }
 
-  // The sweep's verdicts: the forge's own word per un-named PR — a
+  // The sweep's verdicts: Forgejo's own word per un-named PR — a
   // terminal close in place carrying its timestamps, a gone row
   // removed, a still-open row freshly stamped.
   applyVerdict(repo, verdict, now) {
@@ -217,13 +217,13 @@ export class PrState {
         })
         .run();
     } else if (verdict.how === "gone") {
-      // The forge has no such PR: the row is a phantom's, and leaves.
+      // Forgejo has no such PR: the row is a phantom's, and leaves.
       this.db
         .delete(prState)
         .where(and(eq(prState.repo, repo), eq(prState.pr, verdict.pr)))
         .run();
     } else if (verdict.how === "open") {
-      // The forge still says open: the row keeps, freshly stamped.
+      // Forgejo still says open: the row keeps, freshly stamped.
       this.db
         .update(prState)
         .set({ syncedAt: now })

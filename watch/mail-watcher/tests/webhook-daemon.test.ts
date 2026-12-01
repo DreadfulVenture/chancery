@@ -9,15 +9,15 @@ import { startDaemon } from "../daemon/daemon.ts";
 import { routeClient, routeConfig } from "../route-client.ts";
 
 // The webhook receiver end to end (PRJ-542): the daemon against loopback
-// fakes only — a fake forge, a fake opencode server, and the real
+// fakes only — a fake Forgejo, a fake opencode server, and the real
 // daemon started with a watcher block. A signed delivery arrives on the
-// receiver, the ingest wakes the pass, the forge source drains the
+// receiver, the ingest wakes the pass, the Forgejo source drains the
 // queue ahead of its reads, and the mail lands; replays absorb, a
 // rerun's fresh dedupe id wakes again, and an unsecreted receiver
 // refuses everything with the named 403.
 
 const SECRET = "sekrit-webhook-secret-e2e";
-const TOKEN = "sekrit-forge-token-e2e";
+const TOKEN = "sekrit-forgejo-token-e2e";
 const HOST_PASSWORD = "sekrit-host-password-e2e";
 
 async function waitFor(
@@ -75,10 +75,10 @@ const deliver = (
     request.end(raw);
   });
 
-// The fake forge: one repo, one open pull request (index 7, head
+// The fake Forgejo: one repo, one open pull request (index 7, head
 // sha-7), one Actions run (999), and the hooks list the diagnosis
 // reads. setReviews and setRun drive state changes.
-async function startForge() {
+async function startForgejo() {
   const pulls: Record<number, Record<string, unknown>> = {
     7: {
       index: 7,
@@ -264,7 +264,7 @@ async function startFakeHost() {
 }
 
 test("a signed delivery wakes the pass and delivers once; a replay absorbs; a rerun wakes again; an unsecreted receiver refuses", async () => {
-  const forge = await startForge();
+  const forgejo = await startForgejo();
   const host = await startFakeHost();
   const stateHome = mkdtempSync(join(tmpdir(), "watcher-webhook-"));
   mkdirSync(join(stateHome, "opencode"), { recursive: true });
@@ -286,7 +286,7 @@ test("a signed delivery wakes the pass and delivers once; a replay absorbs; a re
   try {
     daemon = await startDaemon({
       watcherBlock: {
-        forgeUrl: forge.url,
+        forgejoUrl: forgejo.url,
         pollSeconds: 0.02,
         dbPath: join(stateHome, "pr-state.db"),
       },
@@ -312,8 +312,8 @@ test("a signed delivery wakes the pass and delivers once; a replay absorbs; a re
     assert.equal(host.mails.length, 0, "nothing wakes before a delivery");
 
     // A signed review delivery: the receiver answers 200, the ingest
-    // wakes the pass, and the review's mail lands — no timer wait. The
-    // forge's REST pages still run empty; the delivery is the news.
+    // wakes the pass, and the review's mail lands — no timer wait.
+    // Forgejo's REST pages still run empty; the delivery is the news.
     const reviewDelivery = JSON.stringify({
       action: "submitted",
       repository: { full_name: "acme/widgets" },
@@ -359,14 +359,14 @@ test("a signed delivery wakes the pass and delivers once; a replay absorbs; a re
       ),
     );
 
-    // The forge's REST pages now carry the same news: the polling
+    // Forgejo's REST pages now carry the same news: the polling
     // backstop absorbs what the receiver's path already delivered — the
     // review by its dedupe id, the run by the id's prefix — and mails
     // nothing a second time.
-    forge.setReviews([
+    forgejo.setReviews([
       { id: 2, user: { login: "fresh-reviewer" }, state: "COMMENTED" },
     ]);
-    forge.setRuns([{ id: 999, status: "failure", head_sha: "sha-7" }]);
+    forgejo.setRuns([{ id: 999, status: "failure", head_sha: "sha-7" }]);
     await sleep(200);
     assert.equal(
       host.mails.filter((mail) => mail.sessionID === "ses_reviews").length,
@@ -459,7 +459,7 @@ test("a signed delivery wakes the pass and delivers once; a replay absorbs; a re
     // everything, correctly signed or not.
     unsecreted = await startDaemon({
       watcherBlock: {
-        forgeUrl: forge.url,
+        forgejoUrl: forgejo.url,
         pollSeconds: 0.02,
         dbPath: join(stateHome, "pr-state-other.db"),
       },
@@ -474,7 +474,7 @@ test("a signed delivery wakes the pass and delivers once; a replay absorbs; a re
   } finally {
     await daemon?.stop();
     await unsecreted?.stop();
-    await forge.close();
+    await forgejo.close();
     await host.close();
     if (priorStateHome === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = priorStateHome;

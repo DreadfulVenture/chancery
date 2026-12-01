@@ -1,7 +1,7 @@
 // The plugin side of the split (PRJ-540): the composition glue the
 // opencode host runs — the route read, the route client, and the tool
 // registration. Everything that needed a credential moved to the
-// daemon: the forge client and its reads, the sources, the kernel, the
+// daemon: the Forgejo client and its reads, the sources, the kernel, the
 // projection, and the legacy legs live in daemon/ (the composition is
 // daemon/composition.ts, the main daemon/daemon.ts), and this side
 // holds only the registration surface — the five tools proxy to the

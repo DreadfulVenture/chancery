@@ -7,22 +7,22 @@ import {
   NAMED,
   boot,
   fakeContext,
-  forgeState,
+  forgejoState,
   routeCount,
   settle,
   stampedWatches,
-  startForge,
+  startForgejo,
   tool,
   waitFor,
   withEnv,
 } from "./watcher-suite.ts";
 test("a pr-reviews watch wakes once per new review, the next pass re-delivers nothing, and a second review wakes again", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -124,16 +124,16 @@ test("a pr-reviews watch wakes once per new review, the next pass re-delivers no
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a PENDING review never wakes; submitting it later wakes its verdict", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -195,12 +195,12 @@ test("a PENDING review never wakes; submitting it later wakes its verdict", asyn
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("register spends the backlog: a PR already carrying reviews wakes nobody until a new id arrives", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.reviews.set("83", [
       {
@@ -213,7 +213,7 @@ test("register spends the backlog: a PR already carrying reviews wakes nobody un
     ]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -270,12 +270,12 @@ test("register spends the backlog: a PR already carrying reviews wakes nobody un
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a register whose baseline read cannot run stamps baseline-pending; the first pass spends the page and wakes nobody", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.reviews.set("83", [
       { id: 163, reviewer: "zenigata", state: "REQUEST_CHANGES" },
@@ -283,12 +283,12 @@ test("a register whose baseline read cannot run stamps baseline-pending; the fir
     ]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
-        // The forge is down at register: the baseline read fails, and
+        // Forgejo is down at register: the baseline read fails, and
         // the watch still stands — stamped baseline-pending.
         state.outage = true;
         await tool(fixture, "watcher_register").execute(
@@ -333,18 +333,18 @@ test("a register whose baseline read cannot run stamps baseline-pending; the fir
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the pr-reviews kind validates at register and is idempotent per session; another session owns its own watch", async () => {
-  const forge = await startForge(forgeState());
+  const forgejo = await startForgejo(forgejoState());
   try {
     const fixture = fakeContext(
       [
         { id: "ses-1", metadata: {} },
         { id: "ses-2", metadata: {} },
       ],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({}, async () => {
       const cleanup = await boot(fixture);
@@ -413,16 +413,16 @@ test("the pr-reviews kind validates at register and is idempotent per session; a
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
-test("a forge outage waits on a pr-reviews watch too; the next pass still delivers", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+test("a Forgejo outage waits on a pr-reviews watch too; the next pass still delivers", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -454,12 +454,12 @@ test("a forge outage waits on a pr-reviews watch too; the next pass still delive
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("reviews on an unregistered pull request wake nobody", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     // Reviews sit on PR 44, which nobody watches; PR 43 carries none.
     state.reviews.set("44", [
@@ -467,7 +467,7 @@ test("reviews on an unregistered pull request wake nobody", async () => {
     ]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -506,6 +506,6 @@ test("reviews on an unregistered pull request wake nobody", async () => {
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

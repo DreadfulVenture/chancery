@@ -6,7 +6,7 @@ import { boot as harnessBoot } from "./watcher-harness.ts";
 
 // The watcher as OpenCode 2 hosts it, reading the Forgejo REST API
 // directly (the operator's ruling on #89): setup() reads the operator's
-// config — the forge's base url and token (the adapter's own environment
+// config — Forgejo's base url and token (the adapter's own environment
 // names), the poll cadence, the projection's db path — registers the
 // watch tools through a ToolEditor, and polls the fake REST server here
 // on 127.0.0.1. The fake serves the routes the poller reads with fixture
@@ -181,12 +181,12 @@ export function fakeContext(
   return { ctx, tools, sessions, mails, emit };
 }
 
-// The fake forge: one loopback REST server answering /api/v1 routes from
+// The fake Forgejo: one loopback REST server answering /api/v1 routes from
 // the fixtures below. Every request is recorded (route and query); a
 // route whose gate is held answers what the request arrived to and
 // sends the composed bytes when the gate opens; an outage fails
 // everything.
-type ForgeState = {
+type ForgejoState = {
   runs: Map<number, RunSpec>;
   jobs: Map<number, JobSpec[]>;
   logs: Map<number, string>;
@@ -208,7 +208,7 @@ type ForgeState = {
   echo: string;
 };
 
-export function forgeState(): ForgeState {
+export function forgejoState(): ForgejoState {
   return {
     runs: new Map(),
     jobs: new Map(),
@@ -227,7 +227,7 @@ export function forgeState(): ForgeState {
   };
 }
 
-export async function startForge(state: ForgeState) {
+export async function startForgejo(state: ForgejoState) {
   const server = http.createServer((req, res) => {
     const route = new URL(req.url ?? "/", "http://x");
     state.auth.push(String(req.headers.authorization ?? ""));
@@ -241,7 +241,7 @@ export async function startForge(state: ForgeState) {
       out.end(state.echo ? `${text}${state.echo}` : text);
     };
     if (state.outage) {
-      reject(500, "forge outage");
+      reject(500, "Forgejo outage");
       return;
     }
     const path = route.pathname;
@@ -251,7 +251,7 @@ export async function startForge(state: ForgeState) {
       query: Object.fromEntries(route.searchParams.entries()),
     });
     if ([...state.fail].some((fragment) => path.includes(fragment))) {
-      reject(500, "forge read refused");
+      reject(500, "Forgejo read refused");
       return;
     }
     const gateKey = state.gates.size
@@ -417,7 +417,7 @@ export const gated = () => {
   return { gate, open: () => open() };
 };
 
-export const TOKEN = "forge-token";
+export const TOKEN = "forgejo-token";
 // The projection's default db path would land in the operator's real
 // state home: this file's syncs open it even when the walk refuses (the
 // sweep's stale read). A sandboxed db keeps the header's
@@ -427,7 +427,7 @@ export const DB_PATH = join(
   "pr-state.db",
 );
 export const serverOptions = (url: string) => ({
-  watcher: { forgeUrl: url, forgeToken: TOKEN, dbPath: DB_PATH },
+  watcher: { forgejoUrl: url, forgejoToken: TOKEN, dbPath: DB_PATH },
 });
 
 // The watcher's plugins entry with just the environment legs overridden
@@ -504,9 +504,9 @@ export const stampedWatches = (
   return Array.isArray(rows) ? rows : [];
 };
 
-export const routeCount = (state: ForgeState, pattern: RegExp): number =>
+export const routeCount = (state: ForgejoState, pattern: RegExp): number =>
   state.calls.filter((call) => pattern.test(call.path)).length;
 
 // The pr watch's per-pass lifecycle read.
-export const prReadCount = (state: ForgeState): number =>
+export const prReadCount = (state: ForgejoState): number =>
   routeCount(state, /\/pulls\/\d+$/);

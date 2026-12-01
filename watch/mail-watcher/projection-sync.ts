@@ -1,12 +1,12 @@
-// The PR-state projection (PRJ-406) and its forge_state tool: per watched
+// The PR-state projection (PRJ-406) and its forgejo_state tool: per watched
 // repo, the poll pass walks the open-PR list, reads the reviews per open
 // PR and the commit statuses per head sha, and maps the validated answers
 // into a local SQLite database — a pure mirror, every row stamped with
 // its syncedAt. One entity per table composes the projection
 // (projection.js with pr-state.js, review-log.js and ci-log.js beside
 // the entry in the shipped directory): the sync writes through the
-// entity classes, forge_state reads their boards, and the zod schemas
-// validate at each entity's forge boundary. The pass's reads are shared
+// entity classes, forgejo_state reads their boards, and the zod schemas
+// validate at each entity's Forgejo boundary. The pass's reads are shared
 // with the pr-reviews wakes through a per-pass memo, so a repo whose
 // reviews a wake already read this pass costs the projection nothing.
 //
@@ -24,7 +24,7 @@ import {
 } from "./forgejo-source.ts";
 
 // The open-PR list walk's page: the size the walk asks for. The page
-// that comes back may be smaller — the forge's own page size governs —
+// that comes back may be smaller — Forgejo's own page size governs —
 // which is why the walk ends on an EMPTY page, never a short one.
 const PRS_PER_READ = 50;
 const PR_LIST_PAGES = 10;
@@ -86,9 +86,9 @@ export const createProjectionSync = ({
     noteSyncReasons(lastSyncReasons, debug, repo, reasons);
 
   // The projection, after the wakes: every watched repo's board,
-  // synced through the same memo. The projection is the forge source's
-  // mirror — only forge watches' repos ride it, never a github watch's
-  // (a GitHub repo read against the forge api would answer the sweep
+  // synced through the same memo. The projection is the Forgejo source's
+  // mirror — only Forgejo watches' repos ride it, never a github watch's
+  // (a GitHub repo read against the Forgejo api would answer the sweep
   // wrong) and never a slack watch's (whose repo is not a repository at
   // all). One repo's unexpected failure says and moves on: the rest of
   // the boards still sync this pass (the watch loop's shape).
@@ -127,7 +127,7 @@ const noteSyncReasons = (
   }
 };
 
-// The pass's repos: every forge watch's repo, sorted, each synced with
+// The pass's repos: every Forgejo watch's repo, sorted, each synced with
 // the pass's memo. One repo's unexpected failure says and moves on: the
 // rest of the boards still sync this pass (the watch loop's shape).
 const syncAllRepos = async (deps: SyncDeps, memo: unknown) => {
@@ -157,7 +157,7 @@ const syncAllRepos = async (deps: SyncDeps, memo: unknown) => {
 // and the commit statuses per head sha — every read through the
 // per-pass memo, so a read a wake already made is not made twice. The
 // sweep then gives every open row the list did not name a direct word
-// from the forge. The answers go to the projection whole; whatever
+// from Forgejo. The answers go to the projection whole; whatever
 // failed to read or to validate comes back as a reason, logged when it
 // changes and retried on the next pass.
 const syncRepo = async (deps: SyncDeps, repo: string, memo: unknown) => {
@@ -168,7 +168,7 @@ const syncRepo = async (deps: SyncDeps, repo: string, memo: unknown) => {
   // whole open set would let the sweep retire rows the walk could not
   // see. `open` stays null when the walk refused: the projection
   // replaces nothing of the repo's board, and the sweep skips entirely
-  // (the forge's word per un-named PR cannot be had from a repo this
+  // (Forgejo's word per un-named PR cannot be had from a repo this
   // pass cannot read).
   let open = null;
   try {
@@ -249,13 +249,13 @@ const readItems = async (
   return { reviews: reviewAnswers, statuses: statusAnswers };
 };
 
-// The open-PR list walk: pages of the repo's PR list until the forge
+// The open-PR list walk: pages of the repo's PR list until Forgejo
 // says the list ended. The walk carries `state=open` on the wire —
 // verified live 2026-11-18 against the deployed route (x-total-count
 // answers the open set, not every PR ever) — so the walk's budget
 // scales with open PRs, not history, and its empty-page end plus the
 // sweep's per-PR words keep a wrongful answer from costing a row. The
-// end's proof is the EMPTY page: a forge may serve fewer rows than the
+// end's proof is the EMPTY page: Forgejo may serve fewer rows than the
 // limit asked — its own page size governs the answer — so a short page
 // proves nothing and the walk reads once more; the empty answer is the
 // one size-independent end (review 283; the cost is one extra read per
@@ -317,10 +317,10 @@ const walkOpenPrs = async (
 // The sweep: the open-PR list's silence is never a removal's
 // license. The projection's open rows the list did not name this
 // pass — their syncedAt predates it — each get a direct
-// pull-request read: the forge's word for that one PR closes the
+// pull-request read: Forgejo's word for that one PR closes the
 // row in place (its terminal state and timestamps), removes it when
-// the forge has none, or leaves it with a fresh stamp and a log
-// line when the forge still says open (a race, a paging artifact).
+// Forgejo has none, or leaves it with a fresh stamp and a log
+// line when Forgejo still says open (a race, a paging artifact).
 // A check that cannot run says nothing and leaves the row for the
 // next pass. A refused walk skips the sweep entirely (review 303):
 // a repo this pass cannot read would answer every direct read
@@ -352,7 +352,7 @@ const sweepRows = async (
   return sweep;
 };
 
-// One stale row's forge word: the direct pull-request read. A row the
+// One stale row's Forgejo word: the direct pull-request read. A row the
 // boundary cannot name is left for the next pass; a 404 retires the
 // row as gone; a still-open answer keeps the row with a fresh stamp.
 const sweepRow = async (

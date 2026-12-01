@@ -8,36 +8,36 @@ import {
   TOKEN,
   boot,
   fakeContext,
-  forgeState,
+  forgejoState,
   makeRun,
   stampedWatches,
-  startForge,
+  startForgejo,
   tool,
   waitFor,
   withEnv,
 } from "./watcher-suite.ts";
 import { boot as harnessBoot } from "./watcher-harness.ts";
-test("setup validates the watcher options; the forge config rides options or the adapter's environment", async () => {
+test("setup validates the watcher options; the Forgejo config rides options or the adapter's environment", async () => {
   await withEnv({}, async () => {
     // No base url, no token: each disables the watcher at setup.
     await assert.rejects(
       harnessBoot(fakeContext([], {}).ctx),
-      /no forge base url — set options\.watcher\.forgeUrl.*FORGEJO_BASE_URL/,
+      /no Forgejo base url — set options\.watcher\.forgejoUrl.*FORGEJO_BASE_URL/,
     );
     await assert.rejects(
       harnessBoot(
-        fakeContext([], { watcher: { forgeUrl: "https://example.invalid" } })
+        fakeContext([], { watcher: { forgejoUrl: "https://example.invalid" } })
           .ctx,
       ),
-      /no forge token — set options\.watcher\.forgeToken.*FORGEJO_TOKEN/,
+      /no Forgejo token — set options\.watcher\.forgejoToken.*FORGEJO_TOKEN/,
     );
     // A bad poll cadence still disables the plugin at setup.
     await assert.rejects(
       harnessBoot(
         fakeContext([], {
           watcher: {
-            forgeUrl: "https://example.invalid",
-            forgeToken: TOKEN,
+            forgejoUrl: "https://example.invalid",
+            forgejoToken: TOKEN,
             pollSeconds: 0,
           },
         }).ctx,
@@ -48,20 +48,20 @@ test("setup validates the watcher options; the forge config rides options or the
     await assert.rejects(
       harnessBoot(
         fakeContext([], {
-          watcher: { forgeUrl: "ftp://nope", forgeToken: TOKEN },
+          watcher: { forgejoUrl: "ftp://nope", forgejoToken: TOKEN },
         }).ctx,
       ),
-      /must be the forge's http\(s\) base url/,
+      /must be Forgejo's http\(s\) base url/,
     );
     // The environment legs carry the config when the options do not.
-    const state = forgeState();
+    const state = forgejoState();
     state.runs.set(18197, makeRun({ id: 18197, status: "success" }));
-    const forge = await startForge(state);
+    const forgejo = await startForgejo(state);
     try {
       const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
       await withEnv(
         {
-          FORGEJO_BASE_URL: forge.url,
+          FORGEJO_BASE_URL: forgejo.url,
           FORGEJO_TOKEN: TOKEN,
           WATCHER_POLL_SECONDS: "0.05",
         },
@@ -87,19 +87,19 @@ test("setup validates the watcher options; the forge config rides options or the
         },
       );
     } finally {
-      await forge.close();
+      await forgejo.close();
     }
   });
 });
 test("register stamps the requesting session and watcher_list reads it back", async () => {
-  const forge = await startForge(forgeState());
+  const forgejo = await startForgejo(forgejoState());
   try {
     const fixture = fakeContext(
       [
         { id: "ses-1", metadata: {} },
         { id: "ses-2", metadata: {} },
       ],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({}, async () => {
       const cleanup = await boot(fixture);
@@ -169,18 +169,18 @@ test("register stamps the requesting session and watcher_list reads it back", as
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a second register for a claimed pr returns the claim instead of a second owner", async () => {
-  const forge = await startForge(forgeState());
+  const forgejo = await startForgejo(forgejoState());
   try {
     const fixture = fakeContext(
       [
         { id: "ses-1", metadata: {} },
         { id: "ses-2", metadata: {} },
       ],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({}, async () => {
       const cleanup = await boot(fixture);
@@ -229,15 +229,15 @@ test("a second register for a claimed pr returns the claim instead of a second o
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("register validates kind, repo, and ref shape; a run watch is idempotent per session", async () => {
-  const forge = await startForge(forgeState());
+  const forgejo = await startForgejo(forgejoState());
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({}, async () => {
       const cleanup = await boot(fixture);
@@ -295,18 +295,18 @@ test("register validates kind, repo, and ref shape; a run watch is idempotent pe
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("forget removes the caller's watch; a foreign claimed watch is its owner's to forget", async () => {
-  const forge = await startForge(forgeState());
+  const forgejo = await startForgejo(forgejoState());
   try {
     const fixture = fakeContext(
       [
         { id: "ses-1", metadata: {} },
         { id: "ses-2", metadata: {} },
       ],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({}, async () => {
       const cleanup = await boot(fixture);
@@ -346,6 +346,6 @@ test("forget removes the caller's watch; a foreign claimed watch is its owner's 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

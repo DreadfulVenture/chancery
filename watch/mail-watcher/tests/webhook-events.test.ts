@@ -16,8 +16,8 @@ import type { WatchEvent } from "../kernel.ts";
 
 // The webhook deliveries' event side (PRJ-542): the payload→event
 // normalization per family, the content-derived dedupe ids, and the
-// per-repo ingest queue the forge source drains. The fixtures are the
-// forge's GitHub-compatible webhook records, local only — nothing here
+// per-repo ingest queue the Forgejo source drains. The fixtures are
+// Forgejo's GitHub-compatible webhook records, local only — nothing here
 // dials a forge.
 
 const repo = { full_name: "acme/widgets" };

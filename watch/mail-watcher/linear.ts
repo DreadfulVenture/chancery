@@ -48,7 +48,7 @@
 // source, this rides the watcher's existing shape — the same poll pass,
 // the same stamp machinery (each project's claims row is a
 // `chancery.watches` row on the target session's stamp, beside the
-// forge watches' and the pagerduty rows), the same mark-first
+// Forgejo watches' and the pagerduty rows), the same mark-first
 // mail-second discipline — through the kernel's legacy leg. The
 // kernel/source split is the family's own decision; both legs migrate
 // onto the source contract in later slices.
@@ -57,7 +57,7 @@
 // PagerDuty incident id can never reappear once its read window has
 // passed, but a Linear issue keeps bumping forever, and any later bump
 // can carry an old comment id back into a read — a marker's whole life
-// is its row's life. The forge watches make the same trade (no expiry,
+// is its row's life. The Forgejo watches make the same trade (no expiry,
 // no cap).
 //
 // The module is TypeScript, loaded through the deployed runtime's
@@ -73,10 +73,10 @@
 // in, never forked.
 //
 // The config, on the watcher's plugins entry (options winning per key,
-// the forge's credential pattern):
+// the Forgejo source's credential pattern):
 //
 //   "watcher": {
-//     "forgeUrl": "https://forge.example.com", "forgeToken": "…",
+//     "forgejoUrl": "https://forge.example.com", "forgejoToken": "…",
 //     "linear": {
 //       "token": "…",   // or LINEAR_TOKEN in the host's environment
 //       "url": "…",     // optional; the api's base (no query or fragment), default https://api.linear.app
@@ -89,12 +89,12 @@
 // The watch key is the Linear project's id (the uuid the GraphQL api
 // filters on), not its name or key: a name lookup would cost an extra
 // read per pass and a key can be renamed. The token rides the watcher's
-// credential pattern like forgeToken and PAGERDUTY_TOKEN — env,
+// credential pattern like forgejoToken and PAGERDUTY_TOKEN — env,
 // per-entry override — and never reaches an error message or a log
 // line. A missing token, an unusable url, or zero watchable projects
-// disables the Linear source at init with a named line; the forge and
+// disables the Linear source at init with a named line; the Forgejo and
 // PagerDuty sources keep running. The plugin throws at init only for
-// its forge-side config.
+// its Forgejo-side config.
 
 // The Linear api's own shape (the query, the parsed page, the wake
 // classification, and the mail renderings) lives in linear-wakes.ts; the

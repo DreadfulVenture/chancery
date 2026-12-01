@@ -1,10 +1,10 @@
 // The composition: the watcher's assembly, as the daemon runs it
 // (PRJ-540) — the config read, the REST client and the reads built over
-// it, the forge source, the projection's afterPass, the kernel with the
+// it, the Forgejo source, the projection's afterPass, the kernel with the
 // legacy legs, and the cleanup. Everything the in-process composer did,
 // minus the tool registration: the tools stay in the opencode plugin
 // (the credential-free proxy) and reach this composition through the
-// daemon's route, so no forge credential ever needs to be in an
+// daemon's route, so no Forgejo credential ever needs to be in an
 // opencode process.
 //
 // The legacy legs ride here: the PagerDuty source (PRJ-426, pagerduty.ts)
@@ -19,16 +19,16 @@ import {
   patchStamps,
   readStamps,
 } from "../kernel.ts";
-import { forgeClient } from "../forge-client.ts";
+import { forgejoClient } from "../forgejo-client.ts";
 import { debugOf, forgejoReady } from "../config.ts";
 import { ForgejoSource } from "../forgejo-source.ts";
 // The webhook deliveries' ingest queue (PRJ-542): the receiver's
-// verified deliveries land here, and the forge source drains it at each
+// verified deliveries land here, and the Forgejo source drains it at each
 // pass. A push wakes the kernel — a delivery asks for a pass now, not
 // at the next timer tick.
 import { createIngestQueue } from "../webhook-events.ts";
 // The Slack source: the watcher's third source on the kernel's source
-// contract (the forge source first, github second — the forge source's
+// contract (the Forgejo source first, github second — the Forgejo source's
 // registration shape, not a legacy leg): a session subscribes to a
 // channel by watcher_register (kind "slack-channel"), each watch's
 // delivered markers — keyed by message ts — are its cursor, and every
@@ -42,7 +42,7 @@ import {
 // The GitHub source: the watcher's second source on the kernel contract
 // (github.ts) — tool-registered kinds (github-pr, github-issue,
 // github-branch) whose
-// watches ride the registering session's stamp, the forge source's
+// watches ride the registering session's stamp, the Forgejo source's
 // registration shape.
 import { GitHubSource } from "../github.ts";
 import type { Debug } from "../kernel.ts";
@@ -68,7 +68,7 @@ export const composeWatcher = async ({
 }) => {
   const { watcherOptions, config } = watcherConfigOf(ctx);
   const debug = debugOf();
-  debug("daemon.start", { pollMs: config.pollMs, forge: config.forge.url });
+  debug("daemon.start", { pollMs: config.pollMs, forgejo: config.forgejo.url });
   // The REST client is stateless and built once: no connection phase, no
   // session to hold or clean up — a read that fails says so through its
   // own site's discipline and the next pass retries.
@@ -78,7 +78,7 @@ export const composeWatcher = async ({
     config,
     watcherOptions,
   );
-  // The legacy sources: built beside the forge client, polling the same
+  // The legacy sources: built beside the Forgejo client, polling the same
   // pass through the kernel's legacy legs. A config a source cannot
   // serve reads null and the other watches carry on alone.
   legs.attach(ctx, debug, kernel);
@@ -97,7 +97,7 @@ export const composeWatcher = async ({
 
 // The kernel's assembly: the REST client and reads built over it, the
 // ingest queue (PRJ-542: the receiver's verified deliveries push into
-// it per repo, and each push wakes the kernel), the forge source, the
+// it per repo, and each push wakes the kernel), the Forgejo source, the
 // opt-in sources, the legacy legs, the projection, and the kernel over
 // them. The REST client is stateless and built once: no connection
 // phase, no session to hold or clean up — a read that fails says so
@@ -108,14 +108,14 @@ const composeKernel = (
   config: {
     pollMs: number;
     dbPath: string;
-    forge: { url: string; token: string };
+    forgejo: { url: string; token: string };
   },
   watcherOptions: Record<string, unknown>,
 ) => {
-  const forge = forgeClient(config.forge);
-  const reads = forgeReads(forge);
+  const forgejo = forgejoClient(config.forgejo);
+  const reads = forgejoReads(forgejo);
   const ingest = createIngestQueue({ wake: () => kernel.wake(), debug });
-  const source = forgeSourceFor(reads, debug, ingest);
+  const source = forgejoSourceFor(reads, debug, ingest);
   const optIn = optInSources(watcherOptions, debug);
   const legs = legacyLegs();
   const projectionSync = projectionFor(
@@ -136,7 +136,7 @@ const composeKernel = (
   );
   return { ingest, kernel, reads, projectionSync, legs };
 };
-// The forge source's config first: a missing base url or token, or a
+// The Forgejo source's config first: a missing base url or token, or a
 // bad poll cadence, is fatal here — the daemon main exits named, the
 // unit says so, and the session-side tools answer that the daemon is
 // off. (The source's ready says the same without throwing; the
@@ -154,7 +154,7 @@ const watcherConfigOf = (
           config: {
             pollMs: number;
             dbPath: string;
-            forge: { url: string; token: string };
+            forgejo: { url: string; token: string };
           };
         }
   >;
@@ -177,13 +177,13 @@ const watcherOptionsOf = (ctx: unknown): Record<string, unknown> =>
       >)
     : {};
 
-// The REST reads, one per forge surface. Each answers through zod at
+// The REST reads, one per Forgejo surface. Each answers through zod at
 // the boundary (parsePullList and the entities' schemas in the
 // projection's modules; parseRunRows here) and throws named on a
 // failure — the route and the status, never the credential.
-const forgeReads = (forge: ReturnType<typeof forgeClient>) => ({
+const forgejoReads = (forgejo: ReturnType<typeof forgejoClient>) => ({
   prListPage: (owner: string, name: string, page: number, limit: number) =>
-    forge.get(`/repos/${owner}/${name}/pulls`, {
+    forgejo.get(`/repos/${owner}/${name}/pulls`, {
       // The open set, verified live 2026-11-18 against the deployed
       // route (x-total-count answers the open set, not every PR ever):
       // the walk's budget scales with open PRs, not history.
@@ -192,41 +192,41 @@ const forgeReads = (forge: ReturnType<typeof forgeClient>) => ({
       limit,
     }),
   prRecord: (owner: string, name: string, index: number) =>
-    forge.get(`/repos/${owner}/${name}/pulls/${index}`),
+    forgejo.get(`/repos/${owner}/${name}/pulls/${index}`),
   reviewsOf: (owner: string, name: string, index: number, limit: number) =>
-    forge.get(`/repos/${owner}/${name}/pulls/${index}/reviews`, { limit }),
+    forgejo.get(`/repos/${owner}/${name}/pulls/${index}/reviews`, { limit }),
   commitStatuses: (owner: string, name: string, sha: string, limit: number) =>
-    forge.get(`/repos/${owner}/${name}/commits/${sha}/statuses`, { limit }),
+    forgejo.get(`/repos/${owner}/${name}/commits/${sha}/statuses`, { limit }),
   branchesOf: (owner: string, name: string, page: number, limit: number) =>
-    forge.get(`/repos/${owner}/${name}/branches`, { page, limit }),
+    forgejo.get(`/repos/${owner}/${name}/branches`, { page, limit }),
   runsOfHead: (owner: string, name: string, headSha: string, limit: number) =>
-    forge.get(`/repos/${owner}/${name}/actions/runs`, {
+    forgejo.get(`/repos/${owner}/${name}/actions/runs`, {
       head_sha: headSha,
       limit,
     }),
   runRecord: (owner: string, name: string, runId: number) =>
-    forge.get(`/repos/${owner}/${name}/actions/runs/${runId}`),
+    forgejo.get(`/repos/${owner}/${name}/actions/runs/${runId}`),
   runJobs: (owner: string, name: string, runId: number) =>
-    forge.get(`/repos/${owner}/${name}/actions/runs/${runId}/jobs`),
+    forgejo.get(`/repos/${owner}/${name}/actions/runs/${runId}/jobs`),
   jobLog: (owner: string, name: string, runId: number, jobId: number) =>
-    forge.getLog(
+    forgejo.getLog(
       `/repos/${owner}/${name}/actions/runs/${runId}/jobs/${jobId}/logs`,
       { max_bytes: LOG_TAIL_BYTES },
     ),
   // The hooks read (PRJ-542): the missing-hook self-diagnosis's read,
   // one hooks list per watched repo per diagnosis round.
   hooksOf: (owner: string, name: string) =>
-    forge.get(`/repos/${owner}/${name}/hooks`),
+    forgejo.get(`/repos/${owner}/${name}/hooks`),
 });
 
-// The opt-in sources beside the forge source: the Slack source when the
+// The opt-in sources beside the Forgejo source: the Slack source when the
 // config's slack block is present (the linear leg's opt-in pattern — an
 // absent block is silent; a block that cannot be served has said why on
 // its named line, and the other sources carry on alone), and the GitHub
 // source when its block is present (a daemon without the block never
 // sees the source at all). Both register through the kernel's source
 // contract, so their watches ride the same registry and tool surface as
-// the forge's.
+// the Forgejo source's.
 const optInSources = (
   watcherOptions: Record<string, unknown>,
   debug: Debug,
@@ -246,11 +246,11 @@ const optInSources = (
   };
 };
 
-// The forge source over the composition's reads, with the ingest half
+// The Forgejo source over the composition's reads, with the ingest half
 // beside it: the queue's entries drain at each pass ahead of the REST
 // reads (PRJ-542).
-const forgeSourceFor = (
-  reads: ReturnType<typeof forgeReads>,
+const forgejoSourceFor = (
+  reads: ReturnType<typeof forgejoReads>,
   debug: Debug,
   ingest: unknown,
 ): ForgejoSource =>
@@ -272,7 +272,7 @@ const forgeSourceFor = (
 // walk, and the per-repo sync; its afterPass stage rides the kernel's
 // pass below.
 const projectionFor = (
-  reads: ReturnType<typeof forgeReads>,
+  reads: ReturnType<typeof forgejoReads>,
   dbPath: string,
   debug: Debug,
   getKernel: () => unknown,
@@ -313,7 +313,7 @@ const kernelFor = (
     afterPass: projectionSync.afterPass as never,
   });
 
-// The PagerDuty source built beside the forge client, polling the same
+// The PagerDuty source built beside the Forgejo client, polling the same
 // pass through the kernel's legacy leg. Null when the config read
 // cannot serve the source (readConfig has already said why on its
 // named line).

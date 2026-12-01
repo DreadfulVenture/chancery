@@ -20,7 +20,7 @@ import {
   readStamps,
   settle,
   stampedWatches,
-  startForgeFake,
+  startForgejoFake,
   startLinear,
   tool,
   waitFor,
@@ -33,11 +33,11 @@ test("a post-registration ticket change wakes its mapped target exactly once, wi
   // pass re-reads it.
   state.issues = [mkIssue({ identifier: "PRJ-100" })];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-director", metadata: {} }]);
     const bootAt = Date.now();
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [
@@ -124,16 +124,16 @@ test("a post-registration ticket change wakes its mapped target exactly once, wi
     });
   } finally {
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a change whose timestamp predates the registration cursor wakes nothing, even served past the wire filter", async () => {
   const state = lnState();
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -171,7 +171,7 @@ test("a change whose timestamp predates the registration cursor wakes nothing, e
     });
   } finally {
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a new comment wakes once by its own id, spends the bump's change marker, and the comment body never rides the mail", async () => {
@@ -192,10 +192,10 @@ test("a new comment wakes once by its own id, spends the bump's change marker, a
     }),
   ];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -253,7 +253,7 @@ test("a new comment wakes once by its own id, spends the bump's change marker, a
     });
   } finally {
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("an already-spent comment's later bump wakes as the ticket's own change, not a second comment wake", async () => {
@@ -261,10 +261,10 @@ test("an already-spent comment's later bump wakes as the ticket's own change, no
   const issueId = "9f1b2c3d-0000-4000-8000-000000000abc";
   state.issues = [mkIssue({ id: issueId })];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -307,7 +307,7 @@ test("an already-spent comment's later bump wakes as the ticket's own change, no
     });
   } finally {
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the walk pages around the fake's clamp, and a complete read ratchets the cursor forward", async () => {
@@ -325,10 +325,10 @@ test("the walk pages around the fake's clamp, and a complete read ratchets the c
     }),
   ];
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: LN_TOKEN,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -362,7 +362,7 @@ test("the walk pages around the fake's clamp, and a complete read ratchets the c
     });
   } finally {
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("composed directly: the leg's pass budget stops the walk after its in-flight read; what it read still settles and the cursor holds", async () => {
@@ -547,7 +547,7 @@ test("a query-level api error or an outage keeps its pass, names the route, and 
     }
     state.issues = [mkIssue({ updatedAt: new Date().toISOString() })];
     const ln = await startLinear(state);
-    const forge = await startForgeFake();
+    const forgejo = await startForgejoFake();
     const logged: string[] = [];
     const original = console.error;
     console.error = (...args: unknown[]) => {
@@ -555,7 +555,7 @@ test("a query-level api error or an outage keeps its pass, names the route, and 
     };
     try {
       const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-      fixture.ctx.options = optionsWith(forge.url, {
+      fixture.ctx.options = optionsWith(forgejo.url, {
         token: LN_TOKEN,
         url: ln.url,
         projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -595,14 +595,14 @@ test("a query-level api error or an outage keeps its pass, names the route, and 
     } finally {
       console.error = original;
       await ln.close();
-      await forge.close();
+      await forgejo.close();
     }
   }
 });
-test("a missing token disables the linear source with its named line; the forge source still stands", async () => {
+test("a missing token disables the linear source with its named line; the Forgejo source still stands", async () => {
   const state = lnState();
   const ln = await startLinear(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -610,7 +610,7 @@ test("a missing token disables the linear source with its named line; the forge 
   };
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: undefined,
       url: ln.url,
       projects: [{ project: PROJECT_ID, wake: "ses-1" }],
@@ -626,7 +626,7 @@ test("a missing token disables the linear source with its named line; the forge 
           ),
           logged.join("\n"),
         );
-        // The forge source stands: its tools are registered and a watch
+        // The Forgejo source stands: its tools are registered and a watch
         // registers against them.
         assert.ok(tool(fixture, "watcher_register"));
         const reply = JSON.parse(
@@ -649,6 +649,6 @@ test("a missing token disables the linear source with its named line; the forge 
   } finally {
     console.error = original;
     await ln.close();
-    await forge.close();
+    await forgejo.close();
   }
 });

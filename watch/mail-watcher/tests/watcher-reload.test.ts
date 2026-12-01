@@ -7,18 +7,18 @@ import {
   NAMED,
   boot,
   fakeContext,
-  forgeState,
+  forgejoState,
   makeRun,
   settle,
   stampedWatches,
-  startForge,
+  startForgejo,
   tool,
   waitFor,
   withEnv,
 } from "./watcher-suite.ts";
-test("a forge outage logs and waits; the next pass still delivers", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+test("a Forgejo outage logs and waits; the next pass still delivers", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.runs.set(
       18197,
@@ -26,7 +26,7 @@ test("a forge outage logs and waits; the next pass still delivers", async () => 
     );
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -49,12 +49,12 @@ test("a forge outage logs and waits; the next pass still delivers", async () => 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a reload re-adopts stamped watches and spent verdicts stay spent", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA_ONE = "49583ae5f3f234e83f61027992b56271acbf1ffa";
     const SHA_TWO = "879fe5e67e4dbcdb277b5372abd39c7c5ceae1de";
@@ -92,7 +92,7 @@ test("a reload re-adopts stamped watches and spent verdicts stay spent", async (
         { id: "ses-old", metadata: { chancery: { watches: [preexisting] } } },
         { id: "ses-plain", metadata: {} },
       ],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -123,12 +123,12 @@ test("a reload re-adopts stamped watches and spent verdicts stay spent", async (
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a deleted session stops delivering", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.prHeads.set("43", "6ee1211ada380e55f6a580c7cc20ec673b7b320b");
     state.runs.set(
@@ -137,7 +137,7 @@ test("a deleted session stops delivering", async () => {
     );
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -154,6 +154,6 @@ test("a deleted session stops delivering", async () => {
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

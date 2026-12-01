@@ -1,4 +1,4 @@
-// The forge source's config: the watcher options block (the source's
+// The Forgejo source's config: the watcher options block (the source's
 // namespace is the block's own keys — today's surface) plus the
 // adapter's environment. The data source is the Forgejo REST API
 // directly (the operator's ruling on #89, superseding the MCP surface
@@ -40,7 +40,7 @@ function debugOf() {
 const DEFAULT_POLL_SECONDS = 30;
 
 // Config rides the operator's opencode config surface: the plugin's entry
-// options (options.watcher of a plugins entry) for the forge's base url
+// options (options.watcher of a plugins entry) for Forgejo's base url
 // and token, the poll cadence, and the projection's database file, with
 // every one of them also readable from the process environment the host
 // runs with (options winning per key) — the environment names being the
@@ -58,66 +58,66 @@ const defaultDbPath = () => {
   return `${state}/forgejo-watcher/pr-state.db`;
 };
 
-// The forge source's side of the watcher config: the watcher options
+// The Forgejo source's side of the watcher config: the watcher options
 // block (the source's namespace is the block's own keys — today's
 // surface) plus the adapter's environment. The thrown messages are the
 // source's ready reasons, named once.
 const readConfigOf = (watcher) => {
   const options = isRecord(watcher) ? watcher : {};
   const env = typeof process === "object" ? process.env : {};
-  const forgeUrl = forgeUrlOf(options, env);
-  const token = forgeTokenOf(options, env);
+  const forgejoUrl = forgejoUrlOf(options, env);
+  const token = forgejoTokenOf(options, env);
   const pollMs = pollMsOf(options, env);
   const dbPath = dbPathOf(options, env);
   return {
-    forge: { url: forgeUrl, token },
+    forgejo: { url: forgejoUrl, token },
     pollMs,
     dbPath,
   };
 };
 
-// The forge base url: the plugins entry's forgeUrl, or the adapter's
+// The Forgejo base url: the plugins entry's forgejoUrl, or the adapter's
 // FORGEJO_BASE_URL in the host's environment. The base keeps the origin
 // and any mount path (a reverse-proxy prefix), trailing slashes
 // trimmed: the REST client composes the /api/v1 routes under it, so a
-// forge served at a subpath composes cleanly and a root-hosted forge
+// Forgejo served at a subpath composes cleanly and a root-hosted Forgejo
 // carries none.
-const forgeUrlOf = (options, env) => {
-  const rawForgeUrl = options.forgeUrl ?? env.FORGEJO_BASE_URL;
+const forgejoUrlOf = (options, env) => {
+  const rawForgejoUrl = options.forgejoUrl ?? env.FORGEJO_BASE_URL;
   if (
-    typeof rawForgeUrl !== "string" ||
-    rawForgeUrl.trim() === "" ||
-    rawForgeUrl.trim() === "null"
+    typeof rawForgejoUrl !== "string" ||
+    rawForgejoUrl.trim() === "" ||
+    rawForgejoUrl.trim() === "null"
   ) {
     throw new Error(
-      "[forgejo-watcher] no forge base url — set options.watcher.forgeUrl on the watcher's plugins entry, or FORGEJO_BASE_URL in the host's environment (the adapter's own variable); the watcher is off",
+      "[forgejo-watcher] no Forgejo base url — set options.watcher.forgejoUrl on the watcher's plugins entry, or FORGEJO_BASE_URL in the host's environment (the adapter's own variable); the watcher is off",
     );
   }
   try {
-    const parsed = new URL(rawForgeUrl.trim());
+    const parsed = new URL(rawForgejoUrl.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error("not http(s)");
     }
     return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
   } catch {
     throw new Error(
-      `[forgejo-watcher] watcher forgeUrl must be the forge's http(s) base url (got ${JSON.stringify(rawForgeUrl)})`,
+      `[forgejo-watcher] watcher forgejoUrl must be Forgejo's http(s) base url (got ${JSON.stringify(rawForgejoUrl)})`,
     );
   }
 };
 
-const forgeTokenOf = (options, env) => {
-  const rawForgeToken = options.forgeToken ?? env.FORGEJO_TOKEN;
+const forgejoTokenOf = (options, env) => {
+  const rawForgejoToken = options.forgejoToken ?? env.FORGEJO_TOKEN;
   if (
-    typeof rawForgeToken !== "string" ||
-    rawForgeToken.trim() === "" ||
-    rawForgeToken.trim() === "null"
+    typeof rawForgejoToken !== "string" ||
+    rawForgejoToken.trim() === "" ||
+    rawForgejoToken.trim() === "null"
   ) {
     throw new Error(
-      "[forgejo-watcher] no forge token — set options.watcher.forgeToken on the watcher's plugins entry, or FORGEJO_TOKEN in the host's environment (the adapter's own variable); the watcher is off",
+      "[forgejo-watcher] no Forgejo token — set options.watcher.forgejoToken on the watcher's plugins entry, or FORGEJO_TOKEN in the host's environment (the adapter's own variable); the watcher is off",
     );
   }
-  return rawForgeToken.trim();
+  return rawForgejoToken.trim();
 };
 
 const pollMsOf = (options, env) => {
@@ -148,7 +148,7 @@ const dbPathOf = (options, env) => {
   return rawDbPath === undefined ? defaultDbPath() : rawDbPath.trim();
 };
 
-// The forge source's ready: the config read, as an ok/ok:false verdict.
+// The Forgejo source's ready: the config read, as an ok/ok:false verdict.
 // The plugin's setup calls it first (a false verdict throws — the plugin
 // is off, today's behavior), and the kernel calls it again at
 // construction; the same block reads the same answer.

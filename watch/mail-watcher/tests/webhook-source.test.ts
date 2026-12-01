@@ -5,7 +5,7 @@ import { createIngestQueue } from "../webhook-events.ts";
 import type { AdoptedWatch, WatchCursor, WatchEvent } from "../kernel.ts";
 import type { IngestEntry } from "../webhook-events.ts";
 
-// The forge source's webhook half (PRJ-542): the drain runs before the
+// The Forgejo source's webhook half (PRJ-542): the drain runs before the
 // API read, the dedupe ids survive run reuse and replay, each family's
 // markers absorb the other path's wake, and the baseline race leaves
 // the queue's entries to the watch that can consume them. Local fakes

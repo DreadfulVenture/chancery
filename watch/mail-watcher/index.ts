@@ -1,14 +1,14 @@
 // The Forgejo watcher (PRJ-244), split PRJ-540: the family's first
 // source adapter on the watcher kernel (kernel.ts). This file is the plugin entry
 // only — the credential-free half that runs inside opencode sessions.
-// Since the split, the forge reads (and every source's reads) leave the
+// Since the split, the Forgejo reads (and every source's reads) leave the
 // opencode process entirely, per the operator's ruling: the tokens live
 // in the standalone watcher daemon's own secrets file, the daemon does
 // all the polling, and the tools here proxy to it over a local route
-// that carries no forge credentials. The seams:
+// that carries no Forgejo credentials. The seams:
 //
 // - daemon/composition.ts — the composition the daemon runs: the config
-//   read, the REST client and the reads built over it, the forge source
+//   read, the REST client and the reads built over it, the Forgejo source
 //   (forgejo-source.ts) beside the slack and github sources, the
 //   projection's wiring (projection-sync.ts), and the kernel
 //   (kernel.ts) with the legacy legs (pagerduty.ts, linear.ts);
@@ -22,7 +22,7 @@
 //   (route-client.ts), and the tool registration;
 // - tools.ts — the family's tool surface: watcher_register/list/forget,
 //   the batched reviewer's wait (watcher_wait_reviews, PRJ-403), and
-//   the projection's forge_state, schemas and result strings
+//   the projection's forgejo_state, schemas and result strings
 //   byte-identical to the pre-split tools, execute handlers proxying to
 //   the route.
 //

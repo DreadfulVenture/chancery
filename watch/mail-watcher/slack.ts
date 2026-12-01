@@ -1,8 +1,8 @@
 // The Slack source: the watcher's third source on the kernel's source
-// contract (the forge source first, github second — the forge source's
+// contract (the Forgejo source first, github second — the Forgejo source's
 // registration shape, not a legacy leg). A session subscribes to a
 // channel by watcher_register
-// (kind "slack-channel", the channel's id as the ref, the forge kinds'
+// (kind "slack-channel", the channel's id as the ref, the Forgejo kinds'
 // registration shape); every message that arrives on the channel after
 // the watch wakes the subscriber once, carrying the message's content,
 // sender, and timestamp.
@@ -36,7 +36,7 @@
 // wider than the page loses its tail. The kernel contract's source
 // cannot hold a cursor back (the delivered markers are the cursor), so
 // settling the served page and naming the loss is the honest shape —
-// the forge pr-reviews source's one-page trade, sized to Slack's
+// the Forgejo pr-reviews source's one-page trade, sized to Slack's
 // maximum. Deeper paging drains bigger bursts and is a later slice.
 //
 // The event is the privacy contract (kernel.ts): the ts as the id, the
@@ -271,7 +271,7 @@ const slackFetch = async (
   }
 };
 
-// The reads the source polls with, over the client (the forge source's
+// The reads the source polls with, over the client (the Forgejo source's
 // injected-reads shape): the channel's history page and the user
 // directory's one row.
 export type SlackReads = {

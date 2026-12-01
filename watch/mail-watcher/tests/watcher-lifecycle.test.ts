@@ -7,20 +7,20 @@ import {
   NAMED,
   boot,
   fakeContext,
-  forgeState,
+  forgejoState,
   makeRun,
   prReadCount,
   routeCount,
   settle,
   stampedWatches,
-  startForge,
+  startForgejo,
   tool,
   waitFor,
   withEnv,
 } from "./watcher-suite.ts";
 test("a pr watch follows its pull request to the close: one terminal event, then the polling stops", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA = "49583ae5f3f234e83f61027992b56271acbf1ffa";
     state.prHeads.set("43", SHA);
@@ -35,7 +35,7 @@ test("a pr watch follows its pull request to the close: one terminal event, then
     );
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -97,12 +97,12 @@ test("a pr watch follows its pull request to the close: one terminal event, then
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("registered on a pull request that is already closed: one terminal event, dissolved at the first pass", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
     state.prHeads.set("43", SHA);
@@ -114,7 +114,7 @@ test("registered on a pull request that is already closed: one terminal event, d
     state.runs.set(18197, makeRun({ status: "success", commit_sha: SHA }));
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -146,12 +146,12 @@ test("registered on a pull request that is already closed: one terminal event, d
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a pull request that never closes keeps the CI deliveries flowing with no lifecycle event", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA_ONE = "49583ae5f3f234e83f61027992b56271acbf1ffa";
     const SHA_TWO = "879fe5e67e4dbcdb277b5372abd39c7c5ceae1de";
@@ -167,7 +167,7 @@ test("a pull request that never closes keeps the CI deliveries flowing with no l
     );
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -217,19 +217,19 @@ test("a pull request that never closes keeps the CI deliveries flowing with no l
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a lifecycle event says the state alone when the server answer carries no timestamp", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA = "49583ae5f3f234e83f61027992b56271acbf1ffa";
     state.prHeads.set("43", SHA);
     state.prStates.set("43", { state: "closed", merged: true });
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -253,12 +253,12 @@ test("a lifecycle event says the state alone when the server answer carries no t
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a pr watch's lifecycle stamp write that throws after it was applied still mails the close once", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA = "49583ae5f3f234e83f61027992b56271acbf1ffa";
     state.prHeads.set("43", SHA);
@@ -270,7 +270,7 @@ test("a pr watch's lifecycle stamp write that throws after it was applied still 
     state.runs.set(18197, makeRun({ status: "running", commit_sha: SHA }));
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     const update = fixture.ctx.session.update;
     let writes = 0;
@@ -300,19 +300,19 @@ test("a pr watch's lifecycle stamp write that throws after it was applied still 
     });
     assert.deepEqual(stampedWatches(fixture, "ses-1"), []);
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a branch watch resolves the branch commit; a deleted branch never expires the watch", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
     state.branches = [{ name: "main", sha: SHA }];
     state.runs.set(18197, makeRun({ commit_sha: SHA }));
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -344,6 +344,6 @@ test("a branch watch resolves the branch commit; a deleted branch never expires 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

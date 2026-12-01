@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { boot as harnessBoot } from "./watcher-harness.ts";
 
-// The GitHub source (github.ts) as the forge watches' test files host its
-// side: setup() reads the operator's config — the forge legs it always
+// The GitHub source (github.ts) as the Forgejo watches' test files host its
+// side: setup() reads the operator's config — the Forgejo legs it always
 // carried, plus the github block (token, optional api base) — and polls
 // the fake GitHub REST server here on 127.0.0.1. The fake serves the
 // pulls/issues/reviews/comments routes, the branch record, and a head
@@ -17,8 +17,8 @@ import { boot as harnessBoot } from "./watcher-harness.ts";
 // run proven (review 346's 16410). Nothing reads the github api until a
 // watch registers (tool-registered kinds poll through the registry), so
 // every test registers through the real watcher_register tool first. The
-// forge legs the watcher always runs beside this source answer from a
-// loopback fake of their own (startForgeFake), so no test in this file
+// Forgejo legs the watcher always runs beside this source answer from a
+// loopback fake of their own (startForgejoFake), so no test in this file
 // dials DNS: every fixture url is loopback, and no test leaves the
 // loopback fakes or writes outside tmpdir.
 
@@ -238,12 +238,12 @@ export async function startGithub(state: GhState) {
   };
 }
 
-// The forge legs' loopback fake: the watcher always runs its forge side
+// The Forgejo legs' loopback fake: the watcher always runs its Forgejo side
 // beside the github one (the config throws without it), and the answer
 // here is an empty JSON array for every /api/v1 route — an empty open-PR
-// list for the projection's walk — so nothing here ever reaches a forge
-// verdict, and every read the forge legs make stays on the loopback.
-export async function startForgeFake() {
+// list for the projection's walk — so nothing here ever reaches a Forgejo
+// verdict, and every read the Forgejo legs make stays on the loopback.
+export async function startForgejoFake() {
   const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end("[]");
@@ -348,7 +348,7 @@ export function fakeContext(
   return { ctx, tools, sessions, mails };
 }
 
-export const TOKEN = "forge-token";
+export const TOKEN = "forgejo-token";
 export const GH_TOKEN = "gh-token";
 // The projection's default db path would land in the operator's real
 // state home; a sandboxed db keeps the header's no-writes-outside-tmpdir
@@ -358,12 +358,12 @@ export const DB_PATH = join(
   "pr-state.db",
 );
 
-// The watcher's plugins entry: the forge legs pointed at the loopback
+// The watcher's plugins entry: the Forgejo legs pointed at the loopback
 // fake every test starts, plus the github block under test.
-export const optionsWith = (forgeUrl: string, github: unknown) => ({
+export const optionsWith = (forgejoUrl: string, github: unknown) => ({
   watcher: {
-    forgeUrl,
-    forgeToken: TOKEN,
+    forgejoUrl,
+    forgejoToken: TOKEN,
     dbPath: DB_PATH,
     ...(github !== undefined ? { github } : {}),
   },

@@ -2,12 +2,12 @@
 // discriminator; a source does not mint its own tools:
 // watcher_register / watcher_list / watcher_forget, the batched
 // reviewer's wait (watcher_wait_reviews, PRJ-403), and the projection's
-// forge_state. Since the split (PRJ-540) the tools hold no kernel and
+// forgejo_state. Since the split (PRJ-540) the tools hold no kernel and
 // no credential: the schemas and the result strings are today's,
 // byte-identical, and the execute handlers proxy to the watcher
 // daemon's local route with the calling session's id.
 
-// The batched wait's kind: the one the tool arms, served in the forge
+// The batched wait's kind: the one the tool arms, served in the Forgejo
 // source's waitKinds and refused by watcher_register.
 import { WAIT_REVIEW_KIND } from "./forgejo-wait.ts";
 
@@ -208,9 +208,9 @@ const forgetToolOf = (route) => ({
 // board lives behind the daemon's route now; the answer's shape is
 // today's.
 const stateToolOf = (route) => ({
-  name: "forge_state",
+  name: "forgejo_state",
   description:
-    "The forgejo watcher's PR-state projection: for each watched repo, every open pull request, its reviews, and its head's CI statuses, as the last poll pass read them — the whole board in one call instead of a scour of forge reads. This is a mirror, not the forge: every row is exactly as stale as its syncedAt says, and a decision that needs point-truth takes a live forge read, not this projection.",
+    "The forgejo watcher's PR-state projection: for each watched repo, every open pull request, its reviews, and its head's CI statuses, as the last poll pass read them — the whole board in one call instead of a scour of Forgejo reads. This is a mirror, not Forgejo itself: every row is exactly as stale as its syncedAt says, and a decision that needs point-truth takes a live Forgejo read, not this projection.",
   input: stateSchema,
   execute: async (raw) => {
     const repo = String(raw?.repo ?? "").trim();
@@ -221,7 +221,7 @@ const stateToolOf = (route) => ({
 
 // The batched wait (PRJ-403): one call takes a batch of pull requests;
 // each fans into its own watch row when a review is pending right now —
-// an unanswered review request the forge owes a verdict on — and each is
+// an unanswered review request Forgejo owes a verdict on — and each is
 // answered immediately, armed or nothing-pending, never blocking. The
 // armed rows mail once on the verdict landing (the requested reviewer's
 // answer, one mail per row, then the row dissolves); nothing-pending
@@ -230,7 +230,7 @@ const stateToolOf = (route) => ({
 // answer; the mail is the futures'.
 const waitToolOf = (route) => ({
   name: "watcher_wait_reviews",
-  description: `Wait for pending reviews on a batch of pull requests and report into this session as chat mail — the call never blocks. Per pull request the watcher reads its reviews once and answers immediately: a pending review (a review request the forge still owes a verdict — a REQUEST_REVIEW marker with no verdict after it) arms its own watch row, answered here with the row id; the requested reviewer's verdict mails once, one mail per row carrying reviewer, state, id, and url, and the row dissolves. Nothing pending (the latest interaction is already a verdict, or the pull request carries no reviews at all) creates no row and answers here with that latest verdict's reviewer, state, and id — or null when there is none — so the why is said in the result. A pull request that closes while its row is armed mails the close (merged, or closed unmerged) the same way. Entries are independent: a forge read that cannot run refuses that entry named and arms nothing, never spending the batch; re-calling an armed pull request returns its existing row; at most 20 pull requests per call.`,
+  description: `Wait for pending reviews on a batch of pull requests and report into this session as chat mail — the call never blocks. Per pull request the watcher reads its reviews once and answers immediately: a pending review (a review request Forgejo still owes a verdict — a REQUEST_REVIEW marker with no verdict after it) arms its own watch row, answered here with the row id; the requested reviewer's verdict mails once, one mail per row carrying reviewer, state, id, and url, and the row dissolves. Nothing pending (the latest interaction is already a verdict, or the pull request carries no reviews at all) creates no row and answers here with that latest verdict's reviewer, state, and id — or null when there is none — so the why is said in the result. A pull request that closes while its row is armed mails the close (merged, or closed unmerged) the same way. Entries are independent: a Forgejo read that cannot run refuses that entry named and arms nothing, never spending the batch; re-calling an armed pull request returns its existing row; at most 20 pull requests per call.`,
   input: waitSchema,
   execute: async (raw, context) => {
     const input = raw || {};

@@ -17,7 +17,7 @@ import {
   readStamps,
   settle,
   stampedWatches,
-  startForgeFake,
+  startForgejoFake,
   startPagerduty,
   tool,
   waitFor,
@@ -29,7 +29,7 @@ test("the delivered map prunes what the read window can never bring back", async
   // keeps the marker and does not re-wake.
   state.incidents = [mkIncident({ id: "PT_FRESH" })];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([
       {
@@ -61,7 +61,7 @@ test("the delivered map prunes what the read window can never bring back", async
         },
       },
     ]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -87,14 +87,14 @@ test("the delivered map prunes what the read window can never bring back", async
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a failed prune write defers the pass and keeps what the stamp owns", async () => {
   const state = pdState();
   state.incidents = [mkIncident({ id: "PT_FRESH" })];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -138,7 +138,7 @@ test("a failed prune write defers the pass and keeps what the stamp owns", async
       if (updateCalls === failOn) throw new Error("stamp write exploded");
       return realUpdate(input);
     };
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -177,7 +177,7 @@ test("a failed prune write defers the pass and keeps what the stamp owns", async
   } finally {
     console.error = original;
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the leg's pass budget stops the walk, and everything it read still wakes — once", async () => {
@@ -238,7 +238,7 @@ test("a stamp write that reports failure after applying owes its mail, and the n
   const state = pdState();
   state.incidents = [mkIncident({ id: "PT_OWNED" })];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
     const realUpdate = fixture.ctx.session.update;
@@ -258,7 +258,7 @@ test("a stamp write that reports failure after applying owes its mail, and the n
       }
       return realUpdate(input);
     };
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -287,14 +287,14 @@ test("a stamp write that reports failure after applying owes its mail, and the n
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a stamp write that fails without applying retries the wake without doubling it", async () => {
   const state = pdState();
   state.incidents = [mkIncident({ id: "PT_RETRIED" })];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
     const realUpdate = fixture.ctx.session.update;
@@ -308,7 +308,7 @@ test("a stamp write that fails without applying retries the wake without doublin
       if (updateCalls === failOn) throw new Error("stamp write exploded");
       return realUpdate(input);
     };
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -333,14 +333,14 @@ test("a stamp write that fails without applying retries the wake without doublin
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the passes leave stamp rows the registry does not own exactly as their owner wrote them", async () => {
   const state = pdState();
   state.incidents = [mkIncident({ id: "PT_HYGIENE" })];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const mystery = {
       id: "mystery-row",
@@ -368,7 +368,7 @@ test("the passes leave stamp rows the registry does not own exactly as their own
         },
       },
     ]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -414,14 +414,14 @@ test("the passes leave stamp rows the registry does not own exactly as their own
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a failed delivery logs its failure and never a delivered line", async () => {
   const state = pdState();
   state.incidents = [mkIncident({ id: "PT_MAILFAIL" })];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -443,7 +443,7 @@ test("a failed delivery logs its failure and never a delivered line", async () =
       }
       return realSynthetic(input);
     };
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -477,6 +477,6 @@ test("a failed delivery logs its failure and never a delivered line", async () =
     if (previousSpan === undefined) delete process.env.MEMORY_SPAN_LOG;
     else process.env.MEMORY_SPAN_LOG = previousSpan;
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });

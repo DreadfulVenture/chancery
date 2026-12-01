@@ -172,7 +172,7 @@ const ciReadsOf = (
   client: ReturnType<typeof githubClient>,
 ): Pick<GitHubReads, "branch" | "workflowRuns" | "combinedStatus"> => {
   // A deleted branch answers null, not a throw: the watch keeps its row
-  // and skips the pass, as the forge branch watch does.
+  // and skips the pass, as the Forgejo branch watch does.
   const branch = async (owner: string, repo: string, name: string) => {
     const path = name.split("/").map(encodeURIComponent).join("/");
     try {

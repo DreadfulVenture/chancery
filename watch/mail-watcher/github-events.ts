@@ -63,7 +63,7 @@ export const changeEventOf = (record: ParsedRecord): WatchEvent => ({
 });
 
 // The terminal close: one mail, then the watch dissolves. The fixed id
-// is the forge lifecycle's pattern — the dissolve makes it once-only.
+// is the Forgejo lifecycle's pattern — the dissolve makes it once-only.
 export const closedEventOf = (record: ParsedRecord): WatchEvent => {
   const at = record.merged ? record.mergedAt : record.closedAt;
   return {

@@ -1,11 +1,11 @@
-// The webhook deliveries' event side (PRJ-542): what a verified forge
+// The webhook deliveries' event side (PRJ-542): what a verified Forgejo
 // delivery normalizes to, the dedupe ids those events carry, and the
-// per-repo ingest queue the forge source drains at each pass. The HTTP
+// per-repo ingest queue the Forgejo source drains at each pass. The HTTP
 // half — the receiver that verifies X-Forgejo-Signature before anything
 // here runs — is daemon/webhook-receiver.ts; this module is pure, so
-// the forge source reads the same shapes the receiver writes.
+// the Forgejo source reads the same shapes the receiver writes.
 //
-// The forge family's dedupe ids are content-derived (the plan's ruling):
+// The Forgejo family's dedupe ids are content-derived (the plan's ruling):
 // they survive run reuse on reruns and status reversals, where the REST
 // rows' plain ids would absorb a reused run's second terminal status:
 //
@@ -16,21 +16,21 @@
 // `<action>` and `<run.updated>` are the webhook payload's own `action`
 // and the run record's `updated_at`, read verbatim — the receiver never
 // invents a status name, and a rerun's fresh updated_at makes the same
-// run id a fresh marker. The REST side of the forge source absorbs
+// run id a fresh marker. The REST side of the Forgejo source absorbs
 // across the two id families (source.ts's poll): a review or run either
 // path delivered first stops the other from waking it twice.
 //
-// The payload shapes are the forge's GitHub-compatible webhook records,
+// The payload shapes are Forgejo's GitHub-compatible webhook records,
 // verified live on Forgejo 17.0.2: the per-status workflow run/job
 // events (workflow_run, workflow_job), not the deprecated action-run
 // ones. A shape this module does not recognize normalizes to nothing —
 // the receiver answers the delivery and the REST read carries on; a
-// poll that cannot read the forge never invents a verdict, and a
+// poll that cannot read Forgejo never invents a verdict, and a
 // delivery it cannot name never queues one.
 
 import { isRecord, type Debug, type WatchEvent } from "./kernel.ts";
 
-// The Actions statuses the wake family reads, shared with the forge
+// The Actions statuses the wake family reads, shared with the Forgejo
 // source's REST boundary (one vocabulary for the wire's two doors).
 export const TERMINAL_STATUSES = new Set([
   "success",
@@ -142,7 +142,7 @@ export const createIngestQueue = ({
 // The delivery's repo: the payload's repository record, full_name
 // first, owner/name assembled behind it. Both sides read lowercase —
 // the ingest queue keys by this name and the registered watch's repo
-// is canonicalized the same way at registration (the forge source's
+// is canonicalized the same way at registration (the Forgejo source's
 // normalize), so a case-mismatched spelling can never miss a
 // delivery. No record, no repo, no event.
 const repoNameOf = (repository: unknown): string | null => {
@@ -169,7 +169,7 @@ const intOf = (value: unknown): number | undefined =>
 const stringOf = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() !== "" ? value : undefined;
 
-// The pull request payload's index: the forge carries it on the
+// The pull request payload's index: Forgejo carries it on the
 // pull_request record itself (number, the GitHub-compatible field;
 // index behind it, the REST record's name).
 const prIndexOf = (pull: Record<string, unknown>): number | undefined =>
@@ -220,7 +220,7 @@ export const normalizeForgejoDelivery = (
   }
 
   // The job family (workflow_job): the per-status job events the v17
-  // forge emits beside the run events. A job's status change is not a
+  // Forgejo emits beside the run events. A job's status change is not a
   // wake this watcher carries — the verdict is the run's — so the
   // delivery answers and nothing is queued.
   return null;

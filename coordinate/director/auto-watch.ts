@@ -153,7 +153,7 @@ const GITHUB_HOSTS = new Set([
 ]);
 // Hosted services that are never a Forgejo host: a Forgejo branch watch
 // keyed there would poll a repo the watcher's Forgejo does not hold.
-const NON_FORGE_HOSTS = new Set(["gitlab.com", "bitbucket.org"]);
+const UNWATCHED_HOSTS = new Set(["gitlab.com", "bitbucket.org"]);
 
 // The `forgejoHosts` option, lowercased to match remoteOf's host;
 // undefined when the option is not a list, which keeps the unset mode.
@@ -287,10 +287,10 @@ async function watchRepoOf(
     };
   if (GITHUB_HOSTS.has(remote.host))
     return { repo: remote.slug, kind: "github-branch" };
-  if (NON_FORGE_HOSTS.has(remote.host))
+  if (UNWATCHED_HOSTS.has(remote.host))
     return {
       registered: false,
-      reason: `the worktree's origin remote is on ${remote.host}, which neither the forge source nor the GitHub source watches`,
+      reason: `the worktree's origin remote is on ${remote.host}, which neither the Forgejo source nor the GitHub source watches`,
     };
   if (forgejoHosts && !forgejoHosts.has(remote.host))
     return {

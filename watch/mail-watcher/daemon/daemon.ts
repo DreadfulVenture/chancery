@@ -1,16 +1,16 @@
 // The watcher daemon's main (PRJ-540). The product runs standalone: it
-// holds the forge and source tokens in its own environment (the
+// holds the Forgejo and source tokens in its own environment (the
 // deployment's secrets file), reads its watcher block from its own
 // config file, talks to the host opencode server over its session API,
 // and serves the credential-free local route the session-side tools
 // proxy to. Nothing here ever runs inside an opencode process — that is
-// the operator's ruling: forge reads leave the opencode environment.
+// the operator's ruling: Forgejo reads leave the opencode environment.
 //
 // Config surface, in the daemon's own names:
 //
 // - WATCHER_CONFIG (or --config <path>): the watcher block as JSON —
 //   the same shape the plugin's options.watcher carried before the
-//   split (forgeUrl, pollSeconds, dbPath, the slack/github/pagerduty/
+//   split (forgejoUrl, pollSeconds, dbPath, the slack/github/pagerduty/
 //   linear blocks). The secrets are NOT this file's job: every source
 //   reads its token from the environment first (FORGEJO_TOKEN,
 //   SLACK_TOKEN, GITHUB_TOKEN, PAGERDUTY_TOKEN, the linear token), so
@@ -113,11 +113,11 @@ export const startDaemon = async ({
 };
 
 // The webhook receiver (PRJ-542): the daemon's second server, the
-// forge's deliveries in, the verified payloads pushed into the
+// Forgejo's deliveries in, the verified payloads pushed into the
 // composition's ingest queue. Fail closed on an empty secret — the
 // receiver still serves, and every delivery answers the named 403,
 // so a deployment that forgot WATCHER_WEBHOOK_SECRET sees the reason
-// in the forge's delivery history instead of silence.
+// in Forgejo's delivery history instead of silence.
 const startReceiver = (
   composition: { ingest: unknown; debug: unknown },
   input: { bind: string; port: number; secret: string },
@@ -131,7 +131,7 @@ const startReceiver = (
   });
 };
 
-// The missing-hook self-diagnosis (PRJ-542): watched forge repos
+// The missing-hook self-diagnosis (PRJ-542): watched Forgejo repos
 // whose hooks read names no active hook at this receiver's url are
 // said on their line — the hand registration the deployment owns.
 // The stated webhookUrl (a non-secret knob in the watcher block)

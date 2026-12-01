@@ -16,11 +16,11 @@ import {
   openReader,
   plain,
   settle,
-  startForge,
+  startForgejo,
   waitFor,
 } from "./projection-suite.ts";
 
-test("a pass mirrors the forge's open pull requests, their reviews, and their head statuses", async () => {
+test("a pass mirrors Forgejo's open pull requests, their reviews, and their head statuses", async () => {
   const state = mcpState();
   const sha43 = `s43${"3".repeat(36)}`;
   const sha44 = `s44${"4".repeat(36)}`;
@@ -51,12 +51,12 @@ test("a pass mirrors the forge's open pull requests, their reviews, and their he
       statuses: [{ context: "ci/test", state: "failure", flavor: "state" }],
     }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -152,7 +152,7 @@ test("a pass mirrors the forge's open pull requests, their reviews, and their he
         ],
       );
       // A merged pull request closes in place on the sweep's direct
-      // word: pr 44 merges on the forge, pr 45 opens, pr 43's title
+      // word: pr 44 merges on Forgejo, pr 45 opens, pr 43's title
       // changes. The list stops naming 44; the direct read closes it.
       state.repos.set("acme/widgets", [
         makePr({
@@ -242,7 +242,7 @@ test("a pass mirrors the forge's open pull requests, their reviews, and their he
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("every row is stamped: a re-read row's syncedAt advances and its first logged_at keeps", async () => {
@@ -255,12 +255,12 @@ test("every row is stamped: a re-read row's syncedAt advances and its first logg
       statuses: [{ context: "ci/test", state: "success" }],
     }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -313,7 +313,7 @@ test("every row is stamped: a re-read row's syncedAt advances and its first logg
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the wake and the projection share the pass's reads: one reviews read serves both", async () => {
@@ -322,12 +322,12 @@ test("the wake and the projection share the pass's reads: one reviews read serve
     makePr({ index: 43 }),
     makePr({ index: 44 }),
   ]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -389,19 +389,19 @@ test("the wake and the projection share the pass's reads: one reviews read serve
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("unwatched repos project nothing", async () => {
   const state = mcpState();
   state.repos.set("acme/widgets", [makePr({ index: 43 })]);
   state.repos.set("acme/other", [makePr({ index: 7 })]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -437,18 +437,18 @@ test("unwatched repos project nothing", async () => {
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a response zod refuses never touches the projection; a failed read keeps the rows it would replace", async () => {
   const state = mcpState();
   state.repos.set("acme/widgets", [makePr({ index: 43, title: "the truth" })]);
-  const forge = await startForge(state);
+  const forgejo = await startForgejo(state);
   const dbPath = newDb();
   try {
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      fixtureOptions(dbPath, forge.url),
+      fixtureOptions(dbPath, forgejo.url),
     );
     const cleanup = await boot(fixture);
     try {
@@ -493,7 +493,7 @@ test("a response zod refuses never touches the projection; a failed read keeps t
         1,
         kept.join("\n"),
       );
-      // The read recovers: the mirror lands the forge's current answer.
+      // The read recovers: the mirror lands Forgejo's current answer.
       state.listFails = false;
       state.repos.set("acme/widgets", [
         makePr({ index: 43, title: "the newer truth" }),
@@ -507,6 +507,6 @@ test("a response zod refuses never touches the projection; a failed read keeps t
       await cleanup?.();
     }
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

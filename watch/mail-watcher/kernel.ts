@@ -589,7 +589,7 @@ const spendBaseline = async (
   if (spent === false) return;
   watch.baseline = undefined;
   for (const id of ids) watch.delivered[id] = true;
-  // The family's historical op name for the spend — the forge source's
+  // The family's historical op name for the spend — the Forgejo source's
   // pr-reviews is the spender this slice — kept so the MEMORY_SPAN_LOG
   // debug surface reads exactly as before.
   state.debug("review.baseline.spent", { id: watch.id, count: ids.length });

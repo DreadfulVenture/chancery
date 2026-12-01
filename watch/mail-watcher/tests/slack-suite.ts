@@ -14,16 +14,16 @@ import {
   tsValue,
 } from "../slack.ts";
 
-// The Slack source as the forge watches' test files host its side:
-// setup() reads the operator's config — the forge legs it always
+// The Slack source as the Forgejo watches' test files host its side:
+// setup() reads the operator's config — the Forgejo legs it always
 // carries, plus the slack block (token, optional api base) — and polls
 // the fake Slack Web API here on 127.0.0.1. The fake serves
 // /api/conversations.history and /api/users.info the way the live
 // endpoints do: the channel filter and the temporal bound (ts strictly
 // after oldest) are honored, the newest message comes first, and the
-// page size clamps what `limit` asked. The forge legs the watcher
+// page size clamps what `limit` asked. The Forgejo legs the watcher
 // always runs beside this source answer from a loopback fake of their
-// own (startForgeFake), so no test in this file dials DNS: every
+// own (startForgejoFake), so no test in this file dials DNS: every
 // fixture url is loopback, and no test leaves the loopback fakes or
 // writes outside tmpdir.
 
@@ -229,13 +229,13 @@ export async function startSlack(state: SlackState) {
   };
 }
 
-// The forge legs' loopback fake: the watcher always runs its forge side
+// The Forgejo legs' loopback fake: the watcher always runs its Forgejo side
 // beside the slack one (the config throws without it), and every pass
 // polls it before the slack source. The answer here is an empty JSON
 // array for every /api/v1 route — an empty open-PR list for the
-// projection's walk — so nothing here ever reaches a forge verdict, and
-// every read the forge legs make stays on the loopback.
-export async function startForgeFake() {
+// projection's walk — so nothing here ever reaches a Forgejo verdict, and
+// every read the Forgejo legs make stays on the loopback.
+export async function startForgejoFake() {
   const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end("[]");
@@ -340,7 +340,7 @@ export function fakeContext(
   return { ctx, tools, sessions, mails };
 }
 
-export const TOKEN = "forge-token";
+export const TOKEN = "forgejo-token";
 export const SLACK_TOKEN = "slack-token";
 export const CHANNEL_ID = "C0123456789";
 // The projection's default db path would land in the operator's real
@@ -351,12 +351,12 @@ export const DB_PATH = join(
   "pr-state.db",
 );
 
-// The watcher's plugins entry: the forge legs pointed at the loopback
+// The watcher's plugins entry: the Forgejo legs pointed at the loopback
 // fake every test starts, plus the slack block under test.
-export const optionsWith = (forgeUrl: string, slack: unknown) => ({
+export const optionsWith = (forgejoUrl: string, slack: unknown) => ({
   watcher: {
-    forgeUrl,
-    forgeToken: TOKEN,
+    forgejoUrl,
+    forgejoToken: TOKEN,
     dbPath: DB_PATH,
     ...(slack !== undefined ? { slack } : {}),
   },

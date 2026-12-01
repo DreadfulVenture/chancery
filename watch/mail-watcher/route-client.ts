@@ -1,5 +1,5 @@
 // The route client (PRJ-540): the plugin side of the split. The tools
-// in an opencode session know no forge credential and no kernel — they
+// in an opencode session know no Forgejo credential and no kernel — they
 // carry the caller's session id and their arguments to the watcher
 // daemon's local route, and render the answer exactly as the in-process
 // kernel's answers rendered before the split (the tool schemas and

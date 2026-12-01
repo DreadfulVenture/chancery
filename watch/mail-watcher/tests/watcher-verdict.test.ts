@@ -8,18 +8,18 @@ import {
   TOKEN,
   boot,
   fakeContext,
-  forgeState,
+  forgejoState,
   makeRun,
   settle,
   stampedWatches,
-  startForge,
+  startForgejo,
   tool,
   waitFor,
   withEnv,
 } from "./watcher-suite.ts";
 test("a terminal run delivers its verdict mail once and marks the stamp", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.runs.set(
       18197,
@@ -31,7 +31,7 @@ test("a terminal run delivers its verdict mail once and marks the stamp", async 
     ]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -94,12 +94,12 @@ test("a terminal run delivers its verdict mail once and marks the stamp", async 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a failure verdict carries per-job states and the failing job's byte-tail log lines", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     // A log larger than one tail window: the mail may only show lines from
     // the last bytes of the log, with the timestamp envelope unwrapped.
@@ -129,7 +129,7 @@ test("a failure verdict carries per-job states and the failing job's byte-tail l
 
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -174,18 +174,18 @@ test("a failure verdict carries per-job states and the failing job's byte-tail l
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a non-terminal or unfamiliar run never delivers; a later terminal state does", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const run = makeRun({ id: 18197, index_in_repo: 62, status: "running" });
     state.runs.set(18197, run);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -212,12 +212,12 @@ test("a non-terminal or unfamiliar run never delivers; a later terminal state do
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a pr watch follows its head across pushes; every run of the head delivers once", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     const SHA_ONE = "49583ae5f3f234e83f61027992b56271acbf1ffa";
     const SHA_TWO = "879fe5e67e4dbcdb277b5372abd39c7c5ceae1de";
@@ -251,7 +251,7 @@ test("a pr watch follows its head across pushes; every run of the head delivers 
 
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -321,6 +321,6 @@ test("a pr watch follows its head across pushes; every run of the head delivers 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

@@ -6,7 +6,7 @@ import { debugOf } from "../config.ts";
 
 // The test harness (PRJ-540): the split's whole shape, with fakes only
 // at the boundaries. The suites drive the watcher through the real
-// watcher_register/list/forget/forge_state tools exactly as before the
+// watcher_register/list/forget/forgejo_state tools exactly as before the
 // split; under the tools, the chain is now the real one:
 //
 //   tool execute → route client → route server → kernel → fake host ctx

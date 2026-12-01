@@ -6,8 +6,8 @@ import { patchStamps, readStamps } from "../index.ts";
 import { boot as harnessBoot } from "./watcher-harness.ts";
 import { PagerDutySource } from "../pagerduty.ts";
 
-// The PagerDuty source (PRJ-426) as the forge watches' test file hosts
-// its side: setup() reads the operator's config — the forge legs it
+// The PagerDuty source (PRJ-426) as the Forgejo watches' test file hosts
+// its side: setup() reads the operator's config — the Forgejo legs it
 // already carried, plus the pagerduty block (token, optional api url,
 // and the service-to-director mapping) — and polls the fake PagerDuty
 // REST server here on 127.0.0.1. The fake serves /incidents the way the
@@ -16,9 +16,9 @@ import { PagerDutySource } from "../pagerduty.ts";
 // clamps what the limit asked, and the `more` flag carries the walk's
 // end. The statuses[] filter is deliberately NOT honored — the fake
 // serves acknowledged and resolved rows beside triggered ones — so the
-// source's post-read filter is exercised too. The forge legs the
+// source's post-read filter is exercised too. The Forgejo legs the
 // watcher always runs beside this source answer from a loopback fake of
-// their own (startForgeFake), so no test in this file dials DNS: every
+// their own (startForgejoFake), so no test in this file dials DNS: every
 // fixture url is loopback, and no test leaves the loopback fakes or
 // writes outside tmpdir.
 
@@ -177,14 +177,14 @@ export async function startPagerduty(state: PdState) {
   };
 }
 
-// The forge legs' loopback fake: the watcher always runs its forge side
+// The Forgejo legs' loopback fake: the watcher always runs its Forgejo side
 // beside the pagerduty one (the config throws without it), and every
 // pass polls it before the pagerduty leg. The answer here is an empty
 // JSON array for every /api/v1 route — an empty open-PR list for the
 // projection's walk, an unnamable run record for a run watch — so no
-// watch of these tests ever reaches a verdict, and every read the forge
+// watch of these tests ever reaches a verdict, and every read Forgejo
 // legs make stays on the loopback.
-export async function startForgeFake() {
+export async function startForgejoFake() {
   const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end("[]");
@@ -305,7 +305,7 @@ export function fakeContext(
   return { ctx, tools, sessions, mails, emit };
 }
 
-export const TOKEN = "forge-token";
+export const TOKEN = "forgejo-token";
 export const PD_TOKEN = "pagerduty-token";
 // The projection's default db path would land in the operator's real
 // state home; a sandboxed db keeps the header's no-writes-outside-tmpdir
@@ -315,12 +315,12 @@ export const DB_PATH = join(
   "pr-state.db",
 );
 
-// The watcher's plugins entry: the forge legs pointed at the loopback
+// The watcher's plugins entry: the Forgejo legs pointed at the loopback
 // fake every test starts, plus the pagerduty block under test.
-export const optionsWith = (forgeUrl: string, pagerduty: unknown) => ({
+export const optionsWith = (forgejoUrl: string, pagerduty: unknown) => ({
   watcher: {
-    forgeUrl,
-    forgeToken: TOKEN,
+    forgejoUrl,
+    forgejoToken: TOKEN,
     dbPath: DB_PATH,
     ...(pagerduty !== undefined ? { pagerduty } : {}),
   },

@@ -20,7 +20,7 @@ import {
   optionsWith,
   register,
   settle,
-  startForgeFake,
+  startForgejoFake,
   startGithub,
   waitFor,
   withEnv,
@@ -37,13 +37,13 @@ async function withWatcher(
   env: Parameters<typeof withEnv>[0] = {},
 ) {
   const gh = await startGithub(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([
       { id: "ses-1", metadata: {} },
       { id: "ses-2", metadata: {} },
     ]);
-    fixture.ctx.options = optionsWith(forge.url, githubOptions(gh));
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
     await withEnv({ WATCHER_POLL_SECONDS: "0.05", ...env }, async () => {
       const cleanup = await boot(fixture);
       try {
@@ -54,7 +54,7 @@ async function withWatcher(
     });
   } finally {
     await gh.close();
-    await forge.close();
+    await forgejo.close();
   }
 }
 

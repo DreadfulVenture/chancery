@@ -1,7 +1,7 @@
 // The watcher suite's wait scenarios (PRJ-403): the batched
 // wait-for-pending-review tool through the split's real chain — the
 // watcher_wait_reviews tool, the route, the kernel's batch arm, the
-// forge source's wait probe and wake filter, the loopback fake. The
+// Forgejo source's wait probe and wake filter, the loopback fake. The
 // pending signal is the reviews page's REQUEST_REVIEW marker; the
 // pending-aware point is that the arm spends the page WITHOUT eating
 // the verdict the page is waiting for.
@@ -12,11 +12,11 @@ import {
   NAMED,
   boot,
   fakeContext,
-  forgeState,
+  forgejoState,
   gated,
   settle,
   stampedWatches,
-  startForge,
+  startForgejo,
   tool,
   waitFor,
   withEnv,
@@ -32,8 +32,8 @@ const request = (id: number, reviewer = "zenigata") => ({
 });
 
 test("a batch arms a pending pull request as its own wait row: one reviews read, the page spent, the marker not eaten", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     // PR 83: two verdicts, then the request — the bot owes a review.
     state.reviews.set("83", [
@@ -45,7 +45,7 @@ test("a batch arms a pending pull request as its own wait row: one reviews read,
     state.reviews.set("44", [request(170)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     // The poller idles for this test so the read counts are the arm's
     // alone: one reviews read per entry, and no second read behind the
@@ -131,13 +131,13 @@ test("a batch arms a pending pull request as its own wait row: one reviews read,
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("the requested reviewer's verdict wakes once, mails per the pr-reviews precedent, and dissolves the row", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     // The request is the latest interaction: the bot owes a review.
     state.reviews.set("83", [
@@ -147,7 +147,7 @@ test("the requested reviewer's verdict wakes once, mails per the pr-reviews prec
     ]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -204,18 +204,18 @@ test("the requested reviewer's verdict wakes once, mails per the pr-reviews prec
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a fresh request marker and another reviewer's verdict never wake the row", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.reviews.set("83", [request(160)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -257,18 +257,18 @@ test("a fresh request marker and another reviewer's verdict never wake the row",
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a draft by the requested reviewer never wakes; submitting it does", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.reviews.set("83", [request(160)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -307,13 +307,13 @@ test("a draft by the requested reviewer never wakes; submitting it does", async 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("nothing pending answers in the result: the latest verdict (or none), no row", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     // Three answers, one batch: the latest interaction is a verdict; the
     // pull request carries no reviews at all; the request marker has a
@@ -331,7 +331,7 @@ test("nothing pending answers in the result: the latest verdict (or none), no ro
     ]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -396,18 +396,18 @@ test("nothing pending answers in the result: the latest verdict (or none), no ro
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a second call on an armed pull request is idempotent; after the wake it reads fresh and answers nothing-pending", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.reviews.set("83", [request(160)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     // The poller idles for this test: the read-count assertions are the
     // tool calls' and the one driven pass's alone, with no timer tick
@@ -489,20 +489,20 @@ test("a second call on an armed pull request is idempotent; after the wake it re
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
-test("a forge outage at the arm refuses the entry named and arms nothing; its batchmate arms", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+test("a Forgejo outage at the arm refuses the entry named and arms nothing; its batchmate arms", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     // PR 83's reviews read refuses on its own name; PR 44's page stands.
     state.fail.add("pulls/83/reviews");
     state.reviews.set("44", [request(160)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -544,19 +544,19 @@ test("a forge outage at the arm refuses the entry named and arms nothing; its ba
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a pull request closed while its row waits mails the lifecycle word and dissolves; a same-pass verdict outranks the close", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.prHeads.set("83", "sha-83");
     state.reviews.set("83", [request(160)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -596,19 +596,19 @@ test("a pull request closed while its row waits mails the lifecycle word and dis
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a merged pull request with a same-pass verdict mails the verdict only", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.prHeads.set("83", "sha-83");
     state.reviews.set("83", [request(160)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -644,19 +644,19 @@ test("a merged pull request with a same-pass verdict mails the verdict only", as
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a close read that answers past the pass's reviews page still loses to the verdict", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.prHeads.set("83", "sha-83");
     state.reviews.set("83", [request(160)]);
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -703,13 +703,13 @@ test("a close read that answers past the pass's reviews page still loses to the 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a staged wait row re-adopts with its reviewers and wakes as stamped", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     state.reviews.set("83", [
       request(160),
@@ -736,7 +736,7 @@ test("a staged wait row re-adopts with its reviewers and wakes as stamped", asyn
           },
         },
       ],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -770,13 +770,13 @@ test("a staged wait row re-adopts with its reviewers and wakes as stamped", asyn
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });
 
 test("a filled reviews page refuses the arm named, and watcher_register refuses the wait kind", async () => {
-  const state = forgeState();
-  const forge = await startForge(state);
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
   try {
     // The fake windows by limit: a 50-row page answers full — the arm
     // cannot prove the state from one page and refuses named.
@@ -790,7 +790,7 @@ test("a filled reviews page refuses the arm named, and watcher_register refuses 
     );
     const fixture = fakeContext(
       [{ id: "ses-1", metadata: {} }],
-      NAMED(forge.url),
+      NAMED(forgejo.url),
     );
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
@@ -831,6 +831,6 @@ test("a filled reviews page refuses the arm named, and watcher_register refuses 
       }
     });
   } finally {
-    await forge.close();
+    await forgejo.close();
   }
 });

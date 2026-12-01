@@ -7,7 +7,7 @@
 // serves a single-operator host, where the operator's own processes
 // are the whole uid set; the day a second uid appears on that host,
 // the route needs a token before it serves them. It carries no
-// credentials in either direction: the forge and source tokens live in
+// credentials in either direction: the Forgejo and source tokens live in
 // the daemon's own environment and are never part of any request or
 // answer here. A caller names the session it acts for (the session id
 // the tool context carries); the route is id-addressable, exactly as

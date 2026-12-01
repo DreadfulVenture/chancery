@@ -14,7 +14,7 @@ import {
   pdState,
   settle,
   stampedWatches,
-  startForgeFake,
+  startForgejoFake,
   startPagerduty,
   tool,
   waitFor,
@@ -24,10 +24,10 @@ test("a triggered incident wakes its mapped target exactly once, with the claims
   const state = pdState();
   state.incidents = [mkIncident({})];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-director", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [
@@ -91,7 +91,7 @@ test("a triggered incident wakes its mapped target exactly once, with the claims
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("an acknowledged or resolved incident wakes nothing; flipping to triggered wakes once", async () => {
@@ -102,10 +102,10 @@ test("an acknowledged or resolved incident wakes nothing; flipping to triggered 
     mkIncident({ id: "PT_RES", status: "resolved" }),
   ];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -154,14 +154,14 @@ test("an acknowledged or resolved incident wakes nothing; flipping to triggered 
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
-test("a missing token disables the pagerduty source with its named line; the forge source still stands", async () => {
+test("a missing token disables the pagerduty source with its named line; the Forgejo source still stands", async () => {
   const state = pdState();
   state.incidents = [mkIncident({})];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -169,7 +169,7 @@ test("a missing token disables the pagerduty source with its named line; the for
   };
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: undefined,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -186,7 +186,7 @@ test("a missing token disables the pagerduty source with its named line; the for
           ),
           logged.join("\n"),
         );
-        // The forge source stands: its tools are registered and a watch
+        // The Forgejo source stands: its tools are registered and a watch
         // registers against them.
         assert.ok(tool(fixture, "watcher_register"));
         const reply = JSON.parse(
@@ -210,7 +210,7 @@ test("a missing token disables the pagerduty source with its named line; the for
   } finally {
     console.error = original;
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the token never reaches a log line or an error", async () => {
@@ -218,7 +218,7 @@ test("the token never reaches a log line or an error", async () => {
   state.outage = true;
   state.echo = " (upstream hunter2)";
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   const logged: string[] = [];
   const original = console.error;
   console.error = (...args: unknown[]) => {
@@ -226,7 +226,7 @@ test("the token never reaches a log line or an error", async () => {
   };
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -258,7 +258,7 @@ test("the token never reaches a log line or an error", async () => {
   } finally {
     console.error = original;
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("the incidents walk pages on the offset to the answer's end", async () => {
@@ -270,10 +270,10 @@ test("the incidents walk pages on the offset to the answer's end", async () => {
     mkIncident({ id: "PT_THREE", number: 3 }),
   ];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -304,7 +304,7 @@ test("the incidents walk pages on the offset to the answer's end", async () => {
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("each watched service wakes the target its config names", async () => {
@@ -314,13 +314,13 @@ test("each watched service wakes the target its config names", async () => {
     mkIncident({ id: "PT_ON_B", service: "PABC123" }),
   ];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([
       { id: "ses-1", metadata: {} },
       { id: "ses-2", metadata: {} },
     ]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [
@@ -357,17 +357,17 @@ test("each watched service wakes the target its config names", async () => {
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("a reload finds the spent markers and wakes nobody; a new incident still wakes", async () => {
   const state = pdState();
   state.incidents = [mkIncident({ id: "PT_FIRST" })];
   const pd = await startPagerduty(state);
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forge.url, {
+    fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
       services: [{ service: "PIJ90N7", wake: "ses-1" }],
@@ -403,7 +403,7 @@ test("a reload finds the spent markers and wakes nobody; a new incident still wa
     });
   } finally {
     await pd.close();
-    await forge.close();
+    await forgejo.close();
   }
 });
 test("unusable pagerduty config disables the source with its named line, entry by entry", async () => {
@@ -412,11 +412,11 @@ test("unusable pagerduty config disables the source with its named line, entry b
   console.error = (...args: unknown[]) => {
     logged.push(args.map(String).join(" "));
   };
-  const forge = await startForgeFake();
+  const forgejo = await startForgejoFake();
   try {
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       // No pagerduty block at all: the source is off, silently.
-      let fixture = fakeContext([], optionsWith(forge.url, undefined));
+      let fixture = fakeContext([], optionsWith(forgejo.url, undefined));
       let cleanup = await boot(fixture);
       await cleanup?.();
       assert.ok(
@@ -425,7 +425,7 @@ test("unusable pagerduty config disables the source with its named line, entry b
       );
 
       // A token that cannot serve: the named line, source off.
-      fixture = fakeContext([], optionsWith(forge.url, { services: [] }));
+      fixture = fakeContext([], optionsWith(forgejo.url, { services: [] }));
       cleanup = await boot(fixture);
       await cleanup?.();
       assert.ok(
@@ -438,7 +438,7 @@ test("unusable pagerduty config disables the source with its named line, entry b
       // An unusable url: the named line, source off.
       fixture = fakeContext(
         [],
-        optionsWith(forge.url, {
+        optionsWith(forgejo.url, {
           token: PD_TOKEN,
           url: "ftp://nope",
           services: [],
@@ -458,7 +458,7 @@ test("unusable pagerduty config disables the source with its named line, entry b
       // Every entry unusable: the no-watchable-services line, source off.
       fixture = fakeContext(
         [],
-        optionsWith(forge.url, {
+        optionsWith(forgejo.url, {
           token: PD_TOKEN,
           services: [
             { service: "", wake: "ses-1" },
@@ -493,7 +493,7 @@ test("unusable pagerduty config disables the source with its named line, entry b
         { id: "ses-1", metadata: {} },
         { id: "ses-2", metadata: {} },
       ]);
-      fixture.ctx.options = optionsWith(forge.url, {
+      fixture.ctx.options = optionsWith(forgejo.url, {
         token: PD_TOKEN,
         url: pd.url,
         services: [
@@ -526,6 +526,6 @@ test("unusable pagerduty config disables the source with its named line, entry b
     }
   } finally {
     console.error = original;
-    await forge.close();
+    await forgejo.close();
   }
 });
