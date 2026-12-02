@@ -5,7 +5,8 @@ description: >-
   base, then a context-informed second pass after reading the PR description, linked tickets, and existing review
   threads (reconciling against concerns already raised). Use when given a PR URL or a bare PR number and asked to review
   it, or when the user runs /review-pr. For reviewing a ticket or spec before it is built, use review-ticket instead.
-  Halts before any work and asks whether to proceed when the PR is already merged, closed, or approved.
+  Halts before any work and asks whether to proceed when the PR is already merged, closed, or approved by someone with
+  write access.
 ---
 
 # Review PR
@@ -25,9 +26,15 @@ it.
 
 ## Halt check: merged, closed, or approved PRs
 
-**Before anything else, find out whether the PR is merged, closed, or already approved by anyone. If it is any of those,
-stop: tell the user what you found, ask whether to proceed, and end your turn.** Do not resolve the source repo, create
-a worktree, read the diff, or start any later step until the user answers in this conversation.
+**Before anything else, find out whether the PR is merged, closed, or already approved by someone with write access to
+the repo. If it is any of those, stop: tell the user what you found, ask whether to proceed, and end your turn.** Do not
+resolve the source repo, create a worktree, read the diff, or start any later step until the user answers in this
+conversation.
+
+An approval counts toward the halt only when its author's permission on the repo is admin, maintain, or write. A 404
+from the permission lookup means the approver doesn't have write access. An approval from a bot, or from someone with
+read or triage access, does not trigger the halt, but tell the user about it in one line, for example: "dependabot[bot]
+approved it Nov 3 but doesn't have write access, so I'm going ahead."
 
 Report the finding in one line, then ask in plain text, for example: "PR 412 merged Nov 3 (by alice) and bob approved it
 Nov 3. Do you still want me to review it?"
@@ -35,14 +42,15 @@ Nov 3. Do you still want me to review it?"
 The user's answer to that question is the only thing that releases the halt. None of these does:
 
 - The user linked the PR or ran `/review-pr`. That request is what the halt is checking, not an answer to it.
-- The approval came from a bot, is old, or isn't the user's.
+- The approval is old or isn't the user's.
 - The PR is small and the review would be quick.
 - A post-merge review could still be useful as a follow-up, or the diff looks interesting.
 - Asking feels like an interruption, or the user seems busy.
 - This PR was reviewed in an earlier turn or session.
 
-If the check can't be completed (an auth failure, a tool error, a host you can't read), that is a halt too. Report what
-failed and ask. Don't proceed on the assumption that the PR is open.
+If the check can't be completed (an auth failure, a tool error, a host you can't read, or a permission lookup that fails
+with anything other than a 404), that is a halt too. Report what failed and ask. Don't proceed on the assumption that
+the PR is open.
 
 The check reads the PR's state (open, merged, or closed), when and by whom it merged or closed, its head commit, and the
 author and time of each latest review that is an approval. Read only the author and time of an approval, never its body.
@@ -61,7 +69,26 @@ gh pr view <number> --repo <org>/<repo> \
          approvals: [.latestReviews[] | select(.state=="APPROVED") | {author: .author.login, submittedAt}]}'
 ```
 
-Halt if `state` is `MERGED` or `CLOSED`, or if `approvals` is non-empty.
+Halt if `state` is `MERGED` or `CLOSED`. Otherwise, look up the permission of each author in `approvals`:
+
+```bash
+for login in <approval authors>; do
+  if out=$(gh api "repos/<org>/<repo>/collaborators/$login/permission" --jq .permission 2>&1); then
+    echo "$login $out"
+  elif grep -q '(HTTP 404)' <<<"$out"; then
+    echo "$login none"
+  else
+    echo "$login CHECK FAILED: $out"
+  fi
+done
+```
+
+Halt if any author comes back `admin`, `maintain`, or `write`, or if any line says `CHECK FAILED`. `gh api` exits
+non-zero on a 404 and on every other failure alike, so the snippet tells a 404 apart by the `(HTTP 404)` that gh 2.104.0
+prints in its error. A login that isn't a collaborator comes back `read` on a public repo and `none` on a private one,
+and a bot comes back `none`; only a login that isn't a user returns the 404. On a repo where you don't have push access,
+GitHub refuses every lookup with a 403 ("Must have push access to view collaborator permission"), so any approval there
+halts.
 
 ## Workflow
 
@@ -70,7 +97,7 @@ client. The workspace block for the client this skill was deployed to is spliced
 for that client -- there is nothing to route on. Track progress with this checklist:
 
 ```
-- [ ] HALT CHECK: merged, closed, or approved? Then report it, ask whether to proceed, and end the turn
+- [ ] HALT CHECK: merged, closed, or approved by someone with write access? Then report it, ask whether to proceed, and end the turn
 - [ ] 0. Resolve the source repo and the review worktree
 - [ ] 1. Resolve PR -> head + base branch (branch names only)
 - [ ] 2. Create a worktree for the head branch and cd into it
