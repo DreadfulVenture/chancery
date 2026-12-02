@@ -24,7 +24,7 @@ from memory_store.server import daemon  # noqa: E402
 from memory_store.server.daemon import build_app  # noqa: E402
 from memory_store.store import tool_key_id, tool_rule_id  # noqa: E402
 from test_daemon import DaemonFixture  # noqa: E402
-from memory_store.tools import ToolError  # noqa: E402
+from memory_store.mcp_commands.command import ToolError  # noqa: E402
 
 MCP_HEADERS = {
     "content-type": "application/json",

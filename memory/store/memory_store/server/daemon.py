@@ -16,9 +16,10 @@ sync client as separate services) with one process:
   - A sync timer: one push+pull cycle per interval against the hub.
   - Floor render on sync when a floor-changing record applied.
 
-Single-writer rule: every store mutation goes through the Tools surface
-below, which both writes and enqueues the matching record. The Store's
-RLock serializes access across MCP-request and timer threads.
+Single-writer rule: every store mutation goes through the command
+handlers, which both write and enqueue the matching record through the
+daemon-composed emit hook. The Store's RLock serializes access across
+MCP-request and timer threads.
 """
 
 from __future__ import annotations
@@ -63,24 +64,11 @@ from memory_store.store import Store
 from memory_store.sync import RecordContractError, SyncClient
 from memory_store import toolmatch
 from memory_store import toolrecall
-from memory_store.tools import (
-    LINEAGE_REDACT_READS,
-    OBSERVATION_LABELS,
-    TOOL_DEFINITIONS,
-    TOOL_PREFIXES,
-    TOOLS_WITH_APP,
-    UNANCHORED_WRITE_MESSAGE,
-    UNREGISTERED_CONVERSATION_MESSAGE,
-    WRITE_TOOLS,
-    ToolError,
-    Tools,
-)
 
 # The mcp_commands surface: new-style modules whose commands ride the same
-# MCP endpoint as the legacy Tools class, validated against their own
-# pydantic models.
-from memory_store.mcp_commands import TOOL_RULE_COMMANDS
-from memory_store.mcp_commands.command import ToolContext
+# MCP endpoint, validated against their own pydantic models.
+from memory_store.mcp_commands import ALL_COMMANDS
+from memory_store.mcp_commands.command import ToolContext, ToolError
 
 MCP_PORT = int(os.environ.get("MEMORY_MCP_PORT", "17173"))
 DATA_DIR = os.environ.get("MEMORY_DATA_DIR", os.path.expanduser("~/.local/services/memory/data"))
@@ -129,9 +117,7 @@ CURSOR_MCP_PREFIX = "MCP:"
 # against any of them and still match.
 _CURSOR_TOKEN_EDGE = r"[\s(){};`,!<>$\"'|&]"
 # This daemon's own MCP tool names, canonical.
-MCP_TOOL_NAMES = frozenset(
-    {d["name"] for d in TOOL_DEFINITIONS} | {c.name for c in TOOL_RULE_COMMANDS}
-)
+MCP_TOOL_NAMES = frozenset({c.name for c in ALL_COMMANDS})
 
 
 def _alternation(names) -> str:
@@ -331,357 +317,203 @@ def tool_recall_section(tools: list[str], delivery: str) -> str:
     )
 
 
-class RecordEmittingTools(Tools):
-    """Tools that also enqueue the sync record for every mutation — the
-    single-writer path: nothing else in this process writes the store."""
+def emit_record(sync, kind: str, payload: dict, record_id: str | None = None) -> bool:
+    """Enqueue one sync record. Returns True when the enqueue path was
+    satisfied: the record is on the outbound queue when a hub is
+    configured; with no hub the enqueue short-circuits (nothing to
+    converge with), True is still the return, and there is nothing to
+    heal. False = an enqueue failure swallowed the record — callers that
+    must not lose a record check the return; everyone else keeps the
+    convention that a queue failure never fails a write, and the print
+    states it. RecordContractError still raises."""
+    try:
+        sync.enqueue(kind, payload, record_id=record_id)
+    except RecordContractError:
+        # The one enqueue failure that is not the transport's fault.
+        # A record this host cannot legally send means the input that
+        # built it was wrong, and the caller is an agent mid-turn who
+        # can fix it or raise it. The local write has already landed,
+        # which is the right way round: the store keeps what the agent
+        # asked for and the agent learns the record did not ship.
+        raise
+    except Exception as error:  # a hub that is down must never fail the write
+        print(f"record enqueue deferred: {error!r}", flush=True)
+        return False
+    return True
 
-    def __init__(
-        self,
-        store: Store,
-        machine_id: str,
-        sync: SyncClient,
-        floor_path: str = "",
-        floor_rule_path: str | None = None,
-        cursor_hooks_path: str | None = None,
-        cursor_hook_command: str = "",
-    ):
-        super().__init__(store, machine_id)
-        self.sync = sync
-        # Per-instance so a caller holding a store somewhere else renders
-        # beside it. The module default is a deployed machine's real data
-        # directory, and a test store rendering into that overwrites the
-        # floor the session running the test is working from.
-        self.floor_path = floor_path or FLOOR_PATH
-        self.floor_rule_path = FLOOR_RULE_PATH if floor_rule_path is None else floor_rule_path
-        self.cursor_hooks_path = (
-            CURSOR_HOOKS_PATH if cursor_hooks_path is None else cursor_hooks_path
-        )
-        self.cursor_hook_command = cursor_hook_command or CURSOR_HOOK_COMMAND
-        # Unknown rather than empty, so the first render writes whatever is
-        # in the file out of the way. A process that assumed the file agreed
-        # with it would leave a matcher from a previous store in place for
-        # the life of the daemon.
-        self.tool_matcher = None
 
-    def _record_payload(self, table: str, row_id: str) -> dict | None:
-        columns = {
-            "working_memory": (
-                "id, content, source, timestamp, session_id, importance, "
-                "metadata_json, veracity, author_id, author_type, kind, "
-                "repo, origin, app"
-            ),
-            "episodic_memory": (
-                "id, content, source, timestamp, session_id, importance, "
-                "metadata_json, veracity, repo, origin, app, summary_of"
-            ),
-        }.get(table)
-        if table == "agent_memory":
-            # The deliberate home carries its session as the resolution
-            # (the registry triple), never a session id — each machine
-            # resolves the same conversation to its own registry row.
-            return self.store.agent_record_payload(row_id)
-        if columns is None:
-            return None
-        row = self.store.conn.execute(
-            f"SELECT {columns} FROM {table} WHERE id = ?", (row_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        payload = dict(row)
-        payload["metadata"] = json.loads(payload.pop("metadata_json", None) or "{}")
-        return payload
+def write_floor(store: Store, floor_path: str, floor_rule_path: str = "") -> None:
+    """Render the persona floor to its files: the floor document, and
+    (when the deployment names one) the rule file the clients actually
+    load. Nothing injects the floor, so the rule-file render is the one
+    that reaches a session at all; an empty corpus takes the file away
+    instead of leaving frontmatter with nothing under it, which every
+    request would pay for and no request would learn from."""
+    try:
+        floor = render_floor(store)
+    except Exception as error:
+        print(f"floor render deferred: {error!r}", flush=True)
+        return
+    try:
+        with open(floor_path, "w", encoding="utf-8") as floor_file:
+            floor_file.write(floor)
+    except Exception as error:
+        print(f"floor render deferred: {error!r}", flush=True)
+    if floor_rule_path:
+        _write_floor_rule(floor_path, floor_rule_path, floor)
 
-    def _emit(self, kind: str, payload: dict, record_id: str | None = None) -> bool:
-        """Returns True when the enqueue path was satisfied: the record is
-        on the outbound queue when a hub is configured; with no hub the
-        enqueue short-circuits (nothing to converge with), True is still
-        the return, and there is nothing to heal. False = an enqueue
-        failure swallowed the record — callers that must not lose a
-        record check the return; everyone else keeps the convention that
-        a queue failure never fails a write, and the print states it.
-        RecordContractError still raises."""
-        try:
-            self.sync.enqueue(kind, payload, record_id=record_id)
-        except RecordContractError:
-            # The one enqueue failure that is not the transport's fault.
-            # A record this host cannot legally send means the input that
-            # built it was wrong, and the caller is an agent mid-turn who
-            # can fix it or raise it. The local write has already landed,
-            # which is the right way round: the store keeps what the agent
-            # asked for and the agent learns the record did not ship.
-            raise
-        except Exception as error:  # a hub that is down must never fail the write
-            print(f"record enqueue deferred: {error!r}", flush=True)
-            return False
-        return True
 
-    def memory_remember(self, **kwargs) -> dict:
-        result = super().memory_remember(**kwargs)
-        payload = self._record_payload("agent_memory", result["id"])
-        if payload:
-            self._emit("agent_memory", payload)
-        self._render_tool_matcher()
-        return result
-
-    def memory_update(self, id: str = "", **kwargs) -> dict:
-        kwargs["id"] = id
-        result = super().memory_update(**kwargs)
-        # The route resolves after the write, from row presence — the one
-        # source of truth, shared with the tools layer: the edit rides the
-        # agent_memory kind when the agent row exists, the memory kind for a
-        # straggler edit. The tools layer resolves its own route pre-write;
-        # this resolves post-write from row presence — a twin a concurrent
-        # apply creates between the two checks self-corrects at the next
-        # boot's drain fold.
-        routed = "agent_memory" if self.store.agent_row(id) else "working_memory"
-        payload = self._record_payload(routed, result["id"])
-        if payload:
-            self._emit("agent_memory" if routed == "agent_memory" else "memory", payload)
-        self._render_tool_matcher()
-        return result
-
-    def memory_forget(self, table: str = "", id: str = "", **_) -> dict:
-        # Deliberate ids (m-prefixed by the write path) tombstone BOTH homes
-        # unconditionally: tombstones are idempotent where a home never held
-        # the row, and a twin a concurrent apply creates before or during
-        # this forget is refused at the apply-time guard instead of
-        # surviving it. Capture ids never have a twin (the prefixes are the
-        # write paths' contract), so they forget their one table and never
-        # litter agent tombstones.
-        homes = (
-            ("agent_memory", "working_memory")
-            if table in ("working_memory", "agent_memory") and str(id).startswith("m")
-            else (table,)
-        )
-        result = super().memory_forget(table=table, id=id, homes=homes)
-        for home in homes:
-            self._emit("forget", {"table": home, "id": id})
-        self._render_tool_matcher()
-        return result
-
-    def rule_forget(self, **kwargs) -> dict:
-        result = super().rule_forget(**kwargs)
-        self._emit("forget", {"table": "situational_rules", "id": str(result["rule_id"])})
-        return result
-
-    def rule_codify(self, **kwargs) -> dict:
-        result = super().rule_codify(**kwargs)
-        # Reconcile returns without a rule_id: the write was refused, so
-        # there is no new row to journal and the caller rediscovers the
-        # standing rule it names.
-        if result.get("status") == "reconcile":
-            return result
-        # A new rule reports rule_id and an amend reports updated; both
-        # wrote a row that has to ride the journal, or sync never carries it.
-        rule_id = result.get("rule_id") or result.get("updated")
-        row = self.store.conn.execute(
-            "SELECT id, situation, statement, rationale, grader, stance, "
-            "scope, status, provenance, origin_machine FROM situational_rules "
-            "WHERE id = ?",
-            (rule_id,),
-        ).fetchone()
-        if row:
-            payload = dict(row)
-            payload["target"] = "situational"
-            self._emit("rule", payload)
-        return result
-
-    def rule_feedback(
-        self,
-        rule_id: int | str = 0,
-        signal: str = "",
-        delta: float = 1.0,
-        polarity: str = "",
-        grounds: str | None = None,
-        **kwargs,
-    ) -> dict:
-        # The record_id is generated HERE, once, and used for both the
-        # local apply and the wire record: the hub relays this record back,
-        # and feedback applies accumulatively — sharing the id is what
-        # makes the relay-back replay a store-level no-op instead of a
-        # second counter bump on the origin machine.
-        record_id = f"{self.machine_id}-{time.time_ns():x}"
-        raw = rule_id or kwargs.pop("id", 0)
-        if isinstance(raw, str) and raw.strip().startswith("tr_"):
-            # A fired tool rule arrives as its tr_ content-hash id. Its
-            # grade stays local, keyed to that hash (feedback_log
-            # .tool_rule_id): the wire's feedback records are for
-            # replicated ids (situational rules ride their rule records,
-            # validate_record refuses a tool kind), so there is no tool
-            # feedback record to ship and this branch returns before the
-            # emit below.
-            return super().rule_feedback(
-                rule_id=raw.strip(),
-                signal=signal,
-                delta=delta,
-                polarity=polarity,
-                grounds=grounds,
-                record_id=record_id,
-            )
-        # `id` is the agent-facing alias for rule_id (ADR 20260921) — the
-        # injection and rule_list render it as `id`, so forward it through
-        # rather than letting it drop in kwargs. Coerced here so the emitted
-        # wire payload carries the integer, not a copied string.
-        try:
-            rule_id = int(raw)
-        except (TypeError, ValueError):
-            from memory_store.tools import ToolError
-
-            raise ToolError("rule_id and signal (confirm|disconfirm|soft) required") from None
-        # The result carries the canonical wire signal AND the effective
-        # delta (0.25 for soft): the wire must not ship the agent-facing
-        # shorthand (the vocabulary drift) or the pre-weight delta (which
-        # made receiving machines weight soft gradings at full strength).
-        result = super().rule_feedback(
-            rule_id=rule_id,
-            signal=signal,
-            delta=delta,
-            polarity=polarity,
-            grounds=grounds,
-            record_id=record_id,
-        )
-        self._emit(
-            "feedback",
-            {
-                "rule_id": rule_id,
-                "rule_kind": result.get("rule_kind", "situational"),
-                "signal": result.get("signal", signal),
-                "delta": result.get("delta", delta),
-                "grounds": grounds,
-                "origin_machine": self.machine_id,
-            },
-            record_id=record_id,
-        )
-        return result
-
-    def persona_codify(self, **kwargs) -> dict:
-        result = super().persona_codify(**kwargs)
-        if result.get("status") == "refused":
-            return result
-        self._render_floor()
-        row = self.store.conn.execute(
-            "SELECT id, statement, status, topic, origin_machine, "
-            "provenance FROM persona_rules WHERE id = ?",
-            (result["id"],),
-        ).fetchone()
-        if row:
-            payload = dict(row)
-            payload["target"] = "persona"
-            self._emit("rule", payload)
-        return result
-
-    def persona_update(self, **kwargs) -> dict:
-        result = super().persona_update(**kwargs)
-        self._render_floor()
-        row = self.store.conn.execute(
-            "SELECT id, statement, status, topic, origin_machine, "
-            "provenance FROM persona_rules WHERE id = ?",
-            (result.get("id") or kwargs.get("rule_id"),),
-        ).fetchone()
-        if row:
-            payload = dict(row)
-            payload["target"] = "persona"
-            self._emit("rule", payload)
-        return result
-
-    def _render_floor(self) -> None:
-        try:
-            floor = render_floor(self.store)
-        except Exception as error:
-            print(f"floor render deferred: {error!r}", flush=True)
+def _write_floor_rule(floor_path: str, floor_rule_path: str, floor: str) -> None:
+    try:
+        if not floor.strip():
+            if os.path.exists(floor_rule_path):
+                os.remove(floor_rule_path)
             return
-        try:
-            with open(self.floor_path, "w", encoding="utf-8") as floor_file:
-                floor_file.write(floor)
-        except Exception as error:
-            print(f"floor render deferred: {error!r}", flush=True)
-        if self.floor_rule_path:
-            self._write_floor_rule(floor)
-
-    def _write_floor_rule(self, floor: str) -> None:
-        """The floor as a rule file, which is how it reaches a session at all
-        — nothing injects it. An empty corpus takes the file away instead of
-        leaving frontmatter with nothing under it, which every request would
-        pay for and no request would learn from."""
-        try:
-            if not floor.strip():
-                if os.path.exists(self.floor_rule_path):
-                    os.remove(self.floor_rule_path)
-                return
-            parent = os.path.dirname(self.floor_rule_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(self.floor_rule_path, "w", encoding="utf-8") as rule_file:
-                rule_file.write(FLOOR_RULE_FRONTMATTER + floor)
-        except Exception as error:
-            print(f"floor rule write deferred: {error!r}", flush=True)
-
-    def _render_tool_matcher(self) -> None:
-        """Keep Cursor's tool-time matchers in step with the tools the store
-        has rules bound to. Enrolling a tool is a write, so the enrolment
-        has to reach hooks.json on the write and not at the next deploy.
-        """
-        if not self.cursor_hooks_path or not self.cursor_hook_command:
-            return
-        try:
-            matchers = cursor_tool_matchers(self.store.tool_bindings())
-        except Exception as error:
-            print(f"tool matcher render deferred: {error!r}", flush=True)
-            return
-        if matchers == self.tool_matcher:
-            return
-        try:
-            self._write_cursor_tool_hooks(matchers)
-        except Exception as error:
-            print(f"tool matcher write deferred: {error!r}", flush=True)
-            return
-        self.tool_matcher = matchers
-
-    def _is_our_hook(self, entry) -> bool:
-        if not isinstance(entry, dict):
-            return False
-        command = str(entry.get("command", ""))
-        return command == self.cursor_hook_command or command.endswith(CURSOR_HOOK_SUFFIX)
-
-    def _write_cursor_tool_hooks(self, matchers: dict[str, str]) -> None:
-        """Our entries in a file Cursor shares with every other tool the user
-        installs, so this reads what is there, replaces only its own entries,
-        and renames the result into place — Cursor rereads the file live and
-        must never catch it half-written."""
-        if not any(matchers.values()) and not os.path.exists(self.cursor_hooks_path):
-            return  # nothing to say and nothing to clean up
-        try:
-            with open(self.cursor_hooks_path, encoding="utf-8") as handle:
-                config = json.load(handle)
-        except Exception:
-            config = {}
-        if not isinstance(config, dict):
-            config = {}
-        config["version"] = 1
-        hooks = config.get("hooks")
-        hooks = hooks if isinstance(hooks, dict) else {}
-        config["hooks"] = hooks
-        for event, matcher in matchers.items():
-            entries = hooks.get(event)
-            entries = entries if isinstance(entries, list) else []
-            entries = [entry for entry in entries if not self._is_our_hook(entry)]
-            # No tools means no matcher, and a Cursor entry without one fires
-            # on every call. Drop ours instead of registering the widest
-            # possible hook.
-            if matcher:
-                entries.append({"command": self.cursor_hook_command, "matcher": matcher})
-            if entries:
-                hooks[event] = entries
-            else:
-                hooks.pop(event, None)
-        parent = os.path.dirname(self.cursor_hooks_path)
+        parent = os.path.dirname(floor_rule_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        temporary = f"{self.cursor_hooks_path}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(config, handle, indent=2)
-            handle.write("\n")
-        os.replace(temporary, self.cursor_hooks_path)
+        with open(floor_rule_path, "w", encoding="utf-8") as rule_file:
+            rule_file.write(FLOOR_RULE_FRONTMATTER + floor)
+    except Exception as error:
+        print(f"floor rule write deferred: {error!r}", flush=True)
+
+
+def render_tool_matcher(
+    store: Store,
+    cursor_hooks_path: str,
+    cursor_hook_command: str,
+    previous: dict | None = None,
+) -> dict | None:
+    """Keep Cursor's tool-time matchers in step with the tools the store
+    has rules bound to. Enrolling a tool is a write, so the enrolment
+    has to reach hooks.json on the write and not at the next deploy.
+
+    Returns the matchers now on disk — or the passed state when nothing
+    changed, no command is configured, or the render was deferred — which
+    the caller keeps for the next comparison."""
+    if not cursor_hooks_path or not cursor_hook_command:
+        return previous
+    try:
+        matchers = cursor_tool_matchers(store.tool_bindings())
+    except Exception as error:
+        print(f"tool matcher render deferred: {error!r}", flush=True)
+        return previous
+    if matchers == previous:
+        return previous
+    try:
+        _write_cursor_tool_hooks(cursor_hooks_path, cursor_hook_command, matchers)
+    except Exception as error:
+        print(f"tool matcher write deferred: {error!r}", flush=True)
+        return previous
+    return matchers
+
+
+def _is_our_hook(entry, hook_command: str) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    command = str(entry.get("command", ""))
+    return command == hook_command or command.endswith(CURSOR_HOOK_SUFFIX)
+
+
+def _write_cursor_tool_hooks(cursor_hooks_path: str, hook_command: str, matchers: dict) -> None:
+    """Our entries in a file Cursor shares with every other tool the user
+    installs, so this reads what is there, replaces only its own entries,
+    and renames the result into place — Cursor rereads the file live and
+    must never catch it half-written."""
+    if not any(matchers.values()) and not os.path.exists(cursor_hooks_path):
+        return  # nothing to say and nothing to clean up
+    try:
+        with open(cursor_hooks_path, encoding="utf-8") as handle:
+            config = json.load(handle)
+    except Exception:
+        config = {}
+    if not isinstance(config, dict):
+        config = {}
+    config["version"] = 1
+    hooks = config.get("hooks")
+    hooks = hooks if isinstance(hooks, dict) else {}
+    config["hooks"] = hooks
+    for event, matcher in matchers.items():
+        entries = hooks.get(event)
+        entries = entries if isinstance(entries, list) else []
+        entries = [entry for entry in entries if not _is_our_hook(entry, hook_command)]
+        # No tools means no matcher, and a Cursor entry without one fires
+        # on every call. Drop ours instead of registering the widest
+        # possible hook.
+        if matcher:
+            entries.append({"command": hook_command, "matcher": matcher})
+        if entries:
+            hooks[event] = entries
+        else:
+            hooks.pop(event, None)
+    parent = os.path.dirname(cursor_hooks_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    temporary = f"{cursor_hooks_path}.{os.getpid()}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(config, handle, indent=2)
+        handle.write("\n")
+    os.replace(temporary, cursor_hooks_path)
+
+
+# Which tools are told the calling client. The name is transport provenance,
+# not an argument: Cursor cannot set a tool argument at all, so anything a
+# client could put in the payload would be a claim rather than a fact. The
+# daemon reads it off the MCP connection and injects it here, and it is
+# absent from the schemas below so no client can offer one.
+TOOLS_WITH_APP = frozenset({"memory_remember"})
+
+# The write surface for lineage-gated access (PRD
+# 20261114-lineage-gated-writes): every tool that changes stored state or
+# steers future behavior. Reading is open; these gate on the calling
+# conversation's lineage.
+WRITE_TOOLS = frozenset(
+    {
+        "memory_remember",
+        "memory_update",
+        "memory_forget",
+        "memory_mark_checked",
+        "persona_codify",
+        "persona_update",
+        "persona_reinforce",
+        "rule_codify",
+        "rule_forget",
+        "rule_feedback",
+        "tool_rule_add",
+        "tool_rule_remove",
+        "tool_rule_promote",
+        "tool_rule_copy",
+    }
+)
+
+# memory_remember labels an unanchored caller may use: checkable claims
+# about the world. The steering labels (rule, preference, convention,
+# correction, stated) are how a poisoned write becomes standing conduct,
+# so they need a human in the conversation's line.
+OBSERVATION_LABELS = frozenset({"fact", "insight", "decision", "task"})
+
+# Reads whose provenance pointers (session ids) are redacted for callers
+# with no human in their line: an injected bot must not learn a valid
+# parent session id to claim as its own. memory_list's own rows carry no
+# session id today, but it stays in the set so the redaction follows what
+# a read returns if that ever changes.
+LINEAGE_REDACT_READS = frozenset(
+    {"memory_recall", "memory_list", "memory_find_conversations", "memory_get"}
+)
+
+UNANCHORED_WRITE_MESSAGE = (
+    "refused: this conversation does not trace to a human-started session "
+    "(PRD 20261114-lineage-gated-writes). Writes that steer behavior — rules, "
+    "persona, corrections, deletions — need a human in the line. "
+    "memory_remember with source fact|insight|decision|task is available for "
+    "observations; a human session can adopt them."
+)
+
+UNREGISTERED_CONVERSATION_MESSAGE = (
+    "refused: the conversation is not registered with the memory store, so "
+    "its lineage cannot be checked (PRD 20261114-lineage-gated-writes). "
+    "Writes that steer behavior need a registered human-started session."
+)
 
 
 def drain_captures(
@@ -921,29 +753,61 @@ class MCPEndpoint:
         await self.sessions.handle_request(scope, receive, send)
 
 
-# Tools the daemon's plugin layer may stamp a session link into (the same
-# set as TOOLS_WITH_APP on the legacy surface): the layer that knows the
-# session injects conversation_id, and anything else strips it. The gate
-# resolves every command's conversation before validation; only these
-# authoring verbs' models carry the field (PRD
-# 20261114-lineage-gated-writes).
-MCP_COMMANDS_WITH_SESSION = frozenset({"tool_rule_add", "tool_rule_promote", "tool_rule_copy"})
+# Tools whose handlers receive the calling session link: the authoring
+# verbs (the plugin layer injects conversation_id, overwriting whatever
+# the model put in the arguments — a value the model supplies is a forged
+# pointer, not provenance; PRD 20261114-lineage-gated-writes) and
+# knowledge_read, which needs it to hand a conversation back its deferred
+# session-start facts. Every other tool strips it.
+SESSION_KEEPERS = frozenset(
+    {"memory_remember", "knowledge_read", "tool_rule_add", "tool_rule_promote", "tool_rule_copy"}
+)
 
 
 class DaemonState:
-    """Everything the HTTP handlers and timers share, behind one lock."""
+    """Everything the HTTP handlers and timers share, behind one lock:
+    the command context — store, emitter, post-write renders — and the
+    scorer gate. The composition root: commands are injected hooks over
+    this context; this class owns the hook implementations."""
 
-    def __init__(self, store: Store, tools: RecordEmittingTools, sync: SyncClient):
+    def __init__(
+        self,
+        store: Store,
+        sync: SyncClient,
+        machine_id: str,
+        floor_path: str = "",
+        floor_rule_path: str | None = None,
+        cursor_hooks_path: str | None = None,
+        cursor_hook_command: str = "",
+    ):
         self.store = store
-        self.tools = tools
         self.sync = sync
-        # The mcp_commands context: same store and emitter as the legacy
-        # surface, composed once here (the composition root).
+        self.machine_id = machine_id
+        # Per-instance so a caller holding a store somewhere else renders
+        # beside it. The module default is a deployed machine's real data
+        # directory, and a test store rendering into that overwrites the
+        # floor the session running the test is working from.
+        self.floor_path = floor_path or FLOOR_PATH
+        self.floor_rule_path = FLOOR_RULE_PATH if floor_rule_path is None else floor_rule_path
+        self.cursor_hooks_path = (
+            CURSOR_HOOKS_PATH if cursor_hooks_path is None else cursor_hooks_path
+        )
+        self.cursor_hook_command = cursor_hook_command or CURSOR_HOOK_COMMAND
+        # Unknown rather than empty, so the first render writes whatever is
+        # in the file out of the way. A process that assumed the file agreed
+        # with it would leave a matcher from a previous store in place for
+        # the life of the daemon.
+        self.tool_matcher = None
+        # The command context, composed once here. Post-mutation renders
+        # the daemon owns, fired after any command that changed
+        # publishable state: the floor and Cursor's matchers both read
+        # rule surfaces, so both re-render here. Each render is
+        # idempotent and self-silencing on failure.
         self.command_context = ToolContext(
             store=store,
-            machine_id=tools.machine_id,
-            emit=tools._emit,
-            on_write=tools._render_tool_matcher,
+            machine_id=machine_id,
+            emit=self._emit,
+            on_write=self._on_write,
         )
         # The disambiguation set for undecorated-vs-decorated wire names
         # (memory_ tools under a memory_ decoration).
@@ -954,6 +818,21 @@ class DaemonState:
         # already gave up on (the pile-up amplifier in the 2026-09-18 wedge
         # outages).
         self.nudge_gate = threading.BoundedSemaphore(value=1)
+
+    def _emit(self, kind: str, payload: dict, record_id: str | None = None) -> bool:
+        return emit_record(self.sync, kind, payload, record_id)
+
+    def _on_write(self) -> None:
+        self._render_floor()
+        self._render_tool_matcher()
+
+    def _render_floor(self) -> None:
+        write_floor(self.store, self.floor_path, self.floor_rule_path)
+
+    def _render_tool_matcher(self) -> None:
+        self.tool_matcher = render_tool_matcher(
+            self.store, self.cursor_hooks_path, self.cursor_hook_command, self.tool_matcher
+        )
 
     def tool_recall(self, body: dict[str, Any]) -> dict:
         """What the store has to say about the tools a command is about to
@@ -1102,7 +981,7 @@ class DaemonState:
         if event_type not in ("turn", "pull") or not conversation_id:
             raise ToolError("type (turn|pull) and conversation_id are required")
         app = str(body.get("app") or "").strip()
-        machine = self.tools.machine_id
+        machine = self.machine_id
         with spans.span("compliance", kind=event_type, app=app) as node:
             with self.lock:
                 if event_type == "pull":
@@ -1237,7 +1116,7 @@ class DaemonState:
         initiator = (body.get("initiator") or "").strip().lower()
         if app and conversation_id and initiator in ("human", "agent"):
             self.store.get_or_create_session(
-                self.tools.machine_id,
+                self.machine_id,
                 app,
                 conversation_id,
                 project=resolve_workspace(body.get("cwd")),
@@ -1405,7 +1284,7 @@ class DaemonState:
         arguments.pop("initiator", None)
         arguments.pop("author_id", None)
         arguments.pop("author_type", None)
-        root, depth = self.store.session_lineage(self.tools.machine_id, app, conversation)
+        root, depth = self.store.session_lineage(self.machine_id, app, conversation)
         if root == "human":
             cls = "human" if depth == 0 else "driven"
         elif root == "agent":
@@ -1449,18 +1328,27 @@ class DaemonState:
         # stripping below decides which of them a handler may see.
         gate_class = self._lineage_gate(app, connection_initiator, name, arguments)
 
-        # The mcp_commands surface: new-style commands validate against
-        # their pydantic model (the same one whose schema the client saw)
-        # and receive the composed context. `conversation_id` passes for
-        # the authoring commands the same way it does for memory_remember —
-        # the plugin injects it, and a model-supplied value is a forged
-        # pointer everywhere else.
-        command = next((c for c in TOOL_RULE_COMMANDS if c.name == name), None)
+        # The mcp_commands surface: every command validates against its
+        # pydantic model (the same one whose schema the client saw) and
+        # receives the composed context. The connection decides the
+        # client, never the payload, so an `app` that arrived in the
+        # arguments is discarded before the call runs; only a write binds
+        # a session link, and the layer that knows the session injects it
+        # itself, overwriting whatever the model put in the arguments —
+        # a value the model supplies is a forged pointer, not
+        # provenance. A client without a plugin layer still passes the
+        # write through with whatever the model named until that client
+        # stamps at its own layer; the placeholder anchor is what a
+        # write with no link gets.
+        command = next((c for c in ALL_COMMANDS if c.name == name), None)
         if command is not None:
             arguments.pop("app", None)
-            if name not in MCP_COMMANDS_WITH_SESSION:
+            if name in TOOLS_WITH_APP:
+                arguments["app"] = app
+            if name not in SESSION_KEEPERS:
                 arguments.pop("conversation_id", None)
-            arguments.pop("initiator", None)
+            if name != "memory_remember":
+                arguments.pop("initiator", None)
             try:
                 parsed = command.model.model_validate(arguments)
             except pydantic.ValidationError as error:
@@ -1471,42 +1359,12 @@ class DaemonState:
                 raise ToolError(details) from None
             with self.lock, spans.span("tool.call", tool=name) as node:
                 node.set(args=len(json.dumps(arguments)))
-                return command.handle(self.command_context, parsed)
+                result = command.handle(self.command_context, parsed)
+            if gate_class in ("unanchored", "absent") and name in LINEAGE_REDACT_READS:
+                return _redact_lineage_pointers(result)
+            return result
 
-        handler = getattr(self.tools, name, None)
-        if handler is None or not name.startswith(TOOL_PREFIXES):
-            raise ToolError(f"unknown tool {name!r}")
-        # The connection decides the client, never the payload, so a value
-        # that arrived in the arguments is discarded rather than trusted.
-        arguments.pop("app", None)
-        arguments.pop("homes", None)
-        # The session link is the same kind of decision: only a write binds
-        # one, and on a plugin client the layer that knows the session
-        # injects conversation_id itself, overwriting whatever the model
-        # put in the arguments — a value the model supplies is a forged
-        # pointer, not provenance. Every other tool strips it. A client
-        # without a plugin layer still passes the write through with
-        # whatever the model named until that client stamps at its own
-        # layer; the placeholder anchor is what a write with no link gets.
-        # knowledge_read takes it for the same reason in the other direction: the
-        # client knows which conversation's deferred facts to hand back.
-        if name not in ("memory_remember", "knowledge_read"):
-            arguments.pop("conversation_id", None)
-        # initiator passed only where the gate put a decided value for the
-        # handler to create the session row with (memory_remember).
-        if name != "memory_remember":
-            arguments.pop("initiator", None)
-        if name in TOOLS_WITH_APP:
-            arguments["app"] = app
-        # The gate only spans the scorer path; tool calls stay serialized on
-        # the shared store connection via the daemon lock (write paths).
-        with self.lock:
-            with spans.span("tool.call", tool=name) as node:
-                node.set(args=len(json.dumps(arguments)))
-                result = handler(**arguments)
-        if gate_class in ("unanchored", "absent") and name in LINEAGE_REDACT_READS:
-            return _redact_lineage_pointers(result)
-        return result
+        raise ToolError(f"unknown tool {name!r}")
 
 
 def _coerce_importance(value) -> float:
@@ -1575,22 +1433,11 @@ def build_app(state: DaemonState) -> Starlette:
 
     mcp_definitions = [
         {
-            "name": definition["name"],
-            "description": definition["description"],
-            "inputSchema": definition.get("input_schema")
-            or {
-                "type": "object",
-                "properties": {},
-            },
-        }
-        for definition in TOOL_DEFINITIONS
-    ] + [
-        {
             "name": command.name,
             "description": command.description,
             "inputSchema": command.json_schema(),
         }
-        for command in TOOL_RULE_COMMANDS
+        for command in ALL_COMMANDS
     ]
 
     async def on_list_tools(_context, _params):
@@ -1812,7 +1659,7 @@ def main():
         api_key=os.environ.get("MEMORY_HUB_API_KEY", ""),
         queue_dir=QUEUE_DIR,
     )
-    tools = RecordEmittingTools(store, machine_id, sync)
+    state = DaemonState(store, sync, machine_id)
     # The deliberate pool's migration runs here, not inside the store
     # open, so the moved rows' records enqueue through the same _emit
     # path as every write: a boot that finds an unmigrated legacy pool
@@ -1825,10 +1672,10 @@ def main():
     # deterministically degrades to the two-home behavior, never to an
     # outage.
     try:
-        store.migrate_deliberate_rows(emit=tools._emit)
+        store.migrate_deliberate_rows(emit=state._emit)
     except Exception as error:
         print(f"agent migration: deferred to next boot ({error!r})", flush=True)
-    state = DaemonState(store, tools, sync)
+
     # VERSION is the build stamp a nix bundle writes at the bundle root, one
     # level above the package. In a source tree nothing writes it and the
     # fallback below covers that.
@@ -1864,9 +1711,9 @@ def main():
                 # render.
                 by_kind = result.get("by_kind") or {}
                 if by_kind.get("rule") or by_kind.get("forget"):
-                    tools._render_floor()
+                    state._render_floor()
                 if matcher_rerender_kinds(by_kind):
-                    tools._render_tool_matcher()
+                    state._render_tool_matcher()
             except Exception as error:
                 print(f"sync cycle failed: {error!r}", flush=True)
                 node.set(status="error", error=repr(error)[:120])
@@ -1899,7 +1746,7 @@ def main():
             # down. Hubless daemons still compose — the local doc is the
             # artifact; enqueue just short-circuits.
             try:
-                kb_result = kb.kb_build_pass(store, emit=tools._emit)
+                kb_result = kb.kb_build_pass(store, emit=state._emit)
                 if kb_result["built"] or kb_result["released"]:
                     print(stamped(f"kb build pass: {kb_result}"), flush=True)
             except Exception as error:
@@ -1920,8 +1767,8 @@ def main():
         drain_captures(store, sync, QUEUE_DIR, machine_id, consolidator)
     except Exception as error:
         print(f"initial drain failed: {error!r}", flush=True)
-    tools._render_floor()
-    tools._render_tool_matcher()
+    state._render_floor()
+    state._render_tool_matcher()
 
     config = uvicorn.Config(build_app(state), host="127.0.0.1", port=MCP_PORT, log_level="warning")
     print(f"memory daemon listening on 127.0.0.1:{MCP_PORT}", flush=True)

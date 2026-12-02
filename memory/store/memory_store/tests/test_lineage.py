@@ -18,11 +18,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/../..")
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
 from memory_store.consolidation.consolidation import next_consolidation_group  # noqa: E402
-from memory_store.server.daemon import DaemonState, RecordEmittingTools, drain_captures  # noqa: E402
+from memory_store.server.daemon import DaemonState, drain_captures  # noqa: E402
 from memory_store.kb import delta_scan  # noqa: E402
 from memory_store.store import Store  # noqa: E402
 from memory_store.sync import SyncClient  # noqa: E402
-from memory_store.tools import ToolError  # noqa: E402
+from memory_store.mcp_commands.command import ToolError  # noqa: E402
 
 
 class LineageFixture:
@@ -35,10 +35,12 @@ class LineageFixture:
         self.sync = SyncClient(
             self.store, "http://hub.invalid", "test-machine", queue_dir=self.queue_dir
         )
-        self.tools = RecordEmittingTools(
-            self.store, "test-machine", self.sync, os.path.join(self.tmp, "floor.md")
+        self.state = DaemonState(
+            self.store,
+            self.sync,
+            "test-machine",
+            floor_path=os.path.join(self.tmp, "floor.md"),
         )
-        self.state = DaemonState(self.store, self.tools, self.sync)
 
     def tearDown(self):
         self.store.close()

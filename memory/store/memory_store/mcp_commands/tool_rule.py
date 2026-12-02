@@ -19,10 +19,9 @@ import pydantic
 from pydantic import BaseModel, Field
 
 from memory_store.capture import detect_repo
-from memory_store.mcp_commands.command import Command, ToolContext, commands
+from memory_store.mcp_commands.command import Command, ToolContext, ToolError, commands
 from memory_store.store import mint_tool_rule_ids, tool_key_id
 from memory_store.toolmatch import tokenize as toolmatch_tokenize
-from memory_store.tools import ToolError
 
 _Scope = Literal["project", "global"]
 

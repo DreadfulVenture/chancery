@@ -230,7 +230,7 @@ class SyncContractTests(_ContractCase):
 class RoundTripTests(_ContractCase):
     """Every record kind must round-trip through the REAL hub handler —
     and every payload is produced by exercising the REAL emit path
-    (RecordEmittingTools, the capture drain, the hub worker's fan-out),
+    (the command handlers, the capture drain, the hub worker's fan-out),
     never hand-transcribed: a hand-built dict verifies the author's
     intention, not the code, which is exactly how the feedback vocabulary
     drift and its wrong-weight delta shipped past green suites (the
@@ -240,10 +240,10 @@ class RoundTripTests(_ContractCase):
 
     def setUp(self):
         super().setUp()
-        from memory_store.server.daemon import RecordEmittingTools
+        import harness
 
-        self.tools = RecordEmittingTools(
-            self.store, "host-a", self.client, str(self.tmp / "floor.md")
+        self.harness = harness.Harness(
+            self.store, "host-a", sync=self.client, floor_path=str(self.tmp / "floor.md")
         )
 
     def _assert_accepted(self, count: int):
@@ -399,7 +399,9 @@ class RoundTripTests(_ContractCase):
         self.assertEqual(row["content"], content)
 
     def test_memory_roundtrip(self):
-        self.tools.memory_remember(app="test", content="deliberate roundtrip fact", source="fact")
+        self.harness.call(
+            "memory_remember", app="test", content="deliberate roundtrip fact", source="fact"
+        )
         # The record is the agent-memory shape now: row fields + the
         # session's resolution triple (machine/tool/conversation_id,
         # never a registry id).
@@ -420,8 +422,12 @@ class RoundTripTests(_ContractCase):
     def test_agent_memory_roundtrip(self):
         # The deliberate home: a write with a session link, the record
         # carries the triple, apply resolves a LOCAL registry row for it.
-        self.tools.memory_remember(
-            app="test", content="session-linked fact", source="insight", conversation_id="ses_rt"
+        self.harness.call(
+            "memory_remember",
+            app="test",
+            content="session-linked fact",
+            source="insight",
+            conversation_id="ses_rt",
         )
         record = json.loads((self.tmp / "queue" / "outbound.jsonl").read_text(encoding="utf-8"))
         self.assertEqual(record["kind"], "agent_memory")
@@ -446,12 +452,16 @@ class RoundTripTests(_ContractCase):
         )
 
     def test_an_agent_memory_replay_after_forget_is_refused(self):
-        self.tools.memory_remember(
-            app="test", content="doomed linked fact", source="insight", conversation_id="ses_t"
+        self.harness.call(
+            "memory_remember",
+            app="test",
+            content="doomed linked fact",
+            source="insight",
+            conversation_id="ses_t",
         )
         record = json.loads((self.tmp / "queue" / "outbound.jsonl").read_text(encoding="utf-8"))
         row_id = record["payload"]["id"]
-        self.tools.memory_forget(table="agent_memory", id=row_id)
+        self.harness.call("memory_forget", table="agent_memory", id=row_id)
         # The remember record is still queued on top of one forget record
         # per deliberate home.
         self._assert_accepted(3)
@@ -495,7 +505,8 @@ class RoundTripTests(_ContractCase):
         self.assertEqual(row["content"], "consolidated summary roundtrip")
 
     def test_rule_roundtrip(self):
-        self.tools.rule_codify(
+        self.harness.call(
+            "rule_codify",
             situation="committing",
             statement="run checks first",
             grader="agent",
@@ -512,13 +523,15 @@ class RoundTripTests(_ContractCase):
         # the exact path that never crossed the real validator before,
         # with the producer's own field values (canonical signal,
         # effective delta), not a transcription.
-        rule = self.tools.rule_codify(
+        rule = self.harness.call(
+            "rule_codify",
             situation="deploying",
             statement="check-example first",
             grader="agent",
             stance="prescriptive",
         )
-        self.tools.rule_feedback(
+        self.harness.call(
+            "rule_feedback",
             rule_id=rule["rule_id"],
             signal="soft",
             polarity="disconfirm",
@@ -536,8 +549,8 @@ class RoundTripTests(_ContractCase):
         # canonical record that the real validator accepts.
         from memory_store.store import FEEDBACK_SIGNALS
 
-        rule = self.tools.rule_codify(
-            situation="s", statement="st", grader="agent", stance="prescriptive"
+        rule = self.harness.call(
+            "rule_codify", situation="s", statement="st", grader="agent", stance="prescriptive"
         )
         for kwargs in (
             {"signal": "confirm"},
@@ -545,7 +558,7 @@ class RoundTripTests(_ContractCase):
             {"signal": "soft", "polarity": "confirm"},
             {"signal": "soft", "polarity": "disconfirm"},
         ):
-            self.tools.rule_feedback(rule_id=rule["rule_id"], **kwargs)
+            self.harness.call("rule_feedback", rule_id=rule["rule_id"], **kwargs)
         self._assert_accepted(5)  # rule + 4 gradings
         # Field-complete: every shipped delta is the effective weight.
         rows = self.store.conn.execute(
@@ -557,12 +570,14 @@ class RoundTripTests(_ContractCase):
             self.assertEqual(r["delta"], 0.25 if r["signal"].startswith("soft_") else 1.0)
 
     def test_forget_roundtrip(self):
-        self.tools.memory_remember(app="test", content="doomed roundtrip row", source="fact")
+        self.harness.call(
+            "memory_remember", app="test", content="doomed roundtrip row", source="fact"
+        )
         self._assert_accepted(1)
         row_id = self.store.conn.execute(
             "SELECT id FROM agent_memory WHERE content = 'doomed roundtrip row'"
         ).fetchone()["id"]
-        self.tools.memory_forget(table="agent_memory", id=row_id)
+        self.harness.call("memory_forget", table="agent_memory", id=row_id)
         # One forget record per deliberate home (both tombstone); the
         # remember record already landed in the first accepted push.
         self._assert_accepted(2)
@@ -1105,10 +1120,10 @@ class SelfEchoTests(_ContractCase):
 
     def setUp(self):
         super().setUp()
-        from memory_store.server.daemon import RecordEmittingTools
+        import harness
 
-        self.tools = RecordEmittingTools(
-            self.store, "host-a", self.client, str(self.tmp / "floor.md")
+        self.harness = harness.Harness(
+            self.store, "host-a", sync=self.client, floor_path=str(self.tmp / "floor.md")
         )
 
     def _echo(self):
@@ -1116,11 +1131,13 @@ class SelfEchoTests(_ContractCase):
         return self.client.pull()
 
     def test_feedback_self_echo_counts_once(self):
-        rule = self.tools.rule_codify(
-            situation="s", statement="st", grader="agent", stance="prescriptive"
+        rule = self.harness.call(
+            "rule_codify", situation="s", statement="st", grader="agent", stance="prescriptive"
         )
-        self.tools.rule_feedback(rule_id=rule["rule_id"], signal="confirm")
-        self.tools.rule_feedback(rule_id=rule["rule_id"], signal="soft", polarity="disconfirm")
+        self.harness.call("rule_feedback", rule_id=rule["rule_id"], signal="confirm")
+        self.harness.call(
+            "rule_feedback", rule_id=rule["rule_id"], signal="soft", polarity="disconfirm"
+        )
         before = self.store.conn.execute(
             "SELECT confirm_count, disconfirm_count FROM situational_rules WHERE id = ?",
             (rule["rule_id"],),
@@ -1146,7 +1163,7 @@ class SelfEchoTests(_ContractCase):
         )
 
     def test_memory_self_echo_idempotent(self):
-        self.tools.memory_remember(app="test", content="echo probe fact", source="fact")
+        self.harness.call("memory_remember", app="test", content="echo probe fact", source="fact")
         for _ in range(2):
             self._echo()
         self.assertEqual(
@@ -1157,7 +1174,8 @@ class SelfEchoTests(_ContractCase):
         )
 
     def test_rule_self_echo_idempotent(self):
-        rule = self.tools.rule_codify(
+        rule = self.harness.call(
+            "rule_codify",
             situation="committing",
             statement="run pre-commit",
             grader="agent",

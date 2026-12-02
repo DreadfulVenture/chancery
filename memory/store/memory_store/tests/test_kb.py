@@ -26,10 +26,10 @@ from pathlib import Path
 from unittest import mock
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
+import harness  # noqa: E402
 from memory_store import kb
 from memory_store.store import Store, validate_record
 from memory_store.sync import SyncClient
-from memory_store.tools import Tools
 
 
 def make_store(tmpdir: str) -> Store:
@@ -1005,7 +1005,7 @@ class KbReadVerbTests(unittest.TestCase):
     def test_memory_kb_reads_the_standing_doc(self):
         store = make_store(tempfile.mkdtemp())
         self.addCleanup(store.close)
-        tools = Tools(store, "testbox")
+        h = harness.Harness(store, "testbox")
         session = store.get_or_create_session("hal", "opencode", "ses_1", "example")
         store.upsert_agent(
             {
@@ -1026,10 +1026,10 @@ class KbReadVerbTests(unittest.TestCase):
                 "created_at": "2026-11-05T00:00:00Z",
             }
         )
-        got = tools.knowledge_read(project="example")
+        got = h.call("knowledge_read", project="example")
         self.assertEqual(got["status"], "ok")
         self.assertEqual(got["docs"][0]["doc"], "the standing sheet")
-        everything = tools.knowledge_read()
+        everything = h.call("knowledge_read")
         self.assertEqual([d["project"] for d in everything["docs"]], ["example"])
 
 

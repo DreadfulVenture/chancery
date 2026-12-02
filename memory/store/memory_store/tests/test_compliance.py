@@ -15,12 +15,13 @@ from pathlib import Path
 from unittest import mock
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
+import harness  # noqa: E402
 from memory_store.server import daemon  # noqa: E402
 from memory_store import spans  # noqa: E402
-from memory_store.server.daemon import DaemonState, RecordEmittingTools  # noqa: E402
+from memory_store.server.daemon import DaemonState  # noqa: E402
 from memory_store.store import Store  # noqa: E402
 from memory_store.sync import SyncClient  # noqa: E402
-from memory_store.tools import ToolError, Tools  # noqa: E402
+from memory_store.mcp_commands.command import ToolError  # noqa: E402
 
 
 class ComplianceFixture:
@@ -34,11 +35,13 @@ class ComplianceFixture:
             "test-machine",
             queue_dir=os.path.join(self.tmp, "queue"),
         )
-        self.tools = RecordEmittingTools(
-            self.store, "test-machine", self.sync, os.path.join(self.tmp, "floor.md")
+        self.state = DaemonState(
+            self.store,
+            self.sync,
+            "test-machine",
+            floor_path=os.path.join(self.tmp, "floor.md"),
         )
-        self.state = DaemonState(self.store, self.tools, self.sync)
-        self.report_tools = Tools(self.store, "test-machine")
+        self.report_harness = harness.Harness(self.store, "test-machine")
 
 
 def events(store: Store) -> list[dict]:
@@ -221,7 +224,7 @@ class LadderTests(unittest.TestCase):
         # push-by-enqueue, so the exclusion is structural — this asserts it.
         self.turns("conv1", daemon.LADDER_FIRST_AT + daemon.LADDER_EVERY * 2)
         self.pull("conv1")
-        self.fixture.report_tools.compliance_report()
+        self.fixture.report_harness.call("compliance_report")
         queued = "".join(
             Path(os.path.join(self.fixture.tmp, "queue", name)).read_text()
             for name in os.listdir(os.path.join(self.fixture.tmp, "queue"))
@@ -235,7 +238,7 @@ class ReportTests(unittest.TestCase):
         self.fixture = ComplianceFixture()
         self.store = self.fixture.store
         self.state = self.fixture.state
-        self.tools = self.fixture.report_tools
+        self.h = self.fixture.report_harness
 
     def tearDown(self):
         self.store.close()
@@ -256,7 +259,7 @@ class ReportTests(unittest.TestCase):
         self.state.compliance(
             {"type": "pull", "app": "cursor", "conversation_id": "ladder", "tool": "knowledge_read"}
         )
-        report = self.tools.compliance_report()
+        report = self.h.call("compliance_report")
         self.assertEqual(report["status"], "ok")
         self.assertEqual(report["conversations"]["observed"], 3)
         self.assertEqual(report["conversations"]["with_pulls"], 2)
@@ -277,10 +280,10 @@ class ReportTests(unittest.TestCase):
         )
         for _ in range(daemon.LADDER_FIRST_AT + daemon.LADDER_EVERY):
             self.state.compliance({"type": "turn", "app": "opencode", "conversation_id": "w1"})
-        all_time = self.tools.compliance_report()
+        all_time = self.h.call("compliance_report")
         self.assertEqual(all_time["events"]["total"], 3)
         self.assertEqual(all_time["events"]["max_level"], 3)
-        today = self.tools.compliance_report(window_days=0)
+        today = self.h.call("compliance_report", window_days=0)
         self.assertEqual(today["events"]["total"], 2)
         self.assertEqual(today["events"]["max_level"], 2)
         self.assertEqual(today["conversations"]["observed"], 1)

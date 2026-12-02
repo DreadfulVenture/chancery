@@ -1,7 +1,7 @@
-"""Wire-path regression tests: the mutations run through RecordEmittingTools
-(the daemon's actual tool surface) against a stub sync client, so the emit
-path — where wire-shaped rows are enqueued — is exercised by make test-memory
-and wrong-table SELECTs or unstamped rows cannot land again."""
+"""Wire-path regression tests: the mutations run through the command
+registry against a stub sync client, so the emit path — where wire-shaped
+rows are enqueued — is exercised by make test-memory and wrong-table
+SELECTs or unstamped rows cannot land again."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ from pathlib import Path
 from unittest import mock
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
+import harness
 from memory_store import capture
-from memory_store import tools as tools_module
-from memory_store.server.daemon import RecordEmittingTools
+from memory_store.mcp_commands import memory as memory_commands
 from memory_store.recall import explicit_recall
 from memory_store.store import UNRECORDED_CONVERSATION, Store
 from memory_store.sync import RecordContractError
-from memory_store.tools import ToolError
+from memory_store.mcp_commands.command import ToolError
 
 
 class StubSync:
@@ -36,25 +36,28 @@ class StubSync:
 
 
 class PersonaWireTests(unittest.TestCase):
-    """The persona floor path through the emitting wrappers: the write
+    """The persona floor path through the command registry: the write
     succeeds AND the post-write SELECT (the wire emit) does not crash on
-    wrong-table columns (the no-such-column: grader regression)."""
+    wrong-table columns (the no-such-column: grader regression). The
+    harness wires the floor render the daemon composes onto on_write."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.sync = StubSync()
-        self.tools = RecordEmittingTools(
-            Store(self.tmp / "t.db"), "testbox", self.sync, str(self.tmp / "floor.md")
+        self.store = Store(self.tmp / "t.db")
+        self.h = harness.Harness(
+            self.store, "testbox", sync=self.sync, floor_path=str(self.tmp / "floor.md")
         )
 
     def tearDown(self):
-        self.tools.store.close()
+        self.store.close()
 
     def test_codify_writes_active_and_emits_rule_record(self):
-        result = self.tools.persona_codify(
+        result = self.h.call(
+            "persona_codify",
             statement="Answer the question actually asked, first sentence.",
         )
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             "SELECT status FROM persona_rules WHERE id = ?", (result["id"],)
         ).fetchone()
         self.assertEqual(row["status"], "active")
@@ -70,22 +73,22 @@ class PersonaWireTests(unittest.TestCase):
         )
 
     def test_refused_write_emits_nothing(self):
-        self.tools.persona_codify(statement="z" * 15000)
+        self.h.call("persona_codify", statement="z" * 15000)
         self.sync.records.clear()
-        result = self.tools.persona_codify(statement="one more rule")
+        result = self.h.call("persona_codify", statement="one more rule")
         self.assertEqual(result["status"], "refused")
         self.assertEqual(self.sync.records, [])
 
     def test_update_emits_record(self):
-        rule = self.tools.persona_codify(statement="s")
+        rule = self.h.call("persona_codify", statement="s")
         self.sync.records.clear()
-        self.tools.persona_update(rule_id=rule["id"], statement="new words")
+        self.h.call("persona_update", rule_id=rule["id"], statement="new words")
         payload = self.sync.records[0][1]
         self.assertEqual(payload["statement"], "new words")
 
     def test_update_missing_raises(self):
         with self.assertRaises(ToolError):
-            self.tools.persona_update(rule_id=99999, statement="x")
+            self.h.call("persona_update", rule_id=99999, statement="x")
 
 
 class RepoPatchMixin:
@@ -97,7 +100,7 @@ class RepoPatchMixin:
     def patched_repo(self, name="example"):
         capture._repo_cache.clear()
         patchers = [
-            mock.patch.object(tools_module, "detect_repo", return_value=name),
+            mock.patch.object(memory_commands, "detect_repo", return_value=name),
             mock.patch.object(capture, "detect_repo", return_value=name),
         ]
         for patcher in patchers:
@@ -114,12 +117,13 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.sync = StubSync()
-        self.tools = RecordEmittingTools(
-            Store(self.tmp / "t.db"), "testbox", self.sync, str(self.tmp / "floor.md")
+        self.store = Store(self.tmp / "t.db")
+        self.harness = harness.Harness(
+            self.store, "testbox", sync=self.sync, floor_path=str(self.tmp / "floor.md")
         )
 
     def tearDown(self):
-        self.tools.store.close()
+        self.store.close()
         capture._repo_cache.clear()
 
     def test_codify_stamps_workspace_from_cwd(self):
@@ -127,14 +131,15 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
         # premise — omitted scope resolves from the daemon's cwd — is the
         # fabrication bug this suite now forbids.)
         self.patched_repo()
-        result = self.tools.rule_codify(
+        result = self.harness.call(
+            "rule_codify",
             situation="about to commit",
             statement="run checks first",
             cwd="/tmp/opencode/some-worktree",
             grader="agent",
             stance="prescriptive",
         )
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             "SELECT scope FROM situational_rules WHERE id = ?", (result["rule_id"],)
         ).fetchone()
         self.assertEqual(row["scope"], "example")
@@ -144,7 +149,8 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
         # `scope` is off the signature, and **_ absorbs one that still
         # arrives rather than raising, so the cwd has to win anyway.
         self.patched_repo()
-        result = self.tools.rule_codify(
+        result = self.harness.call(
+            "rule_codify",
             situation="s",
             statement="st",
             scope="global",
@@ -152,7 +158,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
             grader="agent",
             stance="prescriptive",
         )
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             "SELECT scope FROM situational_rules WHERE id = ?", (result["rule_id"],)
         ).fetchone()
         self.assertEqual(row["scope"], "example")
@@ -172,7 +178,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
     def test_recall_scope_boost(self):
         # Repo-stamped row + matching workspace must outrank an
         # otherwise-equal row from another workspace.
-        self.tools.store.upsert_capture(
+        self.store.upsert_capture(
             {
                 "id": "in1",
                 "content": "mcp stack test memory",
@@ -182,7 +188,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
                 "origin": "deliberate",
             }
         )
-        self.tools.store.upsert_capture(
+        self.store.upsert_capture(
             {
                 "id": "out1",
                 "content": "mcp stack test memory other",
@@ -193,7 +199,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
             }
         )
         results = explicit_recall(
-            self.tools.store,
+            self.store,
             "mcp stack test",
             limit=5,
             workspace="example",
@@ -213,17 +219,19 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.sync = StubSync()
-        self.tools = RecordEmittingTools(
-            Store(self.tmp / "t.db"), "testbox", self.sync, str(self.tmp / "floor.md")
+        self.store = Store(self.tmp / "t.db")
+        self.harness = harness.Harness(
+            self.store, "testbox", sync=self.sync, floor_path=str(self.tmp / "floor.md")
         )
 
     def tearDown(self):
-        self.tools.store.close()
+        self.store.close()
         capture._repo_cache.clear()
 
     def test_remember_stamps_repo_from_cwd(self):
         self.patched_repo()
-        result = self.tools.memory_remember(
+        result = self.harness.call(
+            "memory_remember",
             app="test",
             content="the wire contract requires occurred_at",
             source="convention",
@@ -234,7 +242,7 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
         # The deliberate home carries repo/app; origin is the tier, and the
         # write anchors to the provenance-unrecorded placeholder session
         # (no conversation id arrived with the call).
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             """SELECT a.repo, a.app, s.machine, s.tool,
                       s.client_conversation_id AS conversation
                FROM agent_memory a JOIN session s ON a.session_id = s.id
@@ -249,11 +257,11 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
         # The fabrication regression: no cwd, no repo -> bare label, never
         # a daemon-cwd-derived wrong repo. The session anchor is the
         # placeholder, never a fabricated conversation.
-        result = self.tools.memory_remember(
-            app="test", content="no context write", source="insight"
+        result = self.harness.call(
+            "memory_remember", app="test", content="no context write", source="insight"
         )
         self.assertEqual(result["source"], "insight")
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             "SELECT source FROM agent_memory WHERE id = ?", (result["id"],)
         ).fetchone()
         self.assertEqual(row["source"], "insight")
@@ -264,14 +272,15 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
         # registry row (created if it did not exist yet) — provenance as
         # structure, the write's session resolvable for the walk.
         self.patched_repo()
-        result = self.tools.memory_remember(
+        result = self.harness.call(
+            "memory_remember",
             app="opencode",
             content="linked write",
             source="fact",
             cwd="/tmp/opencode/some-worktree",
             conversation_id="ses-live-1",
         )
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             """SELECT s.machine, s.tool, s.project,
                       s.client_conversation_id AS conversation
                FROM agent_memory a JOIN session s ON a.session_id = s.id
@@ -287,7 +296,8 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
         # `repo` is off the signature, and **_ absorbs one that still
         # arrives rather than raising, so the cwd has to win anyway.
         self.patched_repo()
-        result = self.tools.memory_remember(
+        result = self.harness.call(
+            "memory_remember",
             app="test",
             content="named repo write",
             source="fact",
@@ -301,8 +311,11 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
         # The other tests stub detect_repo to a fixed name, which would pass
         # even if the stamp ignored cwd entirely. Mapping the path to its own
         # basename is what shows the directory reaching the resolver.
-        with mock.patch.object(tools_module, "detect_repo", side_effect=lambda cwd: Path(cwd).name):
-            result = self.tools.memory_remember(
+        with mock.patch.object(
+            memory_commands, "detect_repo", side_effect=lambda cwd: Path(cwd).name
+        ):
+            result = self.harness.call(
+                "memory_remember",
                 app="test",
                 content="filed against another checkout",
                 source="fact",
@@ -312,7 +325,8 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
 
     def test_codify_scope_from_cwd(self):
         self.patched_repo()
-        result = self.tools.rule_codify(
+        result = self.harness.call(
+            "rule_codify",
             situation="about to commit",
             statement="run checks first",
             cwd="/tmp/opencode/some-worktree",
@@ -324,11 +338,11 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
     def test_codify_empty_scope_when_no_context(self):
         # Never 'global' by default — that claim is a judgment, not a
         # fallback.
-        result = self.tools.rule_codify(
-            situation="s", statement="st", grader="agent", stance="prescriptive"
+        result = self.harness.call(
+            "rule_codify", situation="s", statement="st", grader="agent", stance="prescriptive"
         )
         self.assertEqual(result["scope"], "")
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             "SELECT scope FROM situational_rules WHERE id = ?",
             (result["rule_id"],),
         ).fetchone()
@@ -336,12 +350,14 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
 
     def test_recall_echoes_workspace(self):
         self.patched_repo()
-        result = self.tools.memory_recall(query="wire contract", cwd="/tmp/opencode/some-worktree")
+        result = self.harness.call(
+            "memory_recall", query="wire contract", cwd="/tmp/opencode/some-worktree"
+        )
         self.assertEqual(result["workspace"], "example")
         self.assertIn("results", result)
 
     def test_recall_workspace_none_when_no_context(self):
-        result = self.tools.memory_recall(query="wire contract")
+        result = self.harness.call("memory_recall", query="wire contract")
         self.assertIsNone(result["workspace"])
 
 
@@ -352,23 +368,25 @@ class GroundsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.sync = StubSync()
-        self.tools = RecordEmittingTools(
-            Store(self.tmp / "t.db"), "testbox", self.sync, str(self.tmp / "floor.md")
+        self.store = Store(self.tmp / "t.db")
+        self.harness = harness.Harness(
+            self.store, "testbox", sync=self.sync, floor_path=str(self.tmp / "floor.md")
         )
 
     def tearDown(self):
-        self.tools.store.close()
+        self.store.close()
 
     def test_feedback_records_grounds(self):
-        rule = self.tools.rule_codify(
-            situation="s", statement="st", grader="agent", stance="prescriptive"
+        rule = self.harness.call(
+            "rule_codify", situation="s", statement="st", grader="agent", stance="prescriptive"
         )
-        self.tools.rule_feedback(
+        self.harness.call(
+            "rule_feedback",
             rule_id=rule["rule_id"],
             signal="disconfirm",
             grounds="fired on a planning turn; rule is about committing",
         )
-        row = self.tools.store.conn.execute(
+        row = self.store.conn.execute(
             "SELECT grounds, signal FROM feedback_log WHERE rule_id = ?",
             (rule["rule_id"],),
         ).fetchone()
@@ -384,8 +402,8 @@ class GroundsTests(unittest.TestCase):
         # delta=1.0 for soft gradings made receiving machines weight them
         # at full strength (2026-09-19). Field-complete: every wire field
         # asserted, derived from one real tool call.
-        rule = self.tools.rule_codify(
-            situation="s", statement="st", grader="agent", stance="prescriptive"
+        rule = self.harness.call(
+            "rule_codify", situation="s", statement="st", grader="agent", stance="prescriptive"
         )
         expecteds = [
             ({"signal": "disconfirm"}, ("refute", 1.0)),
@@ -394,7 +412,7 @@ class GroundsTests(unittest.TestCase):
             ({"signal": "confirm"}, ("confirm", 1.0)),
         ]
         for kwargs, _ in expecteds:
-            self.tools.rule_feedback(rule_id=rule["rule_id"], **kwargs)
+            self.harness.call("rule_feedback", rule_id=rule["rule_id"], **kwargs)
         feedback = [
             (payload, rid)
             for (kind, payload), rid in zip(self.sync.records, self.sync.record_ids, strict=True)
@@ -409,11 +427,11 @@ class GroundsTests(unittest.TestCase):
         self.assertTrue(all(rid for _, rid in feedback))
 
     def test_feedback_without_grounds_persists_null(self):
-        rule = self.tools.rule_codify(
-            situation="s", statement="st", grader="agent", stance="prescriptive"
+        rule = self.harness.call(
+            "rule_codify", situation="s", statement="st", grader="agent", stance="prescriptive"
         )
-        self.tools.rule_feedback(rule_id=rule["rule_id"], signal="confirm")
-        row = self.tools.store.conn.execute(
+        self.harness.call("rule_feedback", rule_id=rule["rule_id"], signal="confirm")
+        row = self.store.conn.execute(
             "SELECT grounds FROM feedback_log WHERE rule_id = ?",
             (rule["rule_id"],),
         ).fetchone()
@@ -424,16 +442,18 @@ class GroundsTests(unittest.TestCase):
         this host cannot legally send is a different thing: the input that
         built it was wrong, and the agent that supplied it is still in the
         turn."""
-        self.tools.memory_remember(content="a durable fact", source="fact", app="test")
+        self.harness.call("memory_remember", content="a durable fact", source="fact", app="test")
 
         with mock.patch.object(self.sync, "enqueue", side_effect=OSError("hub is down")):
-            self.tools.memory_remember(content="another durable fact", source="fact", app="test")
+            self.harness.call(
+                "memory_remember", content="another durable fact", source="fact", app="test"
+            )
 
         violation = RecordContractError("memory record rejected before send: no content")
         with mock.patch.object(self.sync, "enqueue", side_effect=violation):
             with self.assertRaises(RecordContractError):
-                self.tools.memory_remember(
-                    content="a third durable fact", source="fact", app="test"
+                self.harness.call(
+                    "memory_remember", content="a third durable fact", source="fact", app="test"
                 )
 
     def test_daemon_override_does_not_reintroduce_the_polarity_default(self):
@@ -441,11 +461,11 @@ class GroundsTests(unittest.TestCase):
         one place changed nothing. The override forwards polarity to the
         base, and forwarding its own default is how the base guard stayed
         unreachable."""
-        rule = self.tools.rule_codify(
-            situation="s", statement="st", grader="agent", stance="prescriptive"
+        rule = self.harness.call(
+            "rule_codify", situation="s", statement="st", grader="agent", stance="prescriptive"
         )
         with self.assertRaisesRegex(ToolError, "requires the separate polarity argument"):
-            self.tools.rule_feedback(rule_id=rule["rule_id"], signal="soft")
+            self.harness.call("rule_feedback", rule_id=rule["rule_id"], signal="soft")
         self.assertEqual([kind for kind, _ in self.sync.records if kind == "feedback"], [])
 
 

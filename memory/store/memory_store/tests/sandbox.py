@@ -3,7 +3,7 @@ mirror. Imported FIRST by every test module, before daemon/store/hub/sync
 bind their module constants: it relocates HOME and the XDG roots and points
 every MEMORY_* location at one per-process scratch directory, so a suite
 that forgets a path still degrades into scratch instead of into the
-developer's live memory directory. RecordEmittingTools takes explicit
+developer's live memory directory. DaemonState takes explicit
 floor paths for exactly this reason (see its constructor comment); the
 sandbox extends the same idea to everything a suite forgot to pass.
 

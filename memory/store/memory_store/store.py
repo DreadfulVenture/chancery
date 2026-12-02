@@ -71,6 +71,24 @@ PERSONA_BUDGET = 15000
 
 PERSONA_STATUSES = ("active", "retired")
 
+# Recall framing contract (ADR 20260926-recall-judged-rows): judged rows are
+# elided head+tail at this budget, the same figures the plugin and Cursor
+# hook apply to injected memories, so all three surfaces agree byte-for-byte.
+MAX_MEMORY_CHARS = 1200
+MEMORY_ELISION = "…[truncated]…"
+
+
+def elide_content(content: str) -> tuple[str, bool]:
+    """Head+tail elision at MAX_MEMORY_CHARS; returns (content, truncated)."""
+    if len(content) <= MAX_MEMORY_CHARS:
+        return content, False
+    half = MAX_MEMORY_CHARS // 2
+    return (
+        f"{content[:half]}{MEMORY_ELISION}{content[-half:]}",
+        True,
+    )
+
+
 # The floor renders grouped by topic, so a rule's topic decides which heading
 # it appears under. Free text rather than an enum: the headings are the user's
 # own organization of their preferences, not a vocabulary we get to fix.
@@ -164,6 +182,12 @@ FORGET_TABLES = (
     "tool_rules",
     "entities",
 )
+
+# Write-time similarity warning (ADR 20260926-write-dedup): threshold and
+# cap mirror thatch's findSimilar/find_duplicates. Warn-only — the write
+# always succeeds; the tending cycle is the cleanup, not a harder gate.
+SIMILAR_WARN_THRESHOLD = 0.85
+SIMILAR_WARN_LIMIT = 3
 
 # The placeholder session anchor for provenance the store does not have:
 # contextless writes (scripts calling memory_remember bare) and every row
@@ -1563,6 +1587,97 @@ class Store:
             found[row["rowid"]] = list(struct.unpack(f"<{len(blob) // 4}f", blob))
         return found
 
+    def deliberate_pool(self, exclude: str = "") -> list[dict]:
+        """The deliberate pool: agent_memory rows (the pool's home) plus
+        working-memory stragglers not yet migrated — replays
+        of old records between boots. `vec_table` says which vec table each
+        row's db_rowid keys. A row serves from exactly one home: the
+        straggler side hides any id the agent home already holds, so a
+        crash-window twin is read once (the migration's drain closes the
+        window)."""
+        exclude = exclude or ""
+        with self._lock:
+            rows = [
+                {**dict(r), "vec_table": "vec_agent"}
+                for r in self.conn.execute(
+                    """SELECT rowid AS db_rowid, id, source, content
+                       FROM agent_memory WHERE id != ?""",
+                    (exclude,),
+                ).fetchall()
+            ] + [
+                {**dict(r), "vec_table": "vec_working"}
+                for r in self.conn.execute(
+                    """SELECT rowid AS db_rowid, id, source, content
+                       FROM working_memory
+                       WHERE origin = 'deliberate'
+                         AND id NOT IN (SELECT id FROM agent_memory)
+                         AND id != ?""",
+                    (exclude,),
+                ).fetchall()
+            ]
+        return rows
+
+    def pool_vectors(self, rows: list[dict]) -> dict[str, list[float]]:
+        """Vectors for deliberate-pool rows, keyed by row id. Stored vec0
+        vectors first (kept current whenever a row's content changes, which
+        is the only kind of change that moves a vector); rows missing one
+        fall back to the chunked embedder, the nudge pool's pattern."""
+        out: dict[str, list[float]] = {}
+        with self._lock:
+            per_table: dict[str, list[dict]] = {}
+            for row in rows:
+                per_table.setdefault(row["vec_table"], []).append(row)
+            for table, group in per_table.items():
+                rowids = [r["db_rowid"] for r in group]
+                stored = self.stored_vectors(table, rowids)
+                for r in group:
+                    if r["db_rowid"] in stored:
+                        out[r["id"]] = stored[r["db_rowid"]]
+        missing = [r for r in rows if r["id"] not in out]
+        if missing:
+            try:
+                embedded = self.embed([r["content"] for r in missing], origin="pool-fallback")
+            except Exception:
+                embedded = []
+            for row, vector in zip(missing, embedded, strict=False):
+                out[row["id"]] = vector
+        return out
+
+    def similar_to(self, row_id: str, content: str) -> list[dict]:
+        """Deliberate-pool neighbors above the warn threshold, strongest
+        first. The vector is a sha256 cache hit (the upsert just embedded
+        this content); pool rows missing one fall back to the chunked
+        embedder, the nudge pool's pattern. Vec unavailable → empty list,
+        never an exception (honest silence, same as recall's knn leg)."""
+        if not self.vec_available:
+            return []
+        rows = self.deliberate_pool(exclude=row_id)
+        vecs = self.pool_vectors(rows)
+        try:
+            new_vec = self.embed([content], origin="remember-check")[0]
+        except Exception:
+            return []
+        hits = []
+        for row in rows:
+            vec = vecs.get(row["id"])
+            if vec is None:
+                continue
+            # Local import: curated imports this module, so a module-level
+            # cosine would cycle.
+            from memory_store.curated import _cosine
+
+            score = _cosine(new_vec, vec)
+            if score >= SIMILAR_WARN_THRESHOLD:
+                hits.append(
+                    {
+                        "id": row["id"],
+                        "source": row["source"],
+                        "score": round(score, 4),
+                    }
+                )
+        hits.sort(key=lambda h: h["score"], reverse=True)
+        return hits[:SIMILAR_WARN_LIMIT]
+
     # --- working memory ---------------------------------------------------
 
     def upsert_capture(self, row: dict, *, force: bool = False) -> None:
@@ -2392,7 +2507,7 @@ class Store:
         read it twice). The stamp is a side table for a reason: counting
         on the memory rows themselves would push telemetry through the
         sync wire payloads and turn cross-machine replication into a
-        merge problem. Only the Tools read handlers call this — automatic
+        merge problem. Only the command handlers call this — automatic
         lookups (nudge pools, session-open, tool-recall, tool-moment, KB
         build, consolidation, sync) share the query helpers but never
         reach a stamp, which is the zero-stamp guarantee made structural."""

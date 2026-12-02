@@ -18,11 +18,16 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/../..")
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
+import harness  # noqa: E402
+from memory_store.mcp_commands.command import Command  # noqa: E402
+from memory_store.mcp_commands.memory import ForgetInput, RememberInput  # noqa: E402
+from memory_store.mcp_commands.recall import RecallInput  # noqa: E402
 from memory_store.server import daemon  # noqa: E402
-from memory_store.server.daemon import DaemonState, RecordEmittingTools, drain_captures  # noqa: E402
+from memory_store.server.daemon import DaemonState, drain_captures  # noqa: E402
 from memory_store.store import UNRECORDED_CONVERSATION, Store, tool_key_id, tool_rule_id  # noqa: E402
 from memory_store.sync import SyncClient  # noqa: E402
-from memory_store.tools import LINEAGE_REDACT_READS, WRITE_TOOLS, ToolError  # noqa: E402
+from memory_store.mcp_commands.command import ToolError  # noqa: E402
+from memory_store.server.daemon import LINEAGE_REDACT_READS, WRITE_TOOLS  # noqa: E402
 
 
 class SandboxGuardTests(unittest.TestCase):
@@ -82,10 +87,20 @@ class DaemonFixture:
         self.sync = SyncClient(
             self.store, "http://hub.invalid", "test-machine", queue_dir=self.queue_dir
         )
-        self.tools = RecordEmittingTools(
-            self.store, "test-machine", self.sync, os.path.join(self.tmp, "floor.md")
+        self.state = _client_shimmed(
+            DaemonState(
+                self.store,
+                self.sync,
+                "test-machine",
+                floor_path=os.path.join(self.tmp, "floor.md"),
+            )
         )
-        self.state = _client_shimmed(DaemonState(self.store, self.tools, self.sync))
+        self.harness = harness.Harness(
+            self.store,
+            "test-machine",
+            sync=self.sync,
+            floor_path=os.path.join(self.tmp, "floor.md"),
+        )
 
 
 class ForceSpy:
@@ -288,40 +303,57 @@ class DaemonStateTest(unittest.TestCase):
     def test_a_forged_homes_argument_is_stripped(self):
         # The internal homes parameter is not a model-facing surface: a
         # value arriving in the arguments is discarded like app.
-        with mock.patch.object(
-            self.state.tools, "memory_forget", return_value={"status": "ok"}
-        ) as handler:
+        captured = {}
+
+        def fake_handle(ctx, args):
+            captured["args"] = args
+            return {"status": "ok"}
+
+        fake = Command(name="memory_forget", description="", model=ForgetInput, handle=fake_handle)
+        with mock.patch.object(daemon, "ALL_COMMANDS", (fake,)):
             self.state.call_tool(
                 "memory_forget",
                 {"table": "working_memory", "id": "m1", "homes": ("agent_memory",)},
                 app="test",
             )
-        self.assertNotIn("homes", handler.call_args[1])
+        self.assertNotIn("homes", captured["args"].model_dump())
 
     def test_a_forged_conversation_id_is_stripped_from_non_binding_tools(self):
-        with mock.patch.object(
-            self.state.tools, "memory_recall", return_value={"status": "ok"}
-        ) as handler:
+        captured = {}
+
+        def fake_handle(ctx, args):
+            captured["args"] = args
+            return {"status": "ok"}
+
+        fake = Command(name="memory_recall", description="", model=RecallInput, handle=fake_handle)
+        with mock.patch.object(daemon, "ALL_COMMANDS", (fake,)):
             self.state.call_tool(
                 "memory_recall",
                 {"query": "x", "conversation_id": "forged-session"},
                 app="test",
             )
-        self.assertNotIn("conversation_id", handler.call_args[1])
+        self.assertNotIn("conversation_id", captured["args"].model_dump())
 
     def test_remember_carries_the_client_injected_session(self):
         # memory_remember keeps its conversation reference: the plugin layer
         # overwrote the model's value before the call reached the wire, so
         # what sits in the arguments here is the client's, not the model's.
-        with mock.patch.object(
-            self.state.tools, "memory_remember", return_value={"status": "ok"}
-        ) as handler:
+        captured = {}
+
+        def fake_handle(ctx, args):
+            captured["args"] = args
+            return {"status": "ok"}
+
+        fake = Command(
+            name="memory_remember", description="", model=RememberInput, handle=fake_handle
+        )
+        with mock.patch.object(daemon, "ALL_COMMANDS", (fake,)):
             self.state.call_tool(
                 "memory_remember",
                 {"content": "x", "conversation_id": "ses-live"},
                 app="test",
             )
-        self.assertEqual(handler.call_args[1].get("conversation_id"), "ses-live")
+        self.assertEqual(captured["args"].conversation_id, "ses-live")
 
     def test_codify_and_feedback_emit_records(self):
         self.state.call_tool(
@@ -801,28 +833,30 @@ class DaemonStateTest(unittest.TestCase):
         overwrote the live floor with its own two-rule fixture."""
         from memory_store.server import daemon
 
-        self.fixture.tools.persona_codify(statement="always check the wiring", topic="general")
+        self.fixture.harness.call(
+            "persona_codify", statement="always check the wiring", topic="general"
+        )
         written = Path(self.fixture.tmp) / "floor.md"
         self.assertIn("always check the wiring", written.read_text())
         self.assertNotEqual(str(written), daemon.FLOOR_PATH)
 
     def _rule_writing_tools(self):
         rule_path = Path(self.fixture.tmp) / "rules" / "memory-floor.mdc"
-        tools = RecordEmittingTools(
+        h = harness.Harness(
             self.store,
             "test-machine",
-            self.sync,
-            os.path.join(self.fixture.tmp, "floor.md"),
+            sync=self.sync,
+            floor_path=os.path.join(self.fixture.tmp, "floor.md"),
             floor_rule_path=str(rule_path),
         )
-        return tools, rule_path
+        return h, rule_path
 
     def test_the_floor_rule_carries_frontmatter(self):
         """The rule file is the whole delivery path — nothing injects the
         floor — and Cursor applies a rule to every request only when the
         frontmatter says so."""
-        tools, rule_path = self._rule_writing_tools()
-        tools.persona_codify(statement="always check the wiring", topic="general")
+        h, rule_path = self._rule_writing_tools()
+        h.call("persona_codify", statement="always check the wiring", topic="general")
         written = rule_path.read_text()
         self.assertTrue(written.startswith("---\n"), written[:40])
         self.assertIn("alwaysApply: true", written.split("---")[1])
@@ -832,16 +866,18 @@ class DaemonStateTest(unittest.TestCase):
         """Retiring the last rule leaves nothing to say. Writing the render
         anyway would leave frontmatter with an empty body applied to every
         request."""
-        tools, rule_path = self._rule_writing_tools()
-        result = tools.persona_codify(statement="always check the wiring", topic="general")
+        h, rule_path = self._rule_writing_tools()
+        result = h.call("persona_codify", statement="always check the wiring", topic="general")
         self.assertTrue(rule_path.exists())
-        tools.persona_update(rule_id=result["id"], status="retired")
+        h.call("persona_update", rule_id=result["id"], status="retired")
         self.assertFalse(rule_path.exists())
 
     def test_without_a_rule_path_only_the_markdown_lands(self):
         """The path is empty unless a deployment sets it, so a store opened
         anywhere else cannot overwrite the rule the running session reads."""
-        self.fixture.tools.persona_codify(statement="always check the wiring", topic="general")
+        self.fixture.harness.call(
+            "persona_codify", statement="always check the wiring", topic="general"
+        )
         self.assertIn("always check the wiring", (Path(self.fixture.tmp) / "floor.md").read_text())
         self.assertEqual(list(Path(self.fixture.tmp).rglob("*.mdc")), [])
 
@@ -886,7 +922,7 @@ class DaemonStateTest(unittest.TestCase):
         self.assertEqual(result["tools"], [])
 
     def test_tool_recall_requires_a_command(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         with self.assertRaises(ToolError):
             self.state.tool_recall({"delivery": "before"})
@@ -917,14 +953,14 @@ class DaemonStateTest(unittest.TestCase):
     def test_tool_recall_requires_a_delivery(self):
         """No default: the two texts disagree about whether the command has
         run, so a guess tells the agent to re-run one that never started."""
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         self._tool_rows()
         with self.assertRaises(ToolError):
             self.state.tool_recall({"command": "gcloud auth login"})
 
     def test_tool_recall_rejects_a_delivery_outside_the_enum(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         self._tool_rows()
         with self.assertRaises(ToolError):
@@ -933,15 +969,16 @@ class DaemonStateTest(unittest.TestCase):
     HOOK = "/nix/store/new-generation/clients/cursor/hook"
 
     def _hook_writing_state(self, hooks_path):
-        tools = RecordEmittingTools(
-            self.store,
-            "test-machine",
-            self.sync,
-            os.path.join(self.fixture.tmp, "floor.md"),
-            cursor_hooks_path=str(hooks_path),
-            cursor_hook_command=self.HOOK,
+        return _client_shimmed(
+            DaemonState(
+                self.store,
+                self.sync,
+                "test-machine",
+                floor_path=os.path.join(self.fixture.tmp, "floor.md"),
+                cursor_hooks_path=str(hooks_path),
+                cursor_hook_command=self.HOOK,
+            )
         )
-        return _client_shimmed(DaemonState(self.store, tools, self.sync))
 
     def _enrol(self, state, kind, key, note="check first"):
         state.call_tool(
@@ -1086,7 +1123,9 @@ class DaemonStateTest(unittest.TestCase):
             )
         )
         state = self._hook_writing_state(hooks_path)
-        state.tools.memory_remember(content="nothing bound here", source="fact", app="test")
+        state.call_tool(
+            "memory_remember", {"content": "nothing bound here", "source": "fact"}, app="test"
+        )
         hooks = self._hooks(hooks_path)
         self.assertNotIn("beforeShellExecution", hooks)
         self.assertNotIn("postToolUse", hooks)
@@ -1098,7 +1137,9 @@ class DaemonStateTest(unittest.TestCase):
         self._enrol(state, "command", "tofu plan")
         before = hooks_path.stat().st_mtime_ns
         self._enrol(state, "command", "tofu plan", note="a second note on the same tool")
-        state.tools.memory_remember(content="unrelated fact", source="fact", app="test")
+        state.call_tool(
+            "memory_remember", {"content": "unrelated fact", "source": "fact"}, app="test"
+        )
         self.assertEqual(hooks_path.stat().st_mtime_ns, before)
 
     def test_without_a_hooks_path_nothing_is_written(self):
@@ -1108,23 +1149,26 @@ class DaemonStateTest(unittest.TestCase):
         self.assertEqual(list(Path(self.fixture.tmp).rglob("hooks.json")), [])
 
     def test_unknown_tool_rejected(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         with self.assertRaises(ToolError):
             self.state.call_tool("not_a_tool", {}, app="test")
 
 
-class DomainPrefixTests(unittest.TestCase):
-    """Every tool sits under its domain's prefix (ADR
-    20261110-commands-grouped-by-domain), and the daemon dispatches only
-    allowed prefixes, so a misnamed tool would be listed but uncallable."""
+class RegistrySurfaceTests(unittest.TestCase):
+    """The registry and the wire surface are one set (ADR
+    20261110-commands-grouped-by-domain): a name listed to clients is a
+    command the dispatcher can serve, and nothing else is callable."""
 
-    def test_every_tool_carries_an_allowed_prefix(self):
-        from memory_store.tools import TOOL_PREFIXES
+    def test_the_registry_and_the_surface_agree(self):
 
-        for name in sorted(daemon.MCP_TOOL_NAMES):
+        from memory_store.mcp_commands import ALL_COMMANDS
+
+        listed = {c.name for c in ALL_COMMANDS}
+        for name in sorted(daemon.MCP_TOOL_NAMES | listed):
             with self.subTest(name=name):
-                self.assertTrue(name.startswith(TOOL_PREFIXES))
+                self.assertIn(name, daemon.MCP_TOOL_NAMES)
+                self.assertIn(name, listed)
 
     def test_the_renamed_tools_are_gone(self):
         for old in ("memory_kb", "memory_compliance_report", "memory_tool_rule_add"):
@@ -1590,7 +1634,7 @@ class ToolMomentTests(DaemonStateTest):
         self.assertEqual(self.store.tool_bindings()[0]["project"], "")
 
     def test_bind_error_paths_through_the_mcp_surface(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         for bad in (
             {"kind": "command", "key": ";", "note": "n", "cwd": "/tmp/example"},
@@ -1602,7 +1646,7 @@ class ToolMomentTests(DaemonStateTest):
                 self.state.call_tool("tool_rule_add", bad, app="opencode")
 
     def test_route_rejects_an_unusable_event(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         with self.assertRaises(ToolError):
             self.state.tool_moment({"app": "opencode", "conversation_id": "c1", "event": {}})
@@ -1661,7 +1705,7 @@ class ToolMomentTests(DaemonStateTest):
         self.assertEqual([r["kind"] for r in records], ["tool_rule"])
 
     def test_an_unknown_tr_id_is_refused(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         with self.assertRaisesRegex(ToolError, "no tool rule"):
             self.state.call_tool(
@@ -1833,7 +1877,7 @@ class ToolRuleCurationTests(DaemonStateTest):
 
     def test_lookup_errors_without_a_project(self):
         self._seed()
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         with self.assertRaises(ToolError):
             self._lookup(cwd="")
@@ -1866,7 +1910,7 @@ class ToolRuleCurationTests(DaemonStateTest):
         self.assertEqual(bindings[0]["rule_id"], result["promoted_rule_id"])
 
     def test_promote_errors_on_global_and_missing_sources(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         seeded = self._seed(scope="global", project="")
         with self.assertRaises(ToolError):
@@ -1877,7 +1921,7 @@ class ToolRuleCurationTests(DaemonStateTest):
             self.state.call_tool("tool_rule_promote", {"rule_id": "tr_nope"}, app="opencode")
 
     def test_remove_retires_the_rule_and_refuses_resurrection(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         seeded = self._seed(note="example's gate", project="example")
         result = self.state.call_tool(
@@ -1926,7 +1970,7 @@ class ToolRuleCurationTests(DaemonStateTest):
         self.assertEqual(self._outbound_kinds(), ["tool_rule"])
 
     def test_copy_refuses_self_and_identical(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         seeded = self._seed(note="example's gate", project="example")
         with self.assertRaises(ToolError):
@@ -1951,7 +1995,7 @@ class ToolRuleCurationTests(DaemonStateTest):
             )
 
     def test_add_refuses_a_forgotten_rule(self):
-        from memory_store.tools import ToolError
+        from memory_store.mcp_commands.command import ToolError
 
         seeded = self._seed(note="example's gate", project="example")
         self.store.forget("tool_rules", seeded["rule"]["id"])

@@ -18,6 +18,11 @@ from pydantic import BaseModel
 
 from memory_store.store import Store
 
+
+class ToolError(ValueError):
+    pass
+
+
 # A mutation's sync-record emitter (daemon-injected): kind, payload,
 # optional record id. Commands that never mutate never call it; the
 # default is the no-op a hub-less deployment runs. Returns True when the

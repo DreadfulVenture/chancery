@@ -6,10 +6,44 @@ schema from one definition), handler — and exports them via
 commands(...). This file is barrel exports only.
 """
 
-from memory_store.mcp_commands import tool_rule
-from memory_store.mcp_commands.command import Command, ToolContext
-from memory_store.tools import ToolError
+from memory_store.mcp_commands import (
+    compliance,
+    dedup,
+    kb,
+    memory,
+    persona,
+    recall,
+    rules,
+    tool_rule,
+)
+from memory_store.mcp_commands.command import Command, ToolContext, ToolError
 
 TOOL_RULE_COMMANDS = tool_rule.COMMANDS
 
-__all__ = ["TOOL_RULE_COMMANDS", "Command", "ToolContext", "ToolError"]
+# Every command the daemon serves, in module order. Consumers dispatch by
+# name over this tuple; a new domain appends its COMMANDS here.
+ALL_COMMANDS = (
+    *TOOL_RULE_COMMANDS,
+    *memory.COMMANDS,
+    *recall.COMMANDS,
+    *kb.COMMANDS,
+    *dedup.COMMANDS,
+    *persona.COMMANDS,
+    *rules.COMMANDS,
+    *compliance.COMMANDS,
+)
+
+__all__ = [
+    "ALL_COMMANDS",
+    "TOOL_RULE_COMMANDS",
+    "Command",
+    "ToolContext",
+    "ToolError",
+    "compliance",
+    "dedup",
+    "kb",
+    "memory",
+    "persona",
+    "recall",
+    "rules",
+]
