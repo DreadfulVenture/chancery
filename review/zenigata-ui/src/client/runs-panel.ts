@@ -97,7 +97,14 @@ const runsTable = (page: PageData, now: number): TemplateResult => {
       under: frozenTranscriptBlock,
     },
   ];
-  return table(columns, page.runs);
+  // The row's identity is the run it settled: the same composite the
+  // finish notifications key on. A newer run inserting above must not
+  // inherit the older run's open transcript block.
+  return table(
+    columns,
+    page.runs,
+    (run) => `${run.repo}#${run.pr}@${run.ts}@${run.outcome}`,
+  );
 };
 
 export const runsPanel = (page: PageData): TemplateResult => html`

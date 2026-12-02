@@ -3,9 +3,17 @@
  * header label and cell, plus the optional full-width `under` block
  * (PRJ-547) rendered in a colspan-everything row beneath the row it
  * belongs to.
+ *
+ * The rows render through lit's repeat directive, keyed by the caller's
+ * identity function (DV-632's review): the DOM state a row's reader set
+ * — an open transcript block, a pin box's checked state — rides the row
+ * it belongs to, never the row's position. An unkeyed re-render reuses
+ * elements by index, and a row that settles above an open block or a
+ * newer run that inserts above one hands that state to the wrong row.
  */
 
 import { html, nothing, type TemplateResult } from "lit";
+import { repeat } from "lit/directives/repeat.js";
 import type { Renderable } from "./format.js";
 
 export interface Column<Row> {
@@ -22,6 +30,7 @@ export interface Column<Row> {
 export const table = <Row>(
   columns: Array<Column<Row>>,
   rows: Row[],
+  key: (row: Row) => string,
 ): TemplateResult => html`
   <table>
     <thead>
@@ -34,7 +43,7 @@ export const table = <Row>(
         ? html`<tr>
             <td colspan="${columns.length}" class="muted">none</td>
           </tr>`
-        : rows.map((row) => {
+        : repeat(rows, key, (row) => {
             const under = columns
               .map((column) => column.under?.(row) ?? null)
               .filter((block) => block !== null);

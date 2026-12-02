@@ -75,7 +75,9 @@ const sessionsTable = (page: PageData, now: number): TemplateResult => {
     },
     { label: "session log", cell: liveLogCell, under: liveLogUnder },
   ];
-  return table(columns, page.sessions);
+  // The row's identity is the event it stands for: the DOM state its
+  // reader set rides the event, not the row's position.
+  return table(columns, page.sessions, (session) => session.eventId);
 };
 
 export const sessionsPanel = (page: PageData): TemplateResult => html`

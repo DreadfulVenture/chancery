@@ -26,9 +26,10 @@ The server binds `127.0.0.1` only; anything reaching it from elsewhere needs a r
 ## The status UI
 
 The human status page is its own app, `zenigata-ui` (`nix run .#zenigata-ui`), deployed and served separately from the
-bot: it runs its own small server that renders the built page and proxies the bot's read surface — `/page`,
-`/log/<session id>`, `/status` — server-side, so the browser stays same-origin and the intake keeps its loopback bind.
-The bot's HTTP surface above is the contract the UI consumes; the bot renders nothing.
+bot: it runs its own small server that renders the built page and proxies the bot's read surface — `/page`, `/status` —
+server-side, so the browser stays same-origin and the intake keeps its loopback bind. The poll swaps the page's whole
+composed view from `/page`'s own response (one fetch, one render), so no per-session `/log` proxy exists; the bot's
+`/log/<session id>` read above stays a machine surface. The bot renders nothing.
 
 `GET /status` renders one JSON object whose shape is pinned: anything that scrapes it can rely on it byte for byte.
 `GET /page` renders the full page data model for the UI: the same projection beside the page-only inputs — the live
@@ -68,15 +69,19 @@ reverse proxy in front of the loopback bind produces — Notification is undefin
 hint, and the page works exactly as before. Delivery is tab-open only by ruling: the browser's own Notification API, no
 service worker, no Web Push — closing the tab stops the notifications, which is the accepted shape, not a defect.
 
-The live rows' session logs refresh in place (PRJ-547's log UX): a running row's expanded log block renders full-width
-beneath its own row — dense preformatted text never wraps inside a column again — and while a block stands open the
-page's poll also fetches that session's transcript view from `GET /log/<session id>` and re-renders the block's body in
-place, on the same 30-second cadence. The block's pin control (a checkbox, rendered checked) chooses the scroll mode:
-pinned, each swap rides the tail — the newest turn is the read; unpinned, the reading line carries over so content
-appending below does not move it, and re-checking the pin jumps to the tail at once. Settled and swept sessions answer
-not found, and an open block keeps the state it rendered; a per-block epoch drops a stale overlapping answer, so two
-fetches can never land out of order. A failed run's transcript is frozen between settle and sweep — its block carries
-neither the refresh key nor the pin control, because its text never changes.
+The live rows' session logs re-render with the page (PRJ-547's log UX, swapped wholesale on DV-632): a running row's
+expanded log block renders full-width beneath its own row — dense preformatted text never wraps inside a column again —
+and every poll swaps the whole composed view, each block's body re-rendered from the fresh `/page` response, whose live
+rows carry each standing session's log read live through the session driver on the same 30-second cadence. The rows
+render keyed by identity (lit's repeat: the sessions' event id, the runs' settled identity), so a block's open state and
+its pin control's checked state ride the session they belong to, never the row's position. The block's pin control (a
+checkbox, rendered checked) chooses the scroll mode: pinned, each swap rides the tail — the newest turn is the read;
+unpinned, the reading line carries over so content appending below does not move it, and re-checking the pin jumps to
+the tail at once. A transient `unavailable` log read holds the open block with a legible holding line — one failed read
+never evicts the reader's place. A page-level epoch drops a stale overlapping poll answer, so two fetches can never land
+out of order; the stale answer's finish windows still consume (the seen-state's own dedupe makes the overlap harmless).
+A failed run's transcript is frozen between settle and sweep — its block carries neither the live log's key nor the pin
+control, because its text never changes.
 
 The surface has no write endpoints of its own and carries no secret — /metrics exposes durations and counters, and the
 status surface redacts at every projection (below); the endpoint is open like `/metrics` and `/healthz`.

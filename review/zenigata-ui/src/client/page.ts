@@ -14,7 +14,7 @@ import { healthPanel } from "./health-panel.js";
 import { narrationPanel } from "./narration-panel.js";
 import { runsPanel } from "./runs-panel.js";
 import { sessionsPanel } from "./sessions-panel.js";
-import { logBody } from "./session-log.js";
+import { logBody, transcriptStateNote } from "./session-log.js";
 
 /** The footer's notifications control, in its three states. */
 export const notifyControl = (
@@ -81,9 +81,16 @@ export const hydratePage = (
     const sessionId = block.getAttribute("data-log-session");
     const body = block.querySelector<HTMLElement>(".log-body");
     const log = sessionId === null ? undefined : logs.get(sessionId);
-    if (body !== null && log !== undefined) {
-      render(logBody(log), body);
+    if (body === null || log === undefined) {
+      continue;
     }
+    // A found log fills with its body; an unavailable one holds with
+    // the legible holding line, so a transient failed read renders
+    // something readable instead of an empty block.
+    render(
+      log.state === "found" ? logBody(log) : transcriptStateNote(log),
+      body,
+    );
   }
   const control = container.querySelector<HTMLElement>(".notify-control");
   if (control !== null) {

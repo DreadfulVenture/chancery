@@ -1,41 +1,37 @@
 /**
- * The status page app: renders GET /page's data with lit, polls it on
- * the 30s cadence, consumes the finished-review notifications, and
- * refreshes the open session-log blocks in place (PRJ-547's live log —
- * the poll cadence fetches the expanded block's view from
- * /log/<session id> and re-renders its body).
+ * The status page app: renders GET /page's data with lit and polls it on
+ * the 30s cadence, consuming the finished-review notifications. Every
+ * successful poll swaps the whole composed view for the fresh response
+ * (DV-632): the header's refreshed stamp takes the response's
+ * renderedAt, the rows re-render from its JSON, and the open session-log
+ * blocks re-stamp the same way — the /page feed carries each live
+ * session's log, so no fragment fetches or partial mutations ride along.
  *
- * The class is the testable unit: the environment's fetch seams and
+ * The class is the testable unit: the environment's fetch seam and
  * notification sink are injected, so the suite drives poll() against
  * fakes and the browser runs the same modules bundled.
  */
 
 import { render } from "lit";
 import { POLL_MS, type FinishNotifier } from "../notifier.js";
-import type { TranscriptView } from "../run-data.js";
 import type { PageData } from "../page-feed.js";
 import { hydratePage, notifyControl, pageTemplate } from "./page.js";
-import { logBody } from "./session-log.js";
 
 /** What the app reaches the world through; injected, never imported. */
 export interface PageEnvironment {
   fetchPage(): Promise<PageData>;
-  /** Null answers not found — a settled or swept session's block keeps its last state. */
-  fetchLog(sessionId: string): Promise<TranscriptView | null>;
   notifier: FinishNotifier;
 }
 
 export class StatusPageApp {
   private timer: ReturnType<typeof setInterval> | undefined;
-  /** The page renders once at boot; polls never re-render it. */
-  private rendered = false;
 
   /**
-   * Each open log block's refresh epoch: two fetches can overlap (no
-   * browser fetch timeout), and the older response must never land
-   * after the newer one.
+   * The page's render epoch. Two polls can overlap (no browser fetch
+   * timeout): the older response must never render over the newer one,
+   * so each poll answers only while its epoch is the current one.
    */
-  private readonly epochs = new WeakMap<Element, number>();
+  private epoch = 0;
 
   constructor(
     private readonly container: HTMLElement,
@@ -76,8 +72,10 @@ export class StatusPageApp {
     }
   }
 
-  /** One poll: notifications and the open logs' refresh; never a re-render. */
+  /** One poll: fetch, swap the composed view, consume the finish windows. */
   async poll(): Promise<void> {
+    const epoch = this.epoch + 1;
+    this.epoch = epoch;
     let page: PageData;
     try {
       page = await this.env.fetchPage();
@@ -85,15 +83,42 @@ export class StatusPageApp {
       // A failed poll leaves the page as it is; the next one retries.
       return;
     }
-    if (!this.rendered) {
+    // The swap only when this poll's answer is the current one.
+    if (this.epoch === epoch) {
       this.render(page);
-      this.rendered = true;
     }
+    // The windows consume whatever the epoch decided: a stale answer
+    // that lost the race still consumed — the seen-state's own dedupe
+    // makes any overlap harmless, and skipping a window is a lost
+    // notification.
     this.env.notifier.consume(page.runs);
-    await this.refreshOpenLogs();
   }
 
+  /**
+   * The swap: the shell template re-rendered over the container, then
+   * the hydrate filling the open log blocks' bodies and the footer
+   * control from the same response. The tables' rows render keyed by
+   * identity (lit's repeat, on each row's own key — the sessions' event
+   * id, the runs' settled identity), so a block's `open` attribute and
+   * its pin box's checked state — natural DOM state no template binds —
+   * ride the row they belong to and survive every swap. A block the
+   * swap removed (its session settled, its run aged out of the window)
+   * takes its state with it; the row that takes its position renders
+   * with none of it.
+   */
   render(page: PageData): void {
+    // The reading lines: a swap re-renders each open block's log body,
+    // so the old box's scrollTop is captured by session before the
+    // render replaces it. (The block's summary and pin control are
+    // outside the body and survive the swap as lit-patched DOM.)
+    const readingLines = new Map<string, number>();
+    for (const block of this.openBlocks()) {
+      const sessionId = block.getAttribute("data-log-session");
+      const box = block.querySelector<HTMLElement>(".transcript-body");
+      if (sessionId !== null && box !== null) {
+        readingLines.set(sessionId, box.scrollTop);
+      }
+    }
     render(pageTemplate(page), this.container);
     hydratePage(
       page,
@@ -101,13 +126,47 @@ export class StatusPageApp {
       this.env.notifier.state,
       () => void this.enableNotifications(),
     );
+    // Both scroll modes are the swap's job: pinned, the fresh box rides
+    // the tail; unpinned, the captured reading line carries over. A cap
+    // cut removes whole turns at the old end above the reader, and the
+    // carried scrollTop then reads a shifted line — the best-effort
+    // cost of the simple anchor, accepted rather than reconstructing
+    // per-turn offsets the view does not carry. A block the swap
+    // removed (its session settled) restores nothing.
+    for (const block of this.openBlocks()) {
+      const sessionId = block.getAttribute("data-log-session");
+      if (sessionId === null) {
+        continue;
+      }
+      const fresh = block.querySelector<HTMLElement>(".transcript-body");
+      if (fresh === null) {
+        continue;
+      }
+      const pin = block.querySelector<HTMLInputElement>(".log-pin-box");
+      if (pin !== null && pin.checked) {
+        fresh.scrollTop = fresh.scrollHeight;
+      } else {
+        const top = readingLines.get(sessionId);
+        if (top !== undefined) {
+          fresh.scrollTop = top;
+        }
+      }
+    }
+  }
+
+  /** The container's open, keyed log blocks, in document order. */
+  private openBlocks(): Array<HTMLDetailsElement> {
+    return Array.from(
+      this.container.querySelectorAll<HTMLDetailsElement>(
+        "details[data-log-session]",
+      ),
+    ).filter((block) => block.open);
   }
 
   /**
    * The footer control's request: the user gesture the prompt needs.
-   * The page itself never re-renders — the control's own span is the
-   * render()'s container, so its content is replaced in place, the way
-   * the old page's script re-rendered it.
+   * The control's own span is the render()'s container, so its content
+   * is replaced in place, the way the old page's script re-rendered it.
    */
   private async enableNotifications(): Promise<void> {
     await this.env.notifier.enable();
@@ -121,85 +180,6 @@ export class StatusPageApp {
         ),
         control,
       );
-    }
-  }
-
-  /**
-   * The live session log's refresh (PRJ-547): while a running row's log
-   * block stands open, each poll also fetches its view from
-   * /log/<session id> and re-renders the block's body in place.
-   * Collapsed blocks stay as rendered; a settled or swept session's
-   * not-found answer leaves the block as it is. The per-block epoch
-   * drops a stale answer.
-   */
-  private async refreshOpenLogs(): Promise<void> {
-    const blocks = this.container.querySelectorAll<HTMLDetailsElement>(
-      "details[data-log-session]",
-    );
-    await Promise.all(
-      Array.from(blocks, async (block) => {
-        if (block.open !== true) {
-          return;
-        }
-        const sessionId = block.getAttribute("data-log-session");
-        if (sessionId === null) {
-          return;
-        }
-        const epoch = (this.epochs.get(block) ?? 0) + 1;
-        this.epochs.set(block, epoch);
-        let view: TranscriptView | null;
-        try {
-          view = await this.env.fetchLog(sessionId);
-        } catch {
-          // A failed refresh leaves the block as it is.
-          return;
-        }
-        if (view === null || this.epochs.get(block) !== epoch) {
-          return;
-        }
-        this.swapLogBody(block, view);
-      }),
-    );
-  }
-
-  /**
-   * The block's `.log-body` is the swap point — the summary and the pin
-   * control outside it are never recreated, so the pin's checked state
-   * survives every swap as natural DOM state. The body div carries no
-   * content the shell template laid down, so this `render()` is the
-   * content's only owner and replaces in place; a body anything else
-   * had rendered into would make this call append a second copy, the
-   * duplicated box of PRJ-568.
-   *
-   * Both scroll modes are the swap's job: a fresh log box starts at
-   * scrollTop 0, so a swap that did not set it would snap every reader
-   * to the top. Pinned, the new box rides the tail (scrollTop =
-   * scrollHeight); unpinned, the old box's scrollTop carries over — the
-   * reading line keeps its place for the common case of content
-   * appended below. A cap cut removes whole turns at the old end above
-   * the reader, and the carried scrollTop then reads a shifted line —
-   * the best-effort cost of the simple anchor, accepted rather than
-   * reconstructing per-turn offsets the view does not carry. A view
-   * with no log box (the gone or unreadable state) swaps in and
-   * scrolls nothing.
-   */
-  private swapLogBody(block: Element, view: TranscriptView): void {
-    const body = block.querySelector<HTMLElement>(".log-body");
-    if (body === null) {
-      return;
-    }
-    const box = body.querySelector<HTMLElement>(".transcript-body");
-    const top = box?.scrollTop ?? 0;
-    render(logBody(view), body);
-    const fresh = body.querySelector<HTMLElement>(".transcript-body");
-    if (fresh === null) {
-      return;
-    }
-    const pin = block.querySelector<HTMLInputElement>(".log-pin-box");
-    if (pin !== null && pin.checked) {
-      fresh.scrollTop = fresh.scrollHeight;
-    } else {
-      fresh.scrollTop = top;
     }
   }
 }

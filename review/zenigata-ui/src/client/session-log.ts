@@ -8,13 +8,14 @@
  * row; dense text never wraps inside a column again. The live block's
  * `.log-body` div is the app's refresh point, and it is left empty by
  * this template on purpose: the app is the body's only renderer,
- * filling it at boot and on every refresh with `render(logBody(…))`.
- * A body another render had touched — lit-managed child parts, or
- * content a global `render()` never laid claim to — would make that
- * global render append instead of replace, which is how the box came
+ * filling it on every poll swap with `render(logBody(…))`. A body
+ * another render had touched — lit-managed child parts, or content a
+ * global `render()` never laid claim to — would make that global
+ * render append instead of replace, which is how the box came
  * to duplicate itself. The summary and the pin control outside the
- * body are never recreated, so the pin's checked state survives every
- * swap as natural DOM state.
+ * body are DOM state no template binds, and the keyed row rendering
+ * keeps the element with its own session — so their open and checked
+ * state survives every swap.
  */
 
 import { html, nothing, type TemplateResult } from "lit";
@@ -58,9 +59,13 @@ export const transcriptStateNote = (view: TranscriptView): Renderable => {
 };
 
 /**
- * The live log's block: keyed to the session so the app can refresh it
- * in place while it stands open, with the pin control riding it. Rows
- * with nothing to expand answer null and render no second row.
+ * The live log's block: keyed to the session so the swap's keyed rows
+ * keep it with its own session, with the pin control riding it. The
+ * block holds through a transient `unavailable` read too (DV-632's
+ * review): one failed read never evicts the reader's place — the block
+ * renders on and carries a legible holding line until a read answers
+ * again. Rows with nothing to expand answer null and render no second
+ * row.
  */
 export const liveLogUnder = (
   session: SessionLiveView,
@@ -69,7 +74,7 @@ export const liveLogUnder = (
     return null;
   }
   const log = session.log;
-  if (log.state !== "found" || log.text === "") {
+  if (log.state === "swept" || (log.state === "found" && log.text === "")) {
     return null;
   }
   return html`<details

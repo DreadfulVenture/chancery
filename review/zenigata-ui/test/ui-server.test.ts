@@ -1,8 +1,9 @@
 /**
  * The UI server's surface: the built page's shell and assets, and the
- * bot's read surface proxied server-side — /page, /log/<session id>,
- * /status ride through untouched, the browser stays same-origin, and an
- * unreachable intake answers 502.
+ * bot's read surface proxied server-side — /page and /status ride
+ * through untouched, the browser stays same-origin, and an unreachable
+ * intake answers 502. No per-session /log proxy exists: the poll swaps
+ * the whole view from /page's own response.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -136,13 +137,10 @@ describe("the intake proxy", () => {
     return (fake.address() as AddressInfo).port;
   };
 
-  it("/page, /log/<session id>, and /status ride through untouched", async () => {
+  it("/page and /status ride through untouched, and the /log proxy is gone", async () => {
     const intakePort = await fakeIntake((url) => {
       if (url === "/page") {
         return { status: 200, body: '{"renderedAt":"now"}' };
-      }
-      if (url === "/log/sess%20one") {
-        return { status: 200, body: '{"state":"found","text":"turns"}' };
       }
       if (url === "/status") {
         return { status: 200, body: '{"uptime":{}}' };
@@ -159,13 +157,12 @@ describe("the intake proxy", () => {
     expect(await (await fetch(`${base}/page`)).text()).toBe(
       '{"renderedAt":"now"}',
     );
-    const log = await fetch(`${base}/log/sess%20one`);
-    expect(await log.text()).toBe('{"state":"found","text":"turns"}');
     expect(await (await fetch(`${base}/status`)).text()).toBe('{"uptime":{}}');
-    // The bot's own 404 rides through with its status: a settled or
-    // swept session's not-found answer keeps the UI's block semantics.
-    const missing = await fetch(`${base}/log/gone`);
-    expect(missing.status).toBe(404);
+    // The per-session log proxy is retired with the client path that
+    // consumed it: the route answers the UI server's own not-found.
+    const log = await fetch(`${base}/log/sess%20one`);
+    expect(log.status).toBe(404);
+    expect(await log.text()).toBe("not found");
     await server.close();
   });
 

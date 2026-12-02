@@ -146,10 +146,11 @@ export class SurfaceRoute {
 
   /**
    * The live session log's transcript view, keyed to the sessions the
-   * live ledger holds right now (PRJ-547's refresh surface, as JSON —
-   * the UI renders it with lit): a settled or swept session answers not
-   * found, and the UI keeps the block it rendered. The read rides the
-   * same bounded, aborting read the page rows use.
+   * live ledger holds right now: a settled or swept session answers not
+   * found. A machine read beside /page — the UI's poll swaps its whole
+   * view from /page's own response, so no client polls this
+   * per-session. The read rides the same bounded, aborting read the
+   * page rows use.
    */
   log = async (c: Context, sessionId: string): Promise<Response> => {
     const row = this.inputs.live

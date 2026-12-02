@@ -22,7 +22,7 @@ const droppedTable = (page: PageData, now: number): TemplateResult => {
     },
     { label: "accepted", cell: (start) => stamped(start.acceptedAt, now) },
   ];
-  return table(columns, page.droppedStarts.starts);
+  return table(columns, page.droppedStarts.starts, (start) => start.eventId);
 };
 
 export const droppedPanel = (page: PageData): TemplateResult => html`

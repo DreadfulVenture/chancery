@@ -5,7 +5,6 @@
  */
 
 import { FinishNotifier, localStorageSeenStore } from "../notifier.js";
-import type { TranscriptView } from "../run-data.js";
 import type { PageData } from "../page-feed.js";
 import { BrowserNotificationSink } from "./notification-sink.js";
 import { StatusPageApp } from "./app.js";
@@ -27,13 +26,6 @@ const boot = (): void => {
         throw new Error(`the page feed answered ${response.status}`);
       }
       return (await response.json()) as PageData;
-    },
-    fetchLog: async (sessionId) => {
-      const response = await fetch(`/log/${encodeURIComponent(sessionId)}`);
-      if (!response.ok) {
-        return null;
-      }
-      return (await response.json()) as TranscriptView;
     },
     notifier,
   });

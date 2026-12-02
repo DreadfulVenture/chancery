@@ -1,10 +1,12 @@
 /**
  * The UI server: the zenigata-ui app's own process. It serves the built
  * page (shell, styles, bundle, favicon) and proxies the bot's read
- * surface — GET /page, /log/<session id>, /status — server-side, so the
- * browser stays same-origin and the bot's intake can keep binding
- * loopback only. The bot's HTTP surface is the contract; the UI adds
- * nothing to it and consumes it as a client.
+ * surface — GET /page, /status — server-side, so the browser stays
+ * same-origin and the bot's intake can keep binding loopback only. The
+ * bot's HTTP surface is the contract; the UI adds nothing to it and
+ * consumes it as a client. The poll swaps the whole view from /page's
+ * own response, so no per-session /log proxy exists — one fetch, one
+ * render.
  */
 
 import { createAdaptorServer, type HttpBindings } from "@hono/node-server";
@@ -119,9 +121,6 @@ export class UiServer {
     // The bot's read surface, proxied server-side: the browser stays
     // same-origin and the intake keeps its loopback binding.
     app.get("/page", (c) => this.proxy(c, "/page"));
-    app.get("/log/:sessionId", (c) =>
-      this.proxy(c, `/log/${encodeURIComponent(c.req.param("sessionId"))}`),
-    );
     app.get("/status", (c) => this.proxy(c, "/status"));
 
     // The built client: the bundle, the stylesheet, and the favicon.

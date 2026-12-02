@@ -1,9 +1,9 @@
 /**
- * The status page app's behavior: the poll loop, the notification
- * consumption, and the live log's in-place refresh (PRJ-547) — the
- * 30s fragment cadence, the stale-drop epoch, and the pin's two scroll
- * modes — driven against fakes, the same modules the browser bundle
- * carries.
+ * The status page app's behavior: the poll loop, the full composed-view
+ * swap every poll carries (DV-632), the surviving DOM state the swap
+ * patches around (open, pin, scroll), and the page-level epoch that
+ * drops a late older response — driven against fakes, the same modules
+ * the browser bundle carries.
  */
 
 import { describe, expect, it, vi } from "vitest";
@@ -14,7 +14,7 @@ import {
   type NotificationSink,
   type SeenStore,
 } from "../src/notifier.js";
-import type { PageData, TranscriptView } from "../src/page-feed.js";
+import type { PageData } from "../src/page-feed.js";
 
 const page = (over: Partial<PageData> = {}): PageData => ({
   renderedAt: "2026-11-16T11:00:00.000Z",
@@ -93,12 +93,15 @@ const app = (
       fetchPage: vi
         .fn<PageEnvironment["fetchPage"]>()
         .mockResolvedValue(page()),
-      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
       notifier: new FinishNotifier(noopStore(), silentSink()),
       ...env,
     },
     pollMs,
   );
+
+/** The header's refreshed stamp, as the shell rendered it. */
+const refreshedStamp = (container: HTMLElement): string | undefined =>
+  container.querySelector("header > p.muted")?.textContent;
 
 describe("the poll loop", () => {
   it("one poll renders the page and consumes the notifications", async () => {
@@ -129,7 +132,6 @@ describe("the poll loop", () => {
           ],
         }),
       ),
-      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
       notifier,
     };
     const a = app(container, env);
@@ -152,7 +154,6 @@ describe("the poll loop", () => {
           ? Promise.reject(new Error("the intake is unreachable"))
           : Promise.resolve(page()),
       ),
-      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
       notifier: new FinishNotifier(noopStore(), silentSink()),
     };
     const a = app(container, env);
@@ -163,7 +164,24 @@ describe("the poll loop", () => {
     expect(container.textContent).toContain("Nothing running right now.");
   });
 
-  it("the polls never re-render the page: open and pinned state survive them", async () => {
+  it("every poll swaps the whole composed view: the header stamp takes each response's renderedAt", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const a = app(container, {
+      fetchPage: vi
+        .fn<PageEnvironment["fetchPage"]>()
+        .mockResolvedValueOnce(page({ renderedAt: "2026-11-16T11:00:00.000Z" }))
+        .mockResolvedValueOnce(
+          page({ renderedAt: "2026-11-16T11:00:30.000Z" }),
+        ),
+    });
+    await a.poll();
+    expect(refreshedStamp(container)).toContain("2026-11-16T11:00:00.000Z");
+    await a.poll();
+    expect(refreshedStamp(container)).toContain("2026-11-16T11:00:30.000Z");
+  });
+
+  it("open and pinned state survive the swap: the same block stands", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const a = app(container, {
@@ -177,7 +195,8 @@ describe("the poll loop", () => {
     const box = container.querySelector<HTMLInputElement>(".log-pin-box")!;
     box.checked = false;
     await a.poll();
-    // The same element stands: open state and pin state are DOM state.
+    // lit patches the reused element: open state and pin state are DOM
+    // state no template binds.
     expect(container.querySelector("details[data-log-session]")).toBe(block);
     expect(block.open).toBe(true);
     expect(
@@ -185,7 +204,7 @@ describe("the poll loop", () => {
     ).toBe(false);
   });
 
-  it("the boot render fills each open log block's body and the footer control once", async () => {
+  it("the swap fills each open log block's body and the footer control — replaced, never a second copy", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const a = app(container, {
@@ -194,8 +213,10 @@ describe("the poll loop", () => {
         .mockResolvedValue(page({ sessions: [liveSession()] })),
     });
     await a.poll();
-    // The keyed block's body is the app's render() product — laid down
-    // by the boot hydrate, one copy, before any refresh ran.
+    await a.poll();
+    await a.poll();
+    // One log box for the row, however many swaps ran — the duplicated
+    // box was the bug this suite still pins (PRJ-568).
     expect(
       container.querySelectorAll("details[data-log-session] .log-body"),
     ).toHaveLength(1);
@@ -244,9 +265,15 @@ describe("the poll loop", () => {
   });
 });
 
-describe("the live log's refresh (PRJ-547)", () => {
+describe("the swap's per-block behavior (PRJ-547's blocks ride the full swap)", () => {
   /** Boot the app with a live row, open its block, and return the handles. */
-  const bootedWithOpenBlock = async (env: Partial<PageEnvironment> = {}) => {
+  const bootedWithOpenBlock = async (
+    env: Partial<PageEnvironment> = {},
+  ): Promise<{
+    container: HTMLElement;
+    app: StatusPageApp;
+    block: HTMLDetailsElement;
+  }> => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const a = app(container, {
@@ -261,82 +288,62 @@ describe("the live log's refresh (PRJ-547)", () => {
     return { container, app: a, block };
   };
 
-  it("an open block fetches its view on the poll cadence and swaps the body in place", async () => {
-    const { container, block } = await bootedWithOpenBlock();
-    const env = {
-      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
-        state: "found",
-        text: "old turns\n\nnew turn",
-        truncated: false,
-      }),
-    };
-    // Rebuild with the fetching env: the boot poll already rendered.
-    const b = app(container, {
+  it("a collapsed block's body still re-stamps from the swap", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const a = app(container, {
       fetchPage: vi
         .fn<PageEnvironment["fetchPage"]>()
-        .mockResolvedValue(page({ sessions: [liveSession()] })),
-      fetchLog: env.fetchLog,
+        .mockResolvedValueOnce(page({ sessions: [liveSession()] }))
+        .mockResolvedValue(
+          page({
+            sessions: [
+              liveSession({
+                log: {
+                  state: "found",
+                  text: "fresh turn",
+                  truncated: false,
+                  latest: "fresh turn",
+                },
+              }),
+            ],
+          }),
+        ),
     });
-    await b.poll();
-    expect(env.fetchLog).toHaveBeenCalledWith("sess-live");
-    const body = block.querySelector(".log-body")!;
-    // The block's own shell survives the swap: summary and pin stay.
-    expect(body.parentElement!.querySelector(".log-pin-box")).toBeTruthy();
-    expect(body.textContent).toContain("new turn");
-  });
-
-  it("a not-found answer (settled or swept session) keeps the block as it is", async () => {
-    const { container, block } = await bootedWithOpenBlock();
-    const b = app(container, {
-      fetchPage: vi
-        .fn<PageEnvironment["fetchPage"]>()
-        .mockResolvedValue(page({ sessions: [liveSession()] })),
-      fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue(null),
-    });
-    await b.poll();
+    await a.poll();
+    const block = container.querySelector("details[data-log-session]")!;
+    // Actually collapsed: the reader never opened it.
+    expect(block.open).toBe(false);
+    // No /log fetch rides the swap: the body takes the page feed's own
+    // live row, collapsed or not.
+    await a.poll();
+    expect(block.open).toBe(false);
     expect(block.querySelector(".log-body")?.textContent).toContain(
-      "old turns",
+      "fresh turn",
     );
   });
 
-  it("a stale fetch's answer never lands: the per-block epoch drops it", async () => {
-    const { container } = await bootedWithOpenBlock();
-    let lateResolve: ((view: TranscriptView | null) => void) | undefined;
-    const lateAnswer = new Promise<TranscriptView | null>((resolve) => {
-      lateResolve = resolve;
-    });
-    const fetchLog = vi
-      .fn<(sessionId: string) => Promise<TranscriptView | null>>()
-      .mockImplementationOnce(() => lateAnswer)
-      .mockImplementationOnce(() =>
-        Promise.resolve({
-          state: "found",
-          text: "fresh text",
-          truncated: false,
-        }),
-      );
-    const b = app(container, {
+  it("a settled session's row and block leave the wall on the swap", async () => {
+    const {
+      container,
+      app: a,
+      block,
+    } = await bootedWithOpenBlock({
       fetchPage: vi
         .fn<PageEnvironment["fetchPage"]>()
-        .mockResolvedValue(page({ sessions: [liveSession()] })),
-      fetchLog,
+        .mockResolvedValueOnce(page({ sessions: [liveSession()] }))
+        .mockResolvedValue(page({ sessions: [] })),
     });
-    // Two overlapping polls: the first fetch hangs; the second answers
-    // and swaps; the late first answer must never land.
-    const first = b.poll();
-    await b.poll();
-    lateResolve?.({ state: "found", text: "stale text", truncated: false });
-    await first;
-    expect(container.querySelector(".log-body")?.textContent).toContain(
-      "fresh text",
-    );
-    expect(container.querySelector(".log-body")?.textContent).not.toContain(
-      "stale text",
-    );
+    await a.poll();
+    expect(
+      container.querySelectorAll("details[data-log-session]"),
+    ).toHaveLength(0);
+    expect(block.isConnected).toBe(false);
+    expect(container.textContent).toContain("Nothing running right now.");
   });
 
   /**
-   * The swap renders a fresh log box every refresh, so a per-instance
+   * The swap renders a fresh log box every poll, so a per-instance
    * stub would die with the element it was written on. The scroll
    * surface is stubbed at Element.prototype instead: reads answer the
    * fixed scrollHeight, and every write is captured with the element it
@@ -376,20 +383,10 @@ describe("the live log's refresh (PRJ-547)", () => {
   };
 
   it("pinned, every swap's fresh box rides the tail; unpinned, the reading line carries over", async () => {
-    const { container, block } = await bootedWithOpenBlock();
+    const { app: a, block } = await bootedWithOpenBlock();
     const { writes, restore } = captureScrollWrites();
     try {
-      const b = app(container, {
-        fetchPage: vi
-          .fn<PageEnvironment["fetchPage"]>()
-          .mockResolvedValue(page({ sessions: [liveSession()] })),
-        fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
-          state: "found",
-          text: "old turns\n\nnewer turn",
-          truncated: false,
-        }),
-      });
-      await b.poll();
+      await a.poll();
       // Pinned (the rendered default): the fresh box's scrollTop jumped
       // to its scrollHeight, on the box that is actually in the block.
       expect(writes).toEqual([
@@ -400,7 +397,7 @@ describe("the live log's refresh (PRJ-547)", () => {
       const box = block.querySelector<HTMLInputElement>(".log-pin-box")!;
       box.checked = false;
       writes.length = 0;
-      await b.poll();
+      await a.poll();
       expect(writes).toEqual([
         { element: block.querySelector(".transcript-body")!, value: 0 },
       ]);
@@ -410,28 +407,15 @@ describe("the live log's refresh (PRJ-547)", () => {
   });
 
   it("the pin holds through consecutive swaps, and the block never grows a second copy", async () => {
-    const { container, block } = await bootedWithOpenBlock();
+    const { app: a, block } = await bootedWithOpenBlock();
     const { restore } = captureScrollWrites();
     try {
-      const b = app(container, {
-        fetchPage: vi
-          .fn<PageEnvironment["fetchPage"]>()
-          .mockResolvedValue(page({ sessions: [liveSession()] })),
-        fetchLog: vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
-          state: "found",
-          text: "turn one",
-          truncated: false,
-        }),
-      });
-      await b.poll();
-      await b.poll();
-      await b.poll();
-      // One log box for the row, however many refreshes ran — the
-      // duplicated box was the bug this suite now pins (PRJ-568).
+      await a.poll();
+      await a.poll();
+      await a.poll();
       expect(block.querySelectorAll(".transcript-body")).toHaveLength(1);
       expect(block.querySelectorAll(".log-body")).toHaveLength(1);
-      expect(block.textContent).toContain("turn one");
-      expect(block.textContent).not.toContain("old turns");
+      expect(block.textContent).toContain("old turns");
     } finally {
       restore();
     }
@@ -449,22 +433,73 @@ describe("the live log's refresh (PRJ-547)", () => {
     box.dispatchEvent(new Event("change", { bubbles: true }));
     expect(pre.scrollTop).toBe(4242);
   });
+});
 
-  it("a collapsed block stays as rendered", async () => {
+describe("the page-level epoch", () => {
+  it("a late older response never renders over the fresher one", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
-    const fetchLog = vi.fn<PageEnvironment["fetchLog"]>().mockResolvedValue({
-      state: "found",
-      text: "fresh",
-      truncated: false,
+    let releaseStale: ((value: PageData) => void) | undefined;
+    const staleAnswer = new Promise<PageData>((resolve) => {
+      releaseStale = resolve;
     });
-    const a = app(container, {
-      fetchPage: vi
-        .fn<PageEnvironment["fetchPage"]>()
-        .mockResolvedValue(page({ sessions: [liveSession()] })),
-      fetchLog,
-    });
+    const fetchPage = vi
+      .fn<PageEnvironment["fetchPage"]>()
+      .mockImplementationOnce(() => staleAnswer)
+      .mockResolvedValue(page({ renderedAt: "2026-11-16T11:01:00.000Z" }));
+    const a = app(container, { fetchPage });
+    // Two overlapping polls: the first hangs; the second answers and
+    // swaps; the late first answer must never land.
+    const first = a.poll();
     await a.poll();
-    expect(fetchLog).not.toHaveBeenCalled();
+    expect(refreshedStamp(container)).toContain("2026-11-16T11:01:00.000Z");
+    releaseStale?.(page({ renderedAt: "2026-11-16T11:00:00.000Z" }));
+    await first;
+    expect(refreshedStamp(container)).toContain("2026-11-16T11:01:00.000Z");
+    expect(refreshedStamp(container)).not.toContain("2026-11-16T11:00:00.000Z");
+  });
+
+  it("the guard drops only the stale render: its finish windows still consume", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const delivered: FinishNotice[] = [];
+    const sink: NotificationSink = {
+      ...silentSink(),
+      deliver: (notice) => {
+        delivered.push(notice);
+        return true;
+      },
+    };
+    let releaseStale: ((value: PageData) => void) | undefined;
+    const staleAnswer = new Promise<PageData>((resolve) => {
+      releaseStale = resolve;
+    });
+    const freshRun = {
+      ts: "2026-11-16T11:00:10.000Z",
+      repo: "acme/widget",
+      pr: 9,
+      outcome: "posted",
+      verdict: "APPROVE",
+      phases: [],
+      wallSeconds: 1,
+    };
+    const fetchPage = vi
+      .fn<PageEnvironment["fetchPage"]>()
+      // Poll 1 hangs, holding the window with the fresh finish.
+      .mockImplementationOnce(() => staleAnswer)
+      // Poll 2 answers newer, carrying nothing new.
+      .mockResolvedValue(page({ renderedAt: "2026-11-16T11:01:00.000Z" }));
+    const a = app(container, {
+      fetchPage,
+      notifier: new FinishNotifier(noopStore(), sink),
+    });
+    const first = a.poll();
+    await a.poll();
+    releaseStale?.(page({ runs: [freshRun] }));
+    await first;
+    // The stale render lost the race, but its window landed: the
+    // seen-state's own dedupe is what makes the overlap safe.
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]?.title).toBe("acme/widget#9");
   });
 });

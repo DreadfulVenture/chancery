@@ -99,8 +99,8 @@ const fetchPageFeed = vi.fn<(input: unknown) => Promise<Response>>(
         headers: { "content-type": "application/json" },
       });
     }
-    // /log/<session id>: this flow opens no log block, and a 404 is the
-    // not-found answer the app already treats as keep-the-block.
+    // No other fetch rides the flow: the poll swaps the page from its
+    // own response (DV-632), and no /log/<session id> fetch exists.
     return new Response(null, { status: 404 });
   },
 );
@@ -172,15 +172,14 @@ describe("the notification flow end to end (PRJ-590)", () => {
     expect(control.textContent).toContain("notifications on");
   });
 
-  it("permission granted, control on, a poll whose window carries a fresh finished run: a Notification constructs with the finish's title and body", async () => {
+  it("permission granted, control on, a poll whose window carries a fresh finished run: a Notification constructs with the finish's title and body, and the page renders the run", async () => {
     await bootThePage();
     await enable();
     servedRuns = [postedRun()];
     await nextPoll();
-    // The poll really consumed the window: the boot render is final
-    // (polls never re-render the page), so the consumed run's mark is
-    // the seen-state in the browser's own localStorage, and a silent
-    // notification cannot pass as an unrun poll.
+    // The poll really consumed the window: the seen-state is the
+    // browser's own localStorage record, and a silent notification
+    // cannot pass as an unrun poll.
     expect(seenIds()).toEqual([
       "acme/widget#7@2026-11-25T12:00:00.000Z@posted",
     ]);
@@ -191,6 +190,21 @@ describe("the notification flow end to end (PRJ-590)", () => {
         tag: "acme/widget#7@2026-11-25T12:00:00.000Z@posted",
       },
     ]);
+    // The swap rendered what the notification consumed: the run's
+    // verdict chip is in the runs table, the header stamp is the
+    // response's renderedAt, and the control still reads on — the
+    // poll's re-render carries the notifier state, never a reset to
+    // the off button.
+    expect(document.querySelector("tbody .chip.ok")?.textContent).toBe(
+      "APPROVE",
+    );
+    expect(document.querySelector("header > p.muted")?.textContent).toContain(
+      "2026-11-25T12:00:30.000Z",
+    );
+    expect(document.querySelector(".notify-control")?.textContent).toContain(
+      "notifications on",
+    );
+    expect(document.querySelector(".notify-control button")).toBeNull();
   });
 
   it("the repeat poll of the same window does not double: the seen-state advanced", async () => {
@@ -205,6 +219,40 @@ describe("the notification flow end to end (PRJ-590)", () => {
     expect(seenIds()).toEqual([
       "acme/widget#7@2026-11-25T12:00:00.000Z@posted",
     ]);
+    // The rendered wall keeps the run's row through the repeats, and
+    // the control keeps its on state — consumption is not deletion.
+    expect(document.querySelectorAll("tbody .chip.ok")).toHaveLength(1);
+    expect(document.querySelector(".notify-control")?.textContent).toContain(
+      "notifications on",
+    );
+  });
+
+  it("a browser reload boots on the advanced seen-state: the same run re-served never re-notifies", async () => {
+    // The seen-state's reason to exist: what a previous session's poll
+    // left in the browser's own localStorage survives a reload. Seed
+    // it, re-boot through the same bootThePage flow a fresh browser
+    // runs, and serve the already-seen run again. The grant is the
+    // browser's persisted one.
+    window.localStorage.setItem(
+      SEEN_KEY,
+      JSON.stringify(["acme/widget#7@2026-11-25T12:00:00.000Z@posted"]),
+    );
+    FakeNotification.permission = "granted";
+    servedRuns = [postedRun()];
+    await bootThePage();
+    // No Notification constructs: the run's id is already seen.
+    expect(constructed).toEqual([]);
+    // The seen-state itself is unchanged by the re-consumption.
+    expect(seenIds()).toEqual([
+      "acme/widget#7@2026-11-25T12:00:00.000Z@posted",
+    ]);
+    // Consumption is not deletion: the wall still renders the run's
+    // row, and the persisted grant renders the control quiet.
+    expect(document.querySelectorAll("tbody .chip.ok")).toHaveLength(1);
+    expect(document.querySelector(".notify-control")?.textContent).toContain(
+      "notifications on",
+    );
+    expect(document.querySelector(".notify-control button")).toBeNull();
   });
 
   it("never-granted permission: the poll delivers nothing and consumes the window unread", async () => {
