@@ -457,6 +457,9 @@ class KbPassTests(unittest.TestCase):
         self.assertIn("KB RELEASE ALARM", out)
         self.assertIn("example", out)
         self.assertIn("3 consecutive", out)
+        # The alarm is an llm-outcome-family line: it self-stamps at
+        # write (DV-252), so the log alone answers "since when".
+        self.assertRegex(out, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z KB RELEASE ALARM")
 
     def test_a_same_second_burst_folds_across_passes(self):
         # The composite cursor (timestamp + row id) makes the chunk cap cut

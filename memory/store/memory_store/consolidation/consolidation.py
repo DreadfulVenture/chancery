@@ -25,6 +25,19 @@ import urllib.request
 
 CLAIM_COLUMNS = ("consolidated_at", "consolidation_claimed_at")
 
+
+def stamped(line: str) -> str:
+    """UTC stamp prefix for the llm-outcome log lines (DV-252). These
+    lines print to bare stdout, and however stdout is captured, the
+    capture adds no timestamps, so each line must carry its own stamp at
+    write: the log alone can then answer time-windowed questions ("how
+    many calls went out today"). Milliseconds keep same-second lines
+    orderable, and the prefix leaves message greps matching unchanged."""
+    now = time.time()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now))
+    return f"{stamp}.{int(now * 1000) % 1000:03d}Z {line}"
+
+
 SLEEP_PROMPT = """Condense these conversation turns from {source} into 2-5 sentences of durable memory.
 
 Rules, most important first:
@@ -217,11 +230,11 @@ def _chat_completion(
         text = choice["message"]["content"].strip()
         return text or None
     except (LLMOutputCapped, LLMPinRefused) as error:
-        print(error, flush=True)
+        print(stamped(str(error)), flush=True)
         raise
     except urllib.error.HTTPError as error:
         error_body = error.read().decode("utf-8", errors="replace")
-        print(f"{label} LLM HTTP {error.code}: {error_body}", flush=True)
+        print(stamped(f"{label} LLM HTTP {error.code}: {error_body}"), flush=True)
         refused = _pin_refusal_field(error.code, error_body)
         if refused:
             raise LLMPinRefused(
@@ -231,7 +244,7 @@ def _chat_completion(
             ) from error
         raise
     except Exception as error:
-        print(f"{label} LLM request failed: {error!r}", flush=True)
+        print(stamped(f"{label} LLM request failed: {error!r}"), flush=True)
         raise
 
 

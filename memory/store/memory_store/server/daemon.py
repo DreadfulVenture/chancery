@@ -48,7 +48,7 @@ from memory_store.capture import (
     resolve_workspace,
 )
 from memory_store.consolidation.client_consolidation import ClientConsolidator
-from memory_store.consolidation.consolidation import pending_backlog
+from memory_store.consolidation.consolidation import pending_backlog, stamped
 from memory_store.curated import render_floor
 from memory_store import kb
 from memory_store.nudge import nudge_score
@@ -1901,9 +1901,9 @@ def main():
             try:
                 kb_result = kb.kb_build_pass(store, emit=tools._emit)
                 if kb_result["built"] or kb_result["released"]:
-                    print(f"kb build pass: {kb_result}", flush=True)
+                    print(stamped(f"kb build pass: {kb_result}"), flush=True)
             except Exception as error:
-                print(f"kb build pass failed: {error!r}", flush=True)
+                print(stamped(f"kb build pass failed: {error!r}"), flush=True)
 
     if sync.enabled:
         threading.Thread(target=sync_timer, daemon=True).start()

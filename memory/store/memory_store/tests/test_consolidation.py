@@ -21,6 +21,7 @@ from memory_store.consolidation.consolidation import (
     consolidate_group,
     next_consolidation_group,
     pending_backlog,
+    stamped,
     summarize_via_llm,
 )
 from memory_store.store import Store
@@ -447,6 +448,28 @@ class RoutePinTests(unittest.TestCase):
         self._urlopen_error(403, b'{"error": "unknown api key"}')
         with self.assertRaises(urllib.error.HTTPError):
             summarize_via_llm(["line"], "src")
+
+    def test_the_failure_line_self_stamps(self):
+        # The llm-outcome lines self-stamp at write (DV-252): the daemon's
+        # log file stamps nothing, so time-windowed questions need the
+        # stamp to ride the line itself.
+        def timeout(*args, **kwargs):
+            raise TimeoutError("the call timed out")
+
+        self._urlopen(timeout)
+        with self._stdout() as captured:
+            with self.assertRaises(TimeoutError):
+                summarize_via_llm(["line"], "src")
+        line = captured.getvalue().splitlines()[0]
+        self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z consolidation LLM")
+        self.assertIn("LLM request failed", line)
+
+    def test_the_stamp_shape(self):
+        # Stamp first, message after: lifetime greps for the message text
+        # keep matching with the prefix in place.
+        line = stamped("kb build failed (proj): TimeoutError()")
+        self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z ")
+        self.assertTrue(line.endswith("kb build failed (proj): TimeoutError()"))
 
 
 if __name__ == "__main__":

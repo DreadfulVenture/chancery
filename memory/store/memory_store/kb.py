@@ -68,7 +68,7 @@ import math
 import os
 import time
 
-from memory_store.consolidation.consolidation import _chat_completion
+from memory_store.consolidation.consolidation import _chat_completion, stamped
 
 KB_PROMPT = """Rewrite this project's knowledge sheet.
 
@@ -236,8 +236,10 @@ def compose_via_llm(
     while doc and len(doc) > max_len and retries < _COMPRESS_RETRIES:
         retries += 1
         print(
-            f"kb compose over-length ({project}): {len(doc)} chars, "
-            f"re-asking cut to {max_len} ({retries}/{_COMPRESS_RETRIES})",
+            stamped(
+                f"kb compose over-length ({project}): {len(doc)} chars, "
+                f"re-asking cut to {max_len} ({retries}/{_COMPRESS_RETRIES})"
+            ),
             flush=True,
         )
         doc = _chat_completion(
@@ -454,7 +456,7 @@ def _stamp_release(
         delay = min(retry_base * 2 ** min(failures - 1, 32), retry_cap, _MAX_RETRY_DELAY)
     if failures >= alarm_at:
         print(
-            f"KB RELEASE ALARM: {project} has released {failures} consecutive builds",
+            stamped(f"KB RELEASE ALARM: {project} has released {failures} consecutive builds"),
             flush=True,
         )
     store._meta_set(f"kb_failures:{project}", str(failures))
@@ -579,7 +581,7 @@ def kb_build_pass(
             try:
                 doc = summarizer(project, prior_doc, lines, batch_evictions)
             except Exception as error:
-                print(f"kb build failed ({project}): {error!r}", flush=True)
+                print(stamped(f"kb build failed ({project}): {error!r}"), flush=True)
                 doc = None
             if not doc or len(doc) > max_len:
                 # Release: over-length counts as failure, never as
@@ -590,7 +592,10 @@ def kb_build_pass(
                 # small batch failed: batches already landed stand, and
                 # the rest of the backlog stays past the cursor.
                 if doc and len(doc) > max_len:
-                    print(f"kb build released ({project}): doc over {max_len} chars", flush=True)
+                    print(
+                        stamped(f"kb build released ({project}): doc over {max_len} chars"),
+                        flush=True,
+                    )
                 with store._lock, store.conn:
                     _stamp_release(store, project, retry_base, retry_cap, reset_every, alarm_at)
                 results["released"] += 1
