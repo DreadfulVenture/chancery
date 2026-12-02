@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import tempfile
 import time
 import unittest
 import os
+import urllib.error
 from unittest import mock
 from pathlib import Path
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
 from memory_store.consolidation.consolidation import (
+    LLMOutputCapped,
+    LLMPinRefused,
     SLEEP_PROMPT,
     consolidate_group,
     next_consolidation_group,
@@ -206,6 +212,22 @@ class ConsolidationTests(unittest.TestCase):
         again = consolidate_group(self.store, "ses_a", ["s1", "s2"], summarizer=always_summarize)
         self.assertIn(again["status"], ("contested", "empty"))
 
+    def test_capped_summarizer_releases_the_group(self):
+        """A cut response is a failed attempt: the group releases and the
+        rows stay retryable, with nothing written as content."""
+
+        def capped(lines, source):
+            raise LLMOutputCapped("cut at the ceiling")
+
+        result = consolidate_group(self.store, "ses_a", ["s1", "s2"], summarizer=capped)
+        self.assertEqual(result["status"], "released")
+        self.assertEqual(result["reason"], "llm-error")
+        rows = self.store.conn.execute(
+            "SELECT consolidated_at, consolidation_claimed_at FROM working_memory WHERE id = 's1'"
+        ).fetchone()
+        self.assertIsNone(rows["consolidated_at"])
+        self.assertIsNone(rows["consolidation_claimed_at"])
+
 
 class SummarizerEnvTests(unittest.TestCase):
     def test_prompt_caps_summary_length(self):
@@ -244,6 +266,187 @@ class SummarizerEnvTests(unittest.TestCase):
         ):
             self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
         self.assertEqual(urlopen.call_args.args[0].get_header("Authorization"), "Bearer test-key")
+
+
+class RoutePinTests(unittest.TestCase):
+    """DV-241's route pins: reasoning behavior and an output ceiling ride
+    every request unless the deployment's empty knob value unsets one; a
+    route that refuses a pin fails the call named, and a response cut at
+    the ceiling is a failed attempt."""
+
+    def setUp(self):
+        self.env = mock.patch.dict(
+            os.environ,
+            {
+                "MEMORY_LLM_BASE_URL": "https://llm.example/v1",
+                "MEMORY_LLM_MODEL": "hindsight",
+            },
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    @staticmethod
+    def _response(payload: bytes):
+        response = mock.MagicMock()
+        response.read.return_value = payload
+        context = mock.MagicMock()
+        context.__enter__.return_value = response
+        return context
+
+    @staticmethod
+    def _http_error(status: int, body: bytes) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(
+            "https://llm.example/v1/chat/completions",
+            status,
+            "Bad Request",
+            {},
+            io.BytesIO(body),
+        )
+
+    def _urlopen_error(self, status: int, body: bytes):
+        """Install a urlopen mock that raises the given HTTPError, the
+        shape a route's refusal arrives in."""
+
+        def refuse(*args, **kwargs):
+            raise self._http_error(status, body)
+
+        return self._urlopen(refuse)
+
+    def _urlopen_ok(self):
+        return self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+
+    def _urlopen(self, effect):
+        patcher = mock.patch("urllib.request.urlopen", side_effect=effect)
+        urlopen = patcher.start()
+        self.addCleanup(patcher.stop)
+        return urlopen
+
+    @staticmethod
+    def _ok_response(content: str = "summary") -> bytes:
+        choice = {"message": {"content": content}, "finish_reason": "stop"}
+        return json.dumps({"choices": [choice]}).encode()
+
+    @staticmethod
+    def _request_body(urlopen) -> dict:
+        request = urlopen.call_args.args[0]
+        return json.loads(request.data)
+
+    @contextlib.contextmanager
+    def _stdout(self):
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            yield captured
+
+    def test_pins_ride_the_request(self):
+        urlopen = self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+        self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
+        body = self._request_body(urlopen)
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertEqual(body["max_tokens"], 8192)
+        self.assertEqual(body["temperature"], 0.2)
+
+    def test_knobs_override_the_defaults(self):
+        with mock.patch.dict(
+            os.environ,
+            {"MEMORY_LLM_MAX_TOKENS": "4096", "MEMORY_LLM_REASONING_EFFORT": "low"},
+        ):
+            urlopen = self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+            self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
+        body = self._request_body(urlopen)
+        self.assertEqual(body["max_tokens"], 4096)
+        self.assertEqual(body["reasoning_effort"], "low")
+
+    def test_blank_knob_is_the_operators_explicit_unset(self):
+        with mock.patch.dict(os.environ, {"MEMORY_LLM_REASONING_EFFORT": "   "}):
+            urlopen = self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+            self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
+        body = self._request_body(urlopen)
+        self.assertNotIn("reasoning_effort", body)
+        self.assertEqual(body["max_tokens"], 8192)
+
+    def test_blank_ceiling_is_the_operators_explicit_unset(self):
+        with mock.patch.dict(os.environ, {"MEMORY_LLM_MAX_TOKENS": ""}):
+            urlopen = self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+            self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
+        body = self._request_body(urlopen)
+        self.assertNotIn("max_tokens", body)
+        self.assertEqual(body["reasoning_effort"], "none")
+
+    def test_length_cut_without_a_pinned_ceiling_still_fails(self):
+        payload = json.dumps(
+            {"choices": [{"message": {"content": "partial"}, "finish_reason": "length"}]}
+        ).encode()
+
+        def capped(*args, **kwargs):
+            return self._response(payload)
+
+        with mock.patch.dict(os.environ, {"MEMORY_LLM_MAX_TOKENS": ""}):
+            self._urlopen(capped)
+            with self.assertRaises(LLMOutputCapped):
+                summarize_via_llm(["line"], "src")
+
+    def test_malformed_ceiling_falls_back_loudly(self):
+        with self._stdout() as captured:
+            with mock.patch.dict(os.environ, {"MEMORY_LLM_MAX_TOKENS": "vast"}):
+                urlopen = self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+                self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
+        body = self._request_body(urlopen)
+        self.assertEqual(body["max_tokens"], 8192)
+        self.assertIn("MEMORY_LLM_MAX_TOKENS='vast' ignored", captured.getvalue())
+
+    def test_below_floor_ceiling_falls_back(self):
+        with mock.patch.dict(os.environ, {"MEMORY_LLM_MAX_TOKENS": "512"}):
+            urlopen = self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+            self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
+        self.assertEqual(self._request_body(urlopen)["max_tokens"], 8192)
+
+    def test_extra_body_revalues_pins_last(self):
+        with mock.patch.dict(
+            os.environ,
+            {"MEMORY_LLM_EXTRA_BODY": '{"reasoning_effort": "low", "max_tokens": 2048}'},
+        ):
+            urlopen = self._urlopen(lambda *args, **kwargs: self._response(self._ok_response()))
+            self.assertEqual(summarize_via_llm(["line"], "src"), "summary")
+        body = self._request_body(urlopen)
+        self.assertEqual(body["reasoning_effort"], "low")
+        self.assertEqual(body["max_tokens"], 2048)
+
+    def test_length_cut_is_a_failed_attempt(self):
+        payload = json.dumps(
+            {"choices": [{"message": {"content": "partial"}, "finish_reason": "length"}]}
+        ).encode()
+        self._urlopen(lambda *args, **kwargs: self._response(payload))
+        with self.assertRaises(LLMOutputCapped) as raised:
+            summarize_via_llm(["line"], "src")
+        self.assertIn("ceiling", str(raised.exception))
+        self.assertIn("hindsight", str(raised.exception))
+
+    def test_pin_refusal_fails_named_and_never_resends(self):
+        urlopen = self._urlopen_error(400, b'{"error": "unsupported parameter reasoning_effort"}')
+        with self.assertRaises(LLMPinRefused) as raised:
+            summarize_via_llm(["line"], "src")
+        message = str(raised.exception)
+        self.assertIn("reasoning_effort", message)
+        self.assertIn("https://llm.example/v1", message)
+        self.assertIn("hindsight", message)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_max_tokens_refusal_fails_named(self):
+        self._urlopen_error(400, b'{"error": "max_tokens is unsupported by this route"}')
+        with self.assertRaises(LLMPinRefused) as raised:
+            summarize_via_llm(["line"], "src")
+        self.assertIn("max_tokens", str(raised.exception))
+
+    def test_effort_value_complaint_takes_the_ordinary_path(self):
+        self._urlopen_error(400, b'{"error": "reasoning_effort must be one of low, medium, high"}')
+        with self.assertRaises(urllib.error.HTTPError):
+            summarize_via_llm(["line"], "src")
+
+    def test_pinless_4xx_takes_the_ordinary_path(self):
+        self._urlopen_error(403, b'{"error": "unknown api key"}')
+        with self.assertRaises(urllib.error.HTTPError):
+            summarize_via_llm(["line"], "src")
 
 
 if __name__ == "__main__":
