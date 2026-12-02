@@ -28,7 +28,8 @@
         # (the contract and the rules the deployment places at these paths,
         # the floor rendered by the daemon), the director tooling's deny floor with the ticket
         # resolver's read-only allows, and the plugin entries naming the
-        # director and linear-adapter packages' store paths. Keyed by system,
+        # director, linear-adapter, and mail-watcher-plugin packages' store
+        # paths. Keyed by system,
         # because the plugin entries are per-system store paths: a deployment
         # overlays its own system's fragment. Eval fails here if a rule is
         # malformed — at the source, not a consumer's host build.
@@ -121,20 +122,29 @@
                 linear_get_issue."*" = "allow";
                 linear_list_teams."*" = "allow";
               };
-              # The director plugin and its Linear ticket resolver, loaded
-              # from the packages' store paths as configured plugins. A
-              # configured entry must name a directory — the runtime drops a
-              # file target with a warning — and both packages are folder
-              # artifacts the runtime resolves through their package.json.
-              # The entry's path changes with every rebuild; how a deployment
-              # keeps it stable is the deployment's own call. The adapter
-              # reads the workspace's team keys from Linear itself, so the
-              # entry ships no options; a consumer that wants to narrow the
-              # keys (teamKeys) or name another Linear server key (server)
-              # replaces the entry with the object form.
+              # The director plugin, its Linear ticket resolver, and the
+              # mail-watcher's session-side tools, loaded from the packages'
+              # store paths as configured plugins. A configured entry must
+              # name a directory — the runtime drops a file target with a
+              # warning — and all three packages are folder artifacts the
+              # runtime resolves through their package.json. An entry's
+              # path changes with every rebuild; how a deployment keeps it
+              # stable is the deployment's own call. The entries ship no
+              # options. The adapter reads the workspace's team keys from
+              # Linear itself, so a consumer that wants to narrow the keys
+              # (teamKeys) or name another Linear server key (server)
+              # replaces that entry with the object form. The watcher's
+              # tool family stays the registration surface and proxies to
+              # the watcher daemon over its local route: the route defaults
+              # to the daemon's loopback address, a daemon-down route is a
+              # named per-call error (the plugin does not throw at init),
+              # and no forge credential rides the session environment. A
+              # deployment that wants a non-default route overlays the
+              # entry with the object form itself.
               plugins = [
                 "${self.packages.${system}.director}"
                 "${self.packages.${system}.linear-adapter}"
+                "${self.packages.${system}.mail-watcher-plugin}"
               ];
             };
           in
@@ -184,6 +194,7 @@
             };
             forgejo-adapter = pkgs.callPackage ./review/forgejo-adapter/package.nix { };
             mail-watcher = pkgs.callPackage ./watch/mail-watcher/package.nix { };
+            mail-watcher-plugin = pkgs.callPackage ./watch/mail-watcher/plugin-package.nix { };
             director = pkgs.callPackage ./coordinate/director/package.nix { };
             linear-adapter = pkgs.callPackage ./coordinate/linear-adapter/package.nix { };
             plan-reminder = pkgs.callPackage ./writs/plan-reminder/package.nix { };
@@ -397,25 +408,52 @@
                 && touch "$out"
             '';
 
-            # The watcher's entry imports the director package's module across
-            # the deployed layout (the mail-envelope boundary, see the
-            # mail-watcher package); loading the packaged entry keeps a layout
-            # slip a build failure instead of a plugin OpenCode silently
-            # skips.
-            mail-watcher-loads = pkgs.runCommand "mail-watcher-loads-check" { } ''
+            # The watcher's entries import the director package's module
+            # across the deployed layout (the mail-envelope boundary, see
+            # the mail-watcher packages); loading the packaged entries
+            # keeps a layout slip a build failure instead of a plugin
+            # OpenCode silently skips. The plugin half resolves its entry
+            # by package name through the output root's package.json
+            # exports — node's self-reference, the same name+exports gate
+            # the runtime's Host.resolve keys on — so a package.json slip
+            # at the output root fails here, not as an entry the runtime
+            # drops.
+            mail-watcher-plugin-loads = pkgs.runCommand "mail-watcher-plugin-loads-check" { } ''
               ${pkgs.nodejs_24}/bin/node --input-type=module -e "
-                const plugin = (await import('${config.packages.mail-watcher}/lib/mail-watcher/index.ts')).default;
-                if (plugin?.id !== 'forgejo-watcher' || typeof plugin.setup !== 'function') {
-                  console.error('the packaged mail-watcher entry loaded, but exports no plugin with id forgejo-watcher and a setup function');
+                const { createRequire } = await import('node:module');
+                const { readFileSync } = await import('node:fs');
+                const { pathToFileURL } = await import('node:url');
+                const pkg = '${config.packages.mail-watcher-plugin}';
+                const manifest = JSON.parse(readFileSync(pkg + '/package.json', 'utf8'));
+                if (typeof manifest.name !== 'string' || manifest.exports === undefined) {
+                  console.error('the plugin package root carries no name+exports package.json — the runtime would find no entrypoint and drop the entry');
                   process.exit(1);
                 }
-                // The plugin side holds no kernel and no credential; the
-                // daemon's composition must load beside it in the packaged
-                // layout, and the route server's module with it — the
-                // webhook receiver's module beside them both (PRJ-542).
-                await import('${config.packages.mail-watcher}/lib/mail-watcher/daemon/composition.ts');
-                await import('${config.packages.mail-watcher}/lib/mail-watcher/daemon/route.ts');
-                await import('${config.packages.mail-watcher}/lib/mail-watcher/daemon/webhook-receiver.ts');
+                const entry = createRequire(pkg + '/lib/mail-watcher/index.ts').resolve(manifest.name);
+                const plugin = (await import(pathToFileURL(entry).href)).default;
+                if (plugin?.id !== 'forgejo-watcher' || typeof plugin.setup !== 'function') {
+                  console.error('the packaged mail-watcher plugin entry loaded, but exports no plugin with id forgejo-watcher and a setup function');
+                  process.exit(1);
+                }
+              " && touch "$out"
+            '';
+
+            mail-watcher-loads = pkgs.runCommand "mail-watcher-loads-check" { } ''
+              ${pkgs.nodejs_24}/bin/node --input-type=module -e "
+                const { existsSync } = await import('node:fs');
+                const pkg = '${config.packages.mail-watcher}';
+                // The daemon side holds the kernel, the credentials, and
+                // every forge read: its composition must load beside the
+                // route server's module, the webhook receiver's module
+                // with them (PRJ-542), and the bin the systemd unit runs
+                // on the PATH it needs.
+                await import(pkg + '/lib/mail-watcher/daemon/composition.ts');
+                await import(pkg + '/lib/mail-watcher/daemon/route.ts');
+                await import(pkg + '/lib/mail-watcher/daemon/webhook-receiver.ts');
+                if (!existsSync(pkg + '/bin/watcher-daemon')) {
+                  console.error('the daemon package ships no bin/watcher-daemon launcher');
+                  process.exit(1);
+                }
               " && touch "$out"
             '';
 

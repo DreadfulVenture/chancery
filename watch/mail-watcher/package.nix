@@ -1,13 +1,8 @@
-# The mail-watcher: the session-side plugin AND the standalone watcher
-# daemon (PRJ-540). OpenCode hands options only to a plugin its config
-# names, and a configured plugin path must be a directory, so the plugin
-# ships here rather than among the scanned files in memory-store-plugin.
-# A deployment names "${mail-watcher}/lib/mail-watcher" (not lib) in its
-# OpenCode `plugins`, with options.watcher.daemonUrl set; it must not
-# also sit in a scanned plugins directory, or it loads twice.
-#
-# The daemon ships from the same package: the watcher product owns both
-# halves. bin/watcher-daemon wraps the daemon entry
+# The mail-watcher daemon (PRJ-540): the watcher product's standalone
+# daemon half. The session-side plugin half ships from the sibling
+# plugin-package.nix — the artifact a deployment names in its OpenCode
+# `plugins` — so the two halves rebuild independently; the watcher
+# product owns both. bin/watcher-daemon wraps the daemon entry
 # (lib/mail-watcher/bin/watcher-daemon.ts) with the pinned nodejs, so
 # ExecStart needs no PATH; the deployment's secrets file feeds the
 # daemon unit's environment (the source tokens), never the plugin's.
@@ -22,9 +17,9 @@
 # explicit per-file copy list was the failure mode: kernel.ts shipped as
 # a missing import, and the loads check caught it).
 #
-# The mail-envelope boundary: the entry imports mailEnvelope from the
-# director package (coordinate/director's module family) across the
-# deployed layout. One mail-leg definition for the family, never a fork —
+# The mail-envelope boundary: the source adapters import mailEnvelope
+# from the director package (coordinate/director's module family) across
+# the deployed layout. One mail-leg definition for the family, never a fork —
 # the derivation materializes that package's modules verbatim at the
 # relative spot the import resolves to ($out/coordinate/director/),
 # rebuilt from the director package's source on every build, so there is
@@ -83,7 +78,7 @@ in
 runCommand "mail-watcher"
   {
     meta = {
-      description = "mail-watcher: the OpenCode plugin and the standalone watcher daemon (a configured directory plugin and the daemon's bin)";
+      description = "mail-watcher: the standalone watcher daemon (the watcher product's daemon half)";
       platforms = lib.platforms.all;
     };
   }

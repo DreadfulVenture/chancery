@@ -30,11 +30,12 @@
 // delivery, the baseline-on-register, the self-dissolving pr watches —
 // all kernel behavior, moved, not rewritten.
 //
-// The watcher ships as a directory plugin (`packages.mail-watcher`,
-// entry at lib/mail-watcher/index.ts, with the director module
-// materialized from the coordinate/director package at
-// coordinate/director/director.ts beside lib/) that the deployment
-// names in its config's `plugins` as lib/mail-watcher. The deployment's
+// The watcher ships as a directory plugin (the mail-watcher-plugin
+// package, entry at lib/mail-watcher/index.ts under the output root,
+// with the director module materialized from the coordinate/director
+// package at coordinate/director/director.ts beside lib/) that the
+// deployment names in its config's `plugins` suffix-free; the package's
+// own package.json exports resolve the entry. The deployment's
 // options.watcher no longer carries credentials — the route address
 // (daemonUrl) is this side's only knob, and the secrets file feeds the
 // daemon's unit; it must not also sit in a scanned plugins directory,
