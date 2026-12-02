@@ -1,76 +1,33 @@
 // The github watcher suite's CI scenarios: a github-pr watch's head
 // verdict and the github-branch kind, over the loopback fake's
-// workflow-run and combined-status routes.
+// workflow-run, check-run, and combined-status routes.
 
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
   REPO,
-  boot,
   envelope,
-  fakeContext,
   ghRow,
   ghState,
-  githubOptions,
+  incompleteLine,
   mkComment,
   mkPull,
   mkReview,
   mkStatus,
   mkWorkflowRun,
-  optionsWith,
+  passesOver,
   register,
   settle,
-  startForgejoFake,
-  startGithub,
   waitFor,
-  withEnv,
+  withWatcher,
 } from "./github-suite.ts";
 
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
 const RUNS = "/actions/runs";
+const CHECKS = "/check-runs";
 
-// One booted watcher over a fresh fake, for the body to drive.
-async function withWatcher(
-  state: ReturnType<typeof ghState>,
-  body: (fixture: ReturnType<typeof fakeContext>) => Promise<void>,
-  env: Parameters<typeof withEnv>[0] = {},
-) {
-  const gh = await startGithub(state);
-  const forgejo = await startForgejoFake();
-  try {
-    const fixture = fakeContext([
-      { id: "ses-1", metadata: {} },
-      { id: "ses-2", metadata: {} },
-    ]);
-    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
-    await withEnv({ WATCHER_POLL_SECONDS: "0.05", ...env }, async () => {
-      const cleanup = await boot(fixture);
-      try {
-        await body(fixture);
-      } finally {
-        await cleanup?.();
-      }
-    });
-  } finally {
-    await gh.close();
-    await forgejo.close();
-  }
-}
-
-// Waits until the fake has answered `count` more reads on the route, so a
-// "nothing woke" assertion stands on passes that really ran.
-async function passesOver(
-  state: ReturnType<typeof ghState>,
-  route: string,
-  count: number,
-) {
-  const seen = () => state.calls.filter((call) => call.includes(route)).length;
-  const floor = seen();
-  await waitFor(() => seen() >= floor + count);
-}
-
-test("a github-pr watch wakes once on its head's workflow runs passing, no run's free text rides the mail, and no check route is read", async () => {
+test("a github-pr watch wakes once on its head's workflow runs passing, no run's free text rides the mail, and the head's check runs are read", async () => {
   const state = ghState();
   state.pull = mkPull({ head: { sha: SHA_A } });
   state.workflowRuns[SHA_A] = [mkWorkflowRun(1), mkWorkflowRun(2)];
@@ -109,9 +66,10 @@ test("a github-pr watch wakes once on its head's workflow runs passing, no run's
       before,
     );
     assert.ok(
-      !state.calls.some((call) => /check-runs|check-suites/.test(call)),
-      "a fine-grained token cannot read the check routes",
+      state.calls.some((call) => call.includes(`/commits/${SHA_A}${CHECKS}`)),
     );
+    assert.ok(text.includes("check runs 0"), text);
+    assert.ok(!state.calls.some((call) => call.includes("/check-suites")));
   });
 });
 
@@ -744,40 +702,6 @@ test("the incomplete debug line tells a walk that returned fewer rows than the a
   assert.ok(parse.includes("a row the parser could not read"), parse);
   assert.ok(!parse.includes("page walk"), parse);
 });
-
-// Registers a branch watch on the state's head with debug notes on, and
-// returns the first head.ci.incomplete line once no mail has woken.
-async function incompleteLine(
-  state: ReturnType<typeof ghState>,
-): Promise<string> {
-  const logged: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => {
-    logged.push(args.map(String).join(" "));
-  };
-  try {
-    let line = "";
-    await withWatcher(
-      state,
-      async (fixture) => {
-        await register(fixture, "ses-1", {
-          kind: "github-branch",
-          repo: REPO,
-          ref: "main",
-        });
-        await waitFor(() =>
-          logged.some((entry) => entry.includes("head.ci.incomplete")),
-        );
-        line = logged.find((entry) => entry.includes("head.ci.incomplete"))!;
-        assert.equal(fixture.mails.length, 0);
-      },
-      { MEMORY_SPAN_LOG: "debug" },
-    );
-    return line;
-  } finally {
-    console.error = original;
-  }
-}
 
 test("a fork pull request's run awaiting approval holds the verdict beside finished runs, until approval re-runs it", async () => {
   // Public evidence, read 2026-12-01. A run awaiting a maintainer's

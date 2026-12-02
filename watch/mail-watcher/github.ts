@@ -40,40 +40,47 @@
 //   skips the pass and leaves the watch in place. No terminal: the watch
 //   ends at watcher_forget or when its stamped session dies.
 //
-// The CI verdict, on github-pr and github-branch alike, reads the two
-// surfaces a fine-grained personal access token can reach — the GitHub
-// Actions workflow runs on the head sha (Actions: read) and its combined
-// commit status (Commit statuses: read) — and wakes once per head sha,
-// under the `ci@<sha>` marker, when every workflow run has completed and
-// the combined status is no longer pending: success when nothing failed,
-// failure when any workflow run or status did. A head with no workflow
-// run and no status has no CI yet and waits. Check runs that third-party
-// apps post do not count toward the verdict: the check-run and
-// check-suite routes need a GitHub App token with the Checks permission,
-// which no fine-grained token carries. External CI that posts commit
-// statuses still counts. A run concluded action_required is a fork pull
-// request's run waiting for a maintainer's approval, and it holds the
-// verdict until approval re-runs it. A cancelled run stops counting once
-// a later run of the same workflow and event exists, so a run a
-// concurrency group cancelled and then replaced never fails the head;
-// every other run counts, so one workflow's run never hides another's.
-// The failure mail names the failing workflows and status contexts.
-// The run and status reads each page up to one shared cap, and a short
-// read holds the verdict; its head.ci.incomplete note says whether the
-// api's total passed the cap, the walk returned fewer rows than the
-// total, or a row failed to parse. The Forgejo source wakes once per
-// Actions run; a GitHub head commonly carries several workflow runs, so
-// the verdict is the head's instead. A pushed new head is a new sha, so it arms a
-// fresh verdict, and the old head's verdict never wakes once the watch
-// has moved on. The trade: a workflow run created after the head's
-// others all completed is outside the verdict already delivered for
-// that sha. Like the Forgejo source's run
+// The CI verdict, on github-pr and github-branch alike, reads three
+// surfaces on the head sha — the GitHub Actions workflow runs, the check
+// runs, and the combined commit status — and wakes once per head sha,
+// under the `ci@<sha>` marker, when every workflow run and check run has
+// completed and the combined status is no longer pending: success when
+// nothing failed, failure when any run, check, or status did. A head
+// with no workflow run, no third-party check run, and no status has no
+// CI yet and waits. The check runs carry what apps other than Actions
+// report (a review bot, a security scanner); the check-run list also
+// carries every Actions job, and those rows drop out of the judgment
+// because the workflow runs already judge Actions, by workflow rather
+// than by job name, which two workflows can share. GitHub refuses the
+// check-run route to a fine-grained personal access token, and that
+// refusal fails the CI read like any other error: a verdict that
+// silently skipped the checks would report success over a failing one.
+// A workflow run concluded action_required is a fork pull request's run
+// waiting for a maintainer's approval, and it holds the verdict until
+// approval re-runs it. A cancelled run stops counting once a later run
+// of the same workflow and event exists, so a run a concurrency group
+// cancelled and then replaced never fails the head; every other run
+// counts, so one workflow's run never hides another's. A cancelled check
+// run stops counting the same way once a later run of the same app and
+// check name exists. The failure mail names the failing workflows,
+// checks, and status contexts. The three reads each page up to one
+// shared cap, and a short read holds the verdict; its head.ci.incomplete
+// note says whether the api's total passed the cap, the walk returned
+// fewer rows than the total, or a row failed to parse. The Forgejo
+// source wakes once per Actions run; a GitHub head commonly carries
+// several workflow runs and checks, so the verdict is the head's
+// instead. A pushed new head is a new sha, so it arms a fresh verdict,
+// and the old head's verdict never wakes once the watch has moved on.
+// The trade: a workflow run or check run created after the head's others
+// all completed is outside the verdict already delivered for that sha,
+// and a third-party check that never completes holds the verdict for
+// good. Like the Forgejo source's run
 // wakes, the verdict takes no register-time baseline: a watch registered
 // on a head whose CI already finished reports that verdict once. A
 // github-pr watch whose CI read fails loses only that pass's CI wake;
 // its other wakes still go.
 //
-// Both reads ask the watched repo about the head sha, so CI that reports
+// Every read asks the watched repo about the head sha, so CI that reports
 // anywhere else never reaches the verdict. A commit status that external
 // CI posts to a fork's repo is invisible, because a status belongs to the
 // repo it was posted in. So is a check or status posted to the pull
@@ -131,8 +138,8 @@
 // exists — no title, no comment body, no review body rides an event or a
 // mail. The event is pointer data and machine status; the woken session
 // fetches content on demand. The CI verdict names its failing checks by
-// the workflow names and status contexts CI reports, never their
-// output. (Linear's change mail carries the ticket title, but linear rides the legacy leg outside the kernel boundary;
+// the workflow names, check names, and status contexts CI reports, never
+// their output. (Linear's change mail carries the ticket title, but linear rides the legacy leg outside the kernel boundary;
 // an event carrying a title here would be refused at the kernel's
 // boundary — the contract has nowhere to put one.)
 //
@@ -169,6 +176,7 @@ import {
 import {
   ciVerdictOf,
   parseBranchHead,
+  parseCheckRunPage,
   parseCombinedStatus,
   parseCommentRows,
   parseRecord,
@@ -672,6 +680,13 @@ export class GitHubSource extends WatchSource {
         () => this.githubReads.workflowRuns(owner, repo, sha),
       ),
     );
+    const checks = parseCheckRunPage(
+      await this.throughMemo(
+        pass.memo,
+        `github check-runs ${watch.repo}@${sha}`,
+        () => this.githubReads.checkRuns(owner, repo, sha),
+      ),
+    );
     const status = parseCombinedStatus(
       await this.throughMemo(
         pass.memo,
@@ -679,13 +694,17 @@ export class GitHubSource extends WatchSource {
         () => this.githubReads.combinedStatus(owner, repo, sha),
       ),
     );
-    if (!runs || !status) {
+    if (!runs || !checks || !status) {
       this.debug("head.ci.unparsed", { id: watch.id, sha });
       return [];
     }
-    const verdict = ciVerdictOf(runs, status);
+    const verdict = ciVerdictOf(runs, checks, status);
     if (verdict.state === "incomplete") {
-      const reads = { "workflow-runs": runs, statuses: status };
+      const reads = {
+        "workflow-runs": runs,
+        "check-runs": checks,
+        statuses: status,
+      };
       this.noteIncomplete(watch, sha, verdict.surface, reads[verdict.surface]);
       return [];
     }

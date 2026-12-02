@@ -1,8 +1,8 @@
 // The GitHub boundary's parsers: the pull/issue record, the review
 // rows, the comment rows, the branch head, and the head's CI (Actions
-// workflow runs and the combined commit status), zod-shaped at the api's own answers,
-// plus the Link header's last-page read the paging walks use and the CI
-// verdict rule.
+// workflow runs, check runs, and the combined commit status), zod-shaped
+// at the api's own answers, plus the Link header's last-page read the
+// paging walks use and the CI verdict rule.
 
 import { z } from "zod";
 
@@ -80,6 +80,26 @@ const ZWorkflowRunRow = z.looseObject({
 const ZWorkflowRunList = z.looseObject({
   total_count: z.number(),
   workflow_runs: z.array(z.unknown()),
+});
+
+// The check-run list's boundary shape (GET
+// /repos/{owner}/{repo}/commits/{sha}/check-runs): the api's default
+// filter answers the latest run per check name within one suite, so a
+// re-run replaces the run it re-ran. Every Actions job is a check run
+// here too, under the github-actions app.
+const ZCheckRunRow = z.looseObject({
+  id: z.number(),
+  name: z.string().nullish(),
+  status: z.string(),
+  conclusion: z.string().nullish(),
+  html_url: z.string().nullish(),
+  started_at: z.string().nullish(),
+  app: z.looseObject({ slug: z.string().nullish() }).nullish(),
+});
+
+const ZCheckRunList = z.looseObject({
+  total_count: z.number(),
+  check_runs: z.array(z.unknown()),
 });
 
 // The combined commit status's boundary shape (GET
@@ -246,11 +266,12 @@ export type ParsedWorkflowRun = {
   createdAt?: number;
 };
 
-// A workflow name or a status context is any workflow author's string,
-// and it lands on one line of the verdict mail: control characters,
-// newlines, and invisible format characters (bidi overrides, zero-width
-// marks) fold to a space, and the label caps at the register note's 200
-// characters, counted by code point so a surrogate pair is never split.
+// A workflow name, a check-run name, or a status context is any CI
+// author's string, and it lands on one line of the verdict mail:
+// control characters, newlines, and invisible format characters (bidi
+// overrides, zero-width marks) fold to a space, and the label caps at
+// the register note's 200 characters, counted by code point so a
+// surrogate pair is never split.
 const LABEL_CAP = 200;
 
 const labelOf = (raw: string | null | undefined): string | undefined => {
@@ -299,6 +320,53 @@ export const parseWorkflowRunPage = (
   };
 };
 
+type ParsedCheckRun = {
+  id: number;
+  status: string;
+  name?: string;
+  conclusion?: string;
+  url?: string;
+  app?: string;
+  startedAt?: number;
+};
+
+// One check-run page, read the way a workflow-run page is: a row the
+// boundary cannot name is dropped and counts as a short read. Actions
+// rows parse like any other, so the shortfall check sees the api's whole
+// list.
+export const parseCheckRunPage = (
+  raw: unknown,
+): { total: number; served: number; runs: ParsedCheckRun[] } | null => {
+  const list = ZCheckRunList.safeParse(raw);
+  if (!list.success || !Number.isInteger(list.data.total_count)) return null;
+  const runs: ParsedCheckRun[] = [];
+  for (const row of list.data.check_runs) {
+    const parsed = ZCheckRunRow.safeParse(row);
+    if (!parsed.success || !Number.isInteger(parsed.data.id)) continue;
+    const status = parsed.data.status.trim().toLowerCase();
+    if (!status) continue;
+    const name = labelOf(parsed.data.name);
+    const conclusion = parsed.data.conclusion?.trim().toLowerCase();
+    const url = parsed.data.html_url?.trim();
+    const app = parsed.data.app?.slug?.trim();
+    const startedAt = Date.parse(parsed.data.started_at ?? "");
+    runs.push({
+      id: parsed.data.id,
+      status,
+      ...(name ? { name } : {}),
+      ...(conclusion ? { conclusion } : {}),
+      ...(url ? { url } : {}),
+      ...(app ? { app } : {}),
+      ...(Number.isFinite(startedAt) ? { startedAt } : {}),
+    });
+  }
+  return {
+    total: list.data.total_count,
+    served: list.data.check_runs.length,
+    runs,
+  };
+};
+
 export type ParsedStatus = { state: string; context?: string; url?: string };
 
 export type ParsedCombinedStatus = {
@@ -338,17 +406,23 @@ export const parseCombinedStatus = (
   };
 };
 
-// A completed workflow run passes on these conclusions; every other
-// conclusion on a completed run (failure, cancelled, timed_out, stale,
-// startup_failure, or none at all) fails it. action_required never
-// reaches the judgment: it holds the verdict as awaiting approval.
+// A completed workflow run or check run passes on these conclusions;
+// every other conclusion on a completed run (failure, cancelled,
+// timed_out, stale, startup_failure, or none at all) fails it. A
+// workflow run's action_required never reaches the judgment: it holds
+// the verdict as awaiting approval. A check run's action_required fails
+// it, because only a person clears it and holding would wait on nobody.
 const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 const FAILING_STATES = new Set(["failure", "error"]);
-// The mail names at most this many failing workflows and contexts and
-// counts the rest.
+// The mail names at most this many failing workflows, checks, and
+// contexts and counts the rest.
 const FAILING_NAMES_CAP = 10;
 
-export type CiSurface = "workflow-runs" | "statuses";
+// Actions reports each job as a check run under this app; the workflow
+// runs already judge those jobs.
+const ACTIONS_APP = "github-actions";
+
+export type CiSurface = "workflow-runs" | "check-runs" | "statuses";
 
 export type CiVerdict =
   | { state: "none" }
@@ -359,6 +433,7 @@ export type CiVerdict =
       state: "done";
       verdict: "success" | "failure";
       runs: number;
+      checks: number;
       statuses: number;
       failing: string[];
       failingMore: number;
@@ -367,9 +442,11 @@ export type CiVerdict =
 
 const shortSurface = (
   runs: { total: number; runs: ParsedWorkflowRun[] },
+  checks: { total: number; runs: ParsedCheckRun[] },
   status: ParsedCombinedStatus,
 ): CiSurface | null => {
   if (runs.runs.length < runs.total) return "workflow-runs";
+  if (checks.runs.length < checks.total) return "check-runs";
   if (status.statuses.length < status.total) return "statuses";
   return null;
 };
@@ -400,15 +477,45 @@ const judgedRuns = (runs: ParsedWorkflowRun[]): ParsedWorkflowRun[] => {
   );
 };
 
-// The head's CI verdict over both surfaces a fine-grained token can
-// read: the Actions workflow runs on the head, and its combined commit
-// status. Check runs that other apps post are outside it, because no
-// fine-grained permission reaches the check-run routes. No run and no
-// status is no CI yet; any run not completed (queued, in_progress,
+// The third-party check runs, judged the way workflow runs are: a
+// cancelled one drops out when a later run of the same app and check
+// name exists, later by start time with the higher id breaking a tie. A
+// run with no name or no app slug is always judged, since nothing proves
+// another run replaced it.
+const judgedChecks = (runs: ParsedCheckRun[]): ParsedCheckRun[] => {
+  const order = (r: ParsedCheckRun) => [r.startedAt ?? -Infinity, r.id];
+  const keyOf = (r: ParsedCheckRun) => `${r.app}\n${r.name}`;
+  const named = (r: ParsedCheckRun) =>
+    r.app !== undefined && r.name !== undefined;
+  const latest = new Map<string, ParsedCheckRun>();
+  for (const run of runs) {
+    if (!named(run)) continue;
+    const held = latest.get(keyOf(run));
+    const [heldAt, heldId] = held ? order(held) : [-Infinity, -Infinity];
+    const [runAt, runId] = order(run);
+    if (!held || runAt > heldAt || (runAt === heldAt && runId > heldId)) {
+      latest.set(keyOf(run), run);
+    }
+  }
+  return runs.filter(
+    (run) =>
+      !named(run) ||
+      run.conclusion !== "cancelled" ||
+      latest.get(keyOf(run)) === run,
+  );
+};
+
+// The head's CI verdict over three reads: the Actions workflow runs on
+// the head, the check runs that apps other than Actions post on it (a
+// review bot, a security scanner), and its combined commit status. The
+// check-run read also lists every Actions job; those rows count toward
+// the read's completeness and then drop out, so Actions is judged once,
+// by its workflow runs. No run, no third-party check, and no status is
+// no CI yet; any run or check not completed (queued, in_progress,
 // waiting, requested, pending), or a combined status still pending,
-// holds the verdict; a run or status read short of the api's own total
-// cannot prove the head finished and holds it too. Otherwise the head
-// fails when any run or status failed, and passes when none did.
+// holds the verdict; a read short of the api's own total cannot prove
+// the head finished and holds it too. Otherwise the head fails when any
+// run, check, or status failed, and passes when none did.
 //
 // A fork pull request's runs wait for a maintainer as completed runs
 // concluded action_required, with no jobs. Approving re-runs the same
@@ -429,22 +536,42 @@ const judgedRuns = (runs: ParsedWorkflowRun[]): ParsedWorkflowRun[] => {
 // of its workflow.
 export const ciVerdictOf = (
   workflow: { total: number; runs: ParsedWorkflowRun[] },
+  checkList: { total: number; runs: ParsedCheckRun[] },
   status: ParsedCombinedStatus,
 ): CiVerdict => {
-  const short = shortSurface(workflow, status);
+  const short = shortSurface(workflow, checkList, status);
   if (short) return { state: "incomplete", surface: short };
   if (workflow.runs.some((run) => run.conclusion === "action_required")) {
     return { state: "awaiting-approval" };
   }
-  if (workflow.total === 0 && status.total === 0) return { state: "none" };
+  const thirdParty = checkList.runs.filter((run) => run.app !== ACTIONS_APP);
+  if (workflow.total === 0 && thirdParty.length === 0 && status.total === 0) {
+    return { state: "none" };
+  }
   const runs = judgedRuns(workflow.runs);
-  if (runs.some((run) => run.status !== "completed")) {
+  const checks = judgedChecks(thirdParty);
+  if (
+    runs.some((run) => run.status !== "completed") ||
+    checks.some((run) => run.status !== "completed")
+  ) {
     return { state: "pending" };
   }
   if (status.total > 0 && status.state === "pending") {
     return { state: "pending" };
   }
+  return finishedVerdict(runs, checks, status);
+};
+
+// The verdict on a head whose every run, check, and status has finished.
+const finishedVerdict = (
+  runs: ParsedWorkflowRun[],
+  checks: ParsedCheckRun[],
+  status: ParsedCombinedStatus,
+): Extract<CiVerdict, { state: "done" }> => {
   const failingRuns = runs.filter(
+    (run) => !PASSING_CONCLUSIONS.has(run.conclusion ?? ""),
+  );
+  const failingChecks = checks.filter(
     (run) => !PASSING_CONCLUSIONS.has(run.conclusion ?? ""),
   );
   const failingStatuses =
@@ -453,22 +580,28 @@ export const ciVerdictOf = (
       : [];
   const statusFailed = status.total > 0 && FAILING_STATES.has(status.state);
   const failed =
-    failingRuns.length > 0 || failingStatuses.length > 0 || statusFailed;
+    failingRuns.length > 0 ||
+    failingChecks.length > 0 ||
+    failingStatuses.length > 0 ||
+    statusFailed;
   // One workflow on two events fails as two runs of one name; the mail
   // lists the name once.
   const names = [
     ...new Set([
       ...failingRuns.map((run) => run.name ?? `workflow run ${run.id}`),
+      ...failingChecks.map((run) => run.name ?? `check run ${run.id}`),
       ...failingStatuses.map((row) => row.context ?? "a commit status"),
     ]),
   ];
   const url =
     failingRuns.find((run) => run.url)?.url ??
+    failingChecks.find((run) => run.url)?.url ??
     failingStatuses.find((row) => row.url)?.url;
   return {
     state: "done",
     verdict: failed ? "failure" : "success",
     runs: runs.length,
+    checks: checks.length,
     statuses: status.total,
     failing: names.slice(0, FAILING_NAMES_CAP),
     failingMore: Math.max(0, names.length - FAILING_NAMES_CAP),

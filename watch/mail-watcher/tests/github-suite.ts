@@ -10,7 +10,7 @@ import { boot as harnessBoot } from "./watcher-harness.ts";
 // carried, plus the github block (token, optional api base) — and polls
 // the fake GitHub REST server here on 127.0.0.1. The fake serves the
 // pulls/issues/reviews/comments routes, the branch record, and a head
-// sha's workflow runs and combined status the way the live api does: the
+// sha's workflow runs, check runs, and combined status the way the live api does: the
 // review list is ordered ascending and walks Link headers (the source's
 // tail-page read), the comment list honors direction=desc, and the
 // statusText channel carries the redaction tripwire the pagerduty red
@@ -53,9 +53,11 @@ type GhState = {
   comments: Array<Record<string, unknown>>;
   // Branch name to head sha; a name absent here answers 404.
   branches: Record<string, string>;
-  // Per head sha: the workflow runs, and the combined status. A sha
-  // absent from either answers that surface empty (total_count 0).
+  // Per head sha: the workflow runs, the check runs, and the combined
+  // status. A sha absent from one answers that surface empty
+  // (total_count 0).
   workflowRuns: Record<string, Array<Record<string, unknown>>>;
+  checkRuns: Record<string, Array<Record<string, unknown>>>;
   statuses: Record<
     string,
     { state: string; statuses: Array<Record<string, unknown>> }
@@ -64,8 +66,11 @@ type GhState = {
   // rel="last" names this page — the tail the source must walk to.
   reviewsLinkLast?: number;
   outage: boolean;
-  // When true, only the workflow-run and status routes answer 500.
+  // When true, only the CI routes answer 500.
   ciDown: boolean;
+  // When true, the check-run route answers 403 with rate-limit headers
+  // that show quota left, the way GitHub refuses a fine-grained token.
+  checksForbidden: boolean;
   // When set, the CI routes' total_count claims this many rows more than
   // they serve, the way a list that shrank between pages answers.
   ciTotalAhead?: number;
@@ -88,9 +93,11 @@ export function ghState(): GhState {
     comments: [],
     branches: {},
     workflowRuns: {},
+    checkRuns: {},
     statuses: {},
     outage: false,
     ciDown: false,
+    checksForbidden: false,
     echo: "",
     rateLimit: false,
     rateLimitReset: 0,
@@ -146,17 +153,37 @@ export async function startGithub(state: GhState) {
     const commit = /^\/repos\/[^/]+\/[^/]+\/commits\/([^/]+)\/status$/.exec(
       url.pathname,
     );
+    const checks = /^\/repos\/[^/]+\/[^/]+\/commits\/([^/]+)\/check-runs$/.exec(
+      url.pathname,
+    );
     const runs = /^\/repos\/[^/]+\/[^/]+\/actions\/runs$/.test(url.pathname);
-    if (commit || runs) {
+    if (commit || checks || runs) {
       if (state.ciDown) {
         reject(500, "ci surface down");
+        return;
+      }
+      if (checks && state.checksForbidden) {
+        res.writeHead(403, "Forbidden", {
+          "content-type": "application/json",
+          "x-ratelimit-remaining": "4999",
+          "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
+        });
+        res.end(
+          JSON.stringify({
+            message: "Resource not accessible by personal access token",
+          }),
+        );
         return;
       }
       if (runs && !url.searchParams.get("head_sha")) {
         reply(422, { message: "the fake answers runs by head_sha only" });
         return;
       }
-      const sha = commit ? commit[1] : url.searchParams.get("head_sha")!;
+      const sha = commit
+        ? commit[1]
+        : checks
+          ? checks[1]
+          : url.searchParams.get("head_sha")!;
       const combined = state.statuses[sha];
       const [key, rows, extra] = commit
         ? [
@@ -164,7 +191,9 @@ export async function startGithub(state: GhState) {
             combined?.statuses ?? [],
             { sha, state: combined?.state ?? "pending" },
           ]
-        : ["workflow_runs", state.workflowRuns[sha] ?? [], {}];
+        : checks
+          ? ["check_runs", state.checkRuns[sha] ?? [], {}]
+          : ["workflow_runs", state.workflowRuns[sha] ?? [], {}];
       const perPage = Math.max(
         1,
         Math.min(100, Number(url.searchParams.get("per_page") ?? 30)),
@@ -481,6 +510,24 @@ export const mkWorkflowRun = (
   ...over,
 });
 
+// A check run row from an app other than Actions unless the test says
+// otherwise. output.summary stands in for free text the mail must never
+// carry.
+export const mkCheckRun = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  name: `check-${id}`,
+  status: "completed",
+  conclusion: "success",
+  started_at: "2026-11-30T04:25:00Z",
+  html_url: `https://github.example.invalid/acme/widgets/runs/${id}`,
+  app: { slug: "review-bot" },
+  output: { summary: "the check summary the mail must never carry" },
+  ...over,
+});
+
 export const mkStatus = (
   context: string,
   state: string,
@@ -530,3 +577,71 @@ export const githubOptions = (gh: { url: string }) => ({
   token: GH_TOKEN,
   url: gh.url,
 });
+
+// One booted watcher over a fresh fake, for the body to drive.
+export async function withWatcher(
+  state: GhState,
+  body: (fixture: ReturnType<typeof fakeContext>) => Promise<void>,
+  env: Parameters<typeof withEnv>[0] = {},
+) {
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([
+      { id: "ses-1", metadata: {} },
+      { id: "ses-2", metadata: {} },
+    ]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05", ...env }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await body(fixture);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+}
+
+// Waits until the fake has answered `count` more reads on the route, so a
+// "nothing woke" assertion stands on passes that really ran.
+export async function passesOver(state: GhState, route: string, count: number) {
+  const seen = () => state.calls.filter((call) => call.includes(route)).length;
+  const floor = seen();
+  await waitFor(() => seen() >= floor + count);
+}
+
+// Registers a branch watch on the state's head with debug notes on, and
+// returns the first head.ci.incomplete line once no mail has woken.
+export async function incompleteLine(state: GhState): Promise<string> {
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  try {
+    let line = "";
+    await withWatcher(
+      state,
+      async (fixture) => {
+        await register(fixture, "ses-1", {
+          kind: "github-branch",
+          repo: REPO,
+          ref: "main",
+        });
+        await waitFor(() =>
+          logged.some((entry) => entry.includes("head.ci.incomplete")),
+        );
+        line = logged.find((entry) => entry.includes("head.ci.incomplete"))!;
+        assert.equal(fixture.mails.length, 0);
+      },
+      { MEMORY_SPAN_LOG: "debug" },
+    );
+    return line;
+  } finally {
+    console.error = original;
+  }
+}

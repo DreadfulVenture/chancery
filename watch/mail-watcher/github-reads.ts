@@ -10,7 +10,7 @@ import { lastPageOf } from "./github-parse.ts";
 const GH_REVIEWS_PER_READ = 100;
 // The comments page: the newest window, newest-first on the wire.
 const GH_COMMENTS_PER_READ = 50;
-// The workflow-run and status walks: per_page at the api's
+// The workflow-run, check-run, and status walks: per_page at the api's
 // maximum, and a page cap a head's rows never plausibly pass. A head
 // past the cap reads short of the api's total, and the verdict holds
 // rather than guess.
@@ -114,6 +114,7 @@ export type GitHubReads = {
   comments: (owner: string, repo: string, number: number) => Promise<unknown>;
   branch: (owner: string, repo: string, name: string) => Promise<unknown>;
   workflowRuns: (owner: string, repo: string, sha: string) => Promise<unknown>;
+  checkRuns: (owner: string, repo: string, sha: string) => Promise<unknown>;
   combinedStatus: (
     owner: string,
     repo: string,
@@ -170,7 +171,10 @@ export const readsOf = (config: {
 
 const ciReadsOf = (
   client: ReturnType<typeof githubClient>,
-): Pick<GitHubReads, "branch" | "workflowRuns" | "combinedStatus"> => {
+): Pick<
+  GitHubReads,
+  "branch" | "workflowRuns" | "checkRuns" | "combinedStatus"
+> => {
   // A deleted branch answers null, not a throw: the watch keeps its row
   // and skips the pass, as the Forgejo branch watch does.
   const branch = async (owner: string, repo: string, name: string) => {
@@ -186,16 +190,23 @@ const ciReadsOf = (
     }
   };
 
-  // The Actions runs list rather than the commit's check runs: a
-  // fine-grained personal access token can read it with Actions: read,
-  // and no fine-grained permission reaches the check-run or check-suite
-  // routes. exclude_pull_requests only trims each row's payload; nothing
-  // reads the pull_requests field.
+  // exclude_pull_requests only trims each row's payload; nothing reads
+  // the pull_requests field.
   const workflowRuns = (owner: string, repo: string, sha: string) =>
     listPages(client, `/repos/${owner}/${repo}/actions/runs`, "workflow_runs", {
       head_sha: sha,
       exclude_pull_requests: "true",
     });
+
+  // GitHub refuses this route to a fine-grained personal access token.
+  // The refusal fails the read like any other, so a deployment on such a
+  // token sees a named error instead of a verdict blind to the checks.
+  const checkRuns = (owner: string, repo: string, sha: string) =>
+    listPages(
+      client,
+      `/repos/${owner}/${repo}/commits/${sha}/check-runs`,
+      "check_runs",
+    );
 
   const combinedStatus = (owner: string, repo: string, sha: string) =>
     listPages(
@@ -204,7 +215,7 @@ const ciReadsOf = (
       "statuses",
     );
 
-  return { branch, workflowRuns, combinedStatus };
+  return { branch, workflowRuns, checkRuns, combinedStatus };
 };
 
 // Every page up to the cap, folded into one answer under the api's own
@@ -214,7 +225,7 @@ const ciReadsOf = (
 const listPages = async (
   client: ReturnType<typeof githubClient>,
   route: string,
-  key: "workflow_runs" | "statuses",
+  key: "workflow_runs" | "check_runs" | "statuses",
   params: Record<string, string> = {},
 ): Promise<unknown> => {
   let first: Record<string, unknown> | undefined;

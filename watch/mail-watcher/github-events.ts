@@ -98,6 +98,7 @@ export const ciEventOf = (
     { kind: "status", name: "verdict", value: verdict.verdict },
     { kind: "measure", name: "workflow-runs", value: String(verdict.runs) },
     { kind: "measure", name: "statuses", value: String(verdict.statuses) },
+    { kind: "measure", name: "check-runs", value: String(verdict.checks) },
     ...verdict.failing.map((name) => ({
       kind: "ref" as const,
       name: "failing",
@@ -189,7 +190,7 @@ export const ciMail = (watch: AdoptedWatch, event: WatchEvent): string => {
     watchHead(watch),
     "",
     `${watchTarget(watch)} — CI ${eventValue(event, "verdict")} on ${eventValue(event, "sha")}`,
-    `workflow runs ${eventValue(event, "workflow-runs")}, statuses ${eventValue(event, "statuses")}`,
+    `workflow runs ${eventValue(event, "workflow-runs")}, statuses ${eventValue(event, "statuses")}, check runs ${eventValue(event, "check-runs")}`,
   ];
   if (failing.length > 0) {
     lines.push(
