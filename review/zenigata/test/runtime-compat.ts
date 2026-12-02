@@ -400,5 +400,138 @@ assert.ok(
   `the scripted git push was not refused as policy (the tool result read: ${JSON.stringify(pushRows.at(-1).result)}): the stamp's restated git-push deny row did not hold, so the call either ran or failed on its own instead of dying as the session's policy`,
 );
 
+// --- The memory-in-session probes (DV-626) ---------------------------------
+//
+// The runtime floor now composes the memory plugin, so the reviewer
+// session carries the operator's session experience: the memory tools as
+// session tools, the session-start injection, and the deployment's floor
+// rule. The boot's mode — `ZT_RUNTIME_MEMO` — decides what the probes
+// settle; the two-stage runner (runtime-compat-run.ts) sets the present
+// mode on the wired boot and the absent mode on the pluginless one. The
+// probes read the mock's chat rows: the tool snapshot the chat request
+// carries (body.tools), the context's delivery markers, and the tool
+// call's evidence row.
+//
+// The stamp question rides this same evidence. The memory tools are MCP
+// tools the plugin registers; under the stamp they can only arrive among
+// the session's direct tools when the execute row keeps Code Mode off —
+// a catalog-only route would leave the tool list without them. The
+// present-mode asserts read exactly that: `memory_memory_recall` among
+// the session's named tools AND the scripted call running to the fake
+// memory door under the allow-all, with no memory-named permission row
+// anywhere. That is the execute row's decision evidence: direct arrival
+// keeps DV-615's stamp exactly as it is (the row stays, Code Mode stays
+// off, the allow-all covers memory); an arrival that only worked through
+// the execute catalog would have read absent here.
+
+const memoModeRaw = process.env.ZT_RUNTIME_MEMO;
+const memoMode: "present" | "absent" | undefined =
+  memoModeRaw === "present" || memoModeRaw === "absent"
+    ? memoModeRaw
+    : undefined;
+
+if (memoMode !== undefined) {
+  const memoryProbe = await driver.createSession(workDir, "zenigata-reviewer");
+  await driver.prompt(
+    memoryProbe,
+    "Memory probe: recall the review corrections out of the memory store.",
+  );
+  const memoryOutput = await driver.readOutput(memoryProbe);
+  assert.match(
+    memoryOutput,
+    /compat memory probe/,
+    `the memory probe's turn did not settle to its final text: ${JSON.stringify(memoryOutput)}`,
+  );
+  await driver.dispose(memoryProbe);
+
+  const mockChats = (await (await fetch(mockEvents)).json()).filter(
+    (row: { kind: string }) => row.kind === "chat",
+  );
+  const probeChats = mockChats.filter((row: { user?: string }) =>
+    (row.user ?? "").startsWith("Memory probe"),
+  );
+  if (memoMode === "present") {
+    assert.ok(
+      probeChats.length > 0,
+      "the wired boot recorded no Memory probe request on the mock's feed",
+    );
+    // The arrival (present): the reviewer session's own tool snapshot
+    // carries the memory plugin's tools direct by name — the execute row's
+    // Code-Mode-off shape, decided here against the real serve.
+    const probeRow = probeChats[probeChats.length - 1];
+    assert.ok(
+      probeRow.memoryListed === true,
+      `the reviewer session's tool snapshot carried no memory tools (the probe request's shape: ${JSON.stringify(probeRow)}): under the stamp the memory plugin's MCP tools never arrived in the direct tool list, so the session could not recall the way the operator's sessions do`,
+    );
+    // The delivery (present): the session-start block and the floor's
+    // recall wording rode the probe session's context with the plugin
+    // live.
+    assert.ok(
+      probeRow.memoryDoc === true,
+      "the probe session's context carried no session-start block: the plugin's session-open injection never reached the session",
+    );
+    assert.ok(
+      probeRow.memoryFact === true,
+      "the probe session's context carried no matched fact alongside the session-open doc: the block came through without its top-k row",
+    );
+    assert.ok(
+      probeRow.floorRecall === true,
+      "the probe session's context carried no floor wording: the deployment-composed instructions route never reached the session",
+    );
+    // The settlement (present): the scripted recall ran under the stamp's
+    // allow-all and carried the fake memory door's marker back.
+    const memoryRow = (await (await fetch(mockEvents)).json()).filter(
+      (row: { probe?: string }) => row.probe === "memory-recall",
+    );
+    assert.ok(
+      memoryRow.length > 0,
+      "the present boot's memory probe never recorded an evidence row on the mock's feed",
+    );
+    assert.ok(
+      memoryRow.at(-1).succeeded === true,
+      `the memory recall did not settle as allow under the stamp (the tool result read: ${JSON.stringify(memoryRow.at(-1).result)}): the call carries no memory-named permission row anywhere, so an allow here is the session stamp's allow-all work — direct arrival, run to the memory door`,
+    );
+    assert.ok(
+      memoryRow.at(-1).deniedByPolicy === false,
+      "the memory call was refused as policy with the plugin live: the restated denies and the floor's deny-all all lose to the allow-all on a memory tool call",
+    );
+  }
+  if (memoMode === "absent") {
+    // The outage shape (absent): with the plugin composed but its wiring
+    // gone, every memory tool is absent from every session's tool
+    // snapshot — the plugin failed to load by name and the memory legs
+    // are inert — and the scripted call comes back as the
+    // unavailable-tool refusal.
+    const reviewers = mockChats.filter(
+      (row: { model?: string; user?: string }) =>
+        row.model === "reviewer" &&
+        ["Memory probe", "Round-trip probe"].some((lead) =>
+          (row.user ?? "").startsWith(lead),
+        ),
+    );
+    assert.ok(
+      reviewers.length > 0,
+      "the pluginless boot recorded no reviewer requests on the mock's feed",
+    );
+    assert.ok(
+      reviewers.every(
+        (row: { memoryListed?: boolean }) => row.memoryListed === false,
+      ),
+      "a reviewer request in the pluginless boot carried memory tools in its snapshot: the plugin was to fail its load by name and register nothing",
+    );
+    const memoryRow = (await (await fetch(mockEvents)).json()).filter(
+      (row: { probe?: string }) => row.probe === "memory-recall",
+    );
+    assert.ok(
+      memoryRow.length > 0,
+      "the pluginless boot's memory probe never recorded an evidence row on the mock's feed",
+    );
+    assert.ok(
+      memoryRow.at(-1).deniedByPolicy === true,
+      `the pluginless boot's memory call did not come back as the unavailable-tool refusal (the result read: ${JSON.stringify(memoryRow.at(-1).result)}): the shape is the config floor's deny-all refusing an ungranted tool, not the tool failing on its own`,
+    );
+  }
+}
+
 console.log("zt runtime-compat: compat ok");
 process.exit(0);

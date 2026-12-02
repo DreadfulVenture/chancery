@@ -73,7 +73,39 @@ export type CoreState = {
   // their halves through the call id, not the session.
   toolMomentPending: Map<string, ToolMomentResponse>;
   declaredInitiator: "agent" | "human";
+  // The client identity the daemon keys sessions by and stamps onto
+  // writes: the deployment's declaration, riding the MCP connection's
+  // URL and every payload row together (the daemon keys lineage and
+  // compliance on the pair, so split values would split the registry).
+  // One client serves several surfaces; the plugin's opencode default
+  // covers every deployment that declares nothing.
+  declaredApp: string;
 };
+
+// The deployment's declarations the registry keys on: who starts this
+// client's sessions (the lineage gate's initiator, PRD
+// 20261114-lineage-gated-writes) and which client it is. A deployment
+// whose sessions are all agent-driven (the webhook bot) declares both in
+// client.json or env; a session with a parent, one driven through
+// MEMORY_PARENT_CONVERSATION_ID, or one whose registered origin link
+// marks it agent-started, is agent-started by construction; everything
+// else is the human's own session. Each value rides the connection URL
+// (the deployment's default for this client) and every capture row's
+// payload — never a model-supplied argument.
+function declaredDeclarations(setting: ConfigGetter): {
+  initiator: "agent" | "human";
+  app: string;
+} {
+  const initiator = (
+    process.env.MEMORY_INITIATOR ||
+    asString(setting.settings.initiator) ||
+    ""
+  ).toLowerCase();
+  return {
+    initiator: initiator === "agent" ? "agent" : "human",
+    app: process.env.MEMORY_APP || asString(setting.settings.app) || "opencode",
+  };
+}
 
 // The read inside the factory: tests point this at a fake daemon and a
 // queue by writing client.json before calling setup().
@@ -84,6 +116,7 @@ export function coreState(input: {
   const setting = loadConfig();
   const queueDir = setting("queue_dir", "MEMORY_QUEUE_DIR");
   const daemonUrl = setting("daemon_url", "MEMORY_DAEMON_URL");
+  const declarations = declaredDeclarations(setting);
   const root = input.directory || input.worktree || process.cwd();
   // Every location the plugin resolved. A client pointed at the wrong port
   // or a stale queue behaves exactly like one with nothing to say.
@@ -92,26 +125,14 @@ export function coreState(input: {
     daemon: daemonUrl,
     queue: queueDir,
     root,
+    app: declarations.app,
   });
-  // Who started a session — the lineage gate's initiator (PRD
-  // 20261114-lineage-gated-writes). A deployment whose sessions are all
-  // agent-driven (the webhook bot) declares it in client.json or env; a
-  // session with a parent, one driven through MEMORY_PARENT_
-  // CONVERSATION_ID, or one whose registered origin link marks it
-  // agent-started, is agent-started by construction; everything else
-  // is the human's own session. It rides the connection URL (the
-  // deployment's default for this client) and each capture's payload
-  // (the per-session value), never a model-supplied argument.
-  const declared = (
-    process.env.MEMORY_INITIATOR ||
-    asString(setting.settings.initiator) ||
-    ""
-  ).toLowerCase();
   return {
     setting,
     queueDir,
     daemonUrl,
     root,
+    declaredApp: declarations.app,
     compacting: new Set(),
     childSessions: new Set(),
     topLevelSessions: new Set(),
@@ -123,7 +144,7 @@ export function coreState(input: {
     toolMomentBusyUntil: new Map(),
     complianceBusyUntil: new Map(),
     toolMomentPending: new Map(),
-    declaredInitiator: declared === "agent" ? "agent" : "human",
+    declaredInitiator: declarations.initiator,
   };
 }
 
@@ -145,6 +166,10 @@ const DIRECTOR_DIRECTOR = "coordinatedBy";
 // the persona role); the store's own vocabulary is applied at this
 // client, the signal's one mapping point.
 const ORIGIN_STAMP = "chancery_origin";
+// The memory-write declaration (DV-626 review 22016): the creation seat
+// stamps its gate decision beside the origin record, and the before-hook
+// refuses the write tools for a session whose seat decided "denied".
+const MEMORY_WRITES_STAMP = "chancery_memory_writes";
 
 // The origin record parsed, or null — undeclared. A value that does
 // not parse exactly (an initiator outside the vocabulary, or a parent
@@ -189,6 +214,13 @@ export const originRecordOf = (raw: unknown): OriginRecord | null => {
 export type SessionStamps = {
   coordinator: string | null;
   origin: OriginRecord | null;
+  // The creation seat's memory-write declaration (DV-626 review
+  // 22016): "denied" refuses the session's memory-write calls at the
+  // client, a gate the model's own words cannot bypass — the seat that
+  // created the session already decided who its words may teach.
+  // Absent or any other value reads as allowed: the denial is the
+  // caller's explicit word, not the plugin's inference.
+  memoryWrites: string | null;
 };
 export type StampState = CoreState & {
   // The sessions' settled stamp reads.
@@ -210,9 +242,11 @@ export async function stampsOf(
     const info = await sessionApi.get({ sessionID });
     const metadata = asRow(asRow(info).metadata);
     const raw = asRow(metadata[DIRECTOR_STAMP])[DIRECTOR_DIRECTOR];
+    const writes = metadata[MEMORY_WRITES_STAMP];
     const settled: SessionStamps = {
       coordinator: typeof raw === "string" && raw ? raw : null,
       origin: originRecordOf(metadata[ORIGIN_STAMP]),
+      memoryWrites: typeof writes === "string" ? writes : null,
     };
     state.sessionStamps.set(sessionID, settled);
     return settled;
@@ -220,6 +254,25 @@ export async function stampsOf(
     debug("session.dispatch.lookup.failed", { session: sessionID });
     return undefined;
   }
+}
+
+// The client-side half of the allowed-author gate (DV-626 review
+// 22016): a session whose creation seat declared its memory writes
+// denied refuses the write tools here, before the call leaves the
+// process. The gate is structural — the model's own prompt and words
+// cannot bypass a client-layer refusal — and it rides the same one
+// session.get the stamps already pay: a failed read answers no and the
+// call proceeds, the same failure economics the stamps carry (the
+// daemon's lineage gate still holds every steering write; the hole this
+// leaves is at most one observation from one session whose host read
+// failed, in the process that just served that read for the prompt).
+export async function memoryWriteDeniedOf(
+  state: StampState,
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> },
+  sessionID: string,
+): Promise<boolean> {
+  const stamps = await stampsOf(state, sessionApi, sessionID);
+  return stamps?.memoryWrites === "denied";
 }
 
 export async function isDirectorDispatched(
@@ -281,7 +334,7 @@ export async function adoptDispatchParent(
       kind: "session",
       conversation_id: sessionID,
       cwd: state.root,
-      app: "opencode",
+      app: state.declaredApp,
       // A declared-programmatic session is started by its creating
       // agent, whatever the root above it is — the lineage walk
       // decides anchoring (the same rationale as a child session's
@@ -336,7 +389,7 @@ export const adoptDrivenParent = (
     conversation_id: sessionID,
     parent_conversation_id: parent,
     cwd: state.root,
-    app: "opencode",
+    app: state.declaredApp,
     initiator: "agent",
     ts: Date.now() / 1000,
   });
@@ -378,7 +431,7 @@ export async function doToolMoment(
     const response = await requestWithTimeout(
       `${state.daemonUrl}/tool-moment`,
       {
-        app: "opencode",
+        app: state.declaredApp,
         conversation_id: sessionID,
         cwd: state.root,
         event,
@@ -470,7 +523,7 @@ export async function doComplianceTurn(
   try {
     const response = await requestWithTimeout(
       `${state.daemonUrl}/compliance`,
-      { type: "turn", app: "opencode", conversation_id: sessionID },
+      { type: "turn", app: state.declaredApp, conversation_id: sessionID },
       COMPLIANCE_TIMEOUT_MS,
     );
     if (!response.ok) {
@@ -511,7 +564,7 @@ export async function doCompliancePull(
       `${state.daemonUrl}/compliance`,
       {
         type: "pull",
-        app: "opencode",
+        app: state.declaredApp,
         conversation_id: sessionID,
         tool,
       },
@@ -542,7 +595,7 @@ export function doCompacting(
     conversation_id: sessionID,
     trigger: "opencode",
     cwd: state.root,
-    app: "opencode",
+    app: state.declaredApp,
     ts: Date.now() / 1000,
   });
   return "Memory store has consolidated the conversation at this compaction boundary. Recall before relying on details that may have been summarized away.";
@@ -624,7 +677,7 @@ export async function doUserPrompt(
     role: "user",
     text,
     cwd: state.root,
-    app: "opencode",
+    app: state.declaredApp,
     conversation_id: sessionID,
     initiator: initiatorOf(state, sessionID),
     ts: Date.now() / 1000,
@@ -646,7 +699,7 @@ export function doSessionCreated(
       conversation_id: sessionID,
       parent_conversation_id: parentID,
       cwd: state.root,
-      app: "opencode",
+      app: state.declaredApp,
       // A child session is started by its parent agent, whatever the
       // root above it is — the lineage walk decides anchoring.
       initiator: "agent",
@@ -680,7 +733,7 @@ export function doSessionIdle(state: StampState, sessionID: string): void {
       role: "assistant",
       text,
       cwd: state.root,
-      app: "opencode",
+      app: state.declaredApp,
       conversation_id: sessionID,
       initiator: initiatorOf(state, sessionID),
       ts: Date.now() / 1000,
@@ -719,7 +772,7 @@ export function doSessionDeleted(state: StampState, sessionID: string): void {
 // gates them on the second, and one client cannot claim to be another
 // by editing a payload.
 const mcpUrlOf = (state: CoreState): string =>
-  `${state.daemonUrl}/mcp?app=opencode&initiator=${state.declaredInitiator}`;
+  `${state.daemonUrl}/mcp?app=${state.declaredApp}&initiator=${state.declaredInitiator}`;
 
 export function createCore({
   directory,
@@ -738,6 +791,10 @@ export function createCore({
     initiatorOf: (sessionID: string) => initiatorOf(state, sessionID),
     isDirectorDispatched: (sessionID: string) =>
       isDirectorDispatched(state, sessionApi, sessionID),
+    // The creation seat's write gate (DV-626 review 22016), resolved
+    // against the same stamps the dispatch link reads.
+    memoryWriteDenied: (sessionID: string) =>
+      memoryWriteDeniedOf(state, sessionApi, sessionID),
     // The client name and the lineage initiator ride on the URL rather
     // than on each tool call: the daemon stamps writes from the first and
     // gates them on the second, and one client cannot claim to be

@@ -94,7 +94,7 @@ async function promptHook(
 }
 
 // The execute.before hook: the cwd and session-link injections, the
-// compliance pull report, and the tool-moment hold.
+// compliance pull report, the seat refusal, and the tool-moment hold.
 async function toolBeforeHook(
   ctx: HostContext,
   core: Core,
@@ -107,31 +107,15 @@ async function toolBeforeHook(
   ) {
     event.input.cwd = core.root;
   }
-  // The session link rides exactly the way cwd does: this plugin is the
-  // only layer that knows the session, so it injects conversation_id
-  // before the call reaches the wire, overwriting whatever landed in
-  // input — the model's own value never survives this client. The
-  // lineage initiator does NOT ride here: the daemon reads it off the
-  // connection URL, which the deployment built, so a model-supplied
-  // lineage is stripped at the gate no matter what lands in input (PRD
-  // 20261114-lineage-gated-writes). The write tools need the
-  // conversation for the daemon's lineage gate; knowledge_read needs it
-  // to find the facts deferred at session start; the redacted reads
-  // need it so the gate can decide whether provenance pointers may be
-  // shown. A client without this plugin stamps the link at its own
-  // layer; a write that carries none anchors to the provenance-
-  // unrecorded placeholder honestly.
-  if (
-    TOOLS_WITH_SESSION.has(event.tool) &&
-    event.input &&
-    typeof event.input === "object"
-  ) {
-    event.input.conversation_id = event.sessionID;
-  }
+  stampSessionLink(core, event);
   // The compliance pull report (PRD-179) rides ahead of the hold so the
   // ladder's reset lands even when the hold throws below: the agent
   // pulled, regardless of what the gate did with the call.
   await core.compliancePull(event.sessionID, event.tool);
+  const refusal = await refusedBySeat(core, event.tool, event.sessionID);
+  if (refusal !== undefined) {
+    throw new Error(refusal);
+  }
   // Tool-moment holds run here because this is the only hook that can
   // reject a call: with the holds flag on, a bound tool's first
   // execution in the conversation throws, and the thrown message — the
@@ -144,6 +128,57 @@ async function toolBeforeHook(
     event.tool,
     event.input,
   );
+}
+
+// The session link rides exactly the way cwd does: this plugin is the
+// only layer that knows the session, so it injects conversation_id
+// before the call reaches the wire, overwriting whatever landed in
+// input — the model's own value never survives this client. The lineage
+// initiator does NOT ride here: the daemon reads it off the connection
+// URL, which the deployment built, so a model-supplied lineage is
+// stripped at the gate no matter what lands in input (PRD
+// 20261114-lineage-gated-writes). The write tools need the conversation
+// for the daemon's lineage gate; knowledge_read needs it to find the
+// facts deferred at session start; the redacted reads need it so the
+// gate can decide whether provenance pointers may be shown. A client
+// without this plugin stamps the link at its own layer; a write that
+// carries none anchors to the provenance-unrecorded placeholder
+// honestly.
+function stampSessionLink(core: Core, event: ToolHookEvent): void {
+  if (
+    TOOLS_WITH_SESSION.has(event.tool) &&
+    event.input &&
+    typeof event.input === "object"
+  ) {
+    event.input.conversation_id = event.sessionID;
+  }
+}
+
+// The creation seat's write denial (DV-626 review 22016): the write
+// tools a denied session refuses — the observation write the reply would
+// store, and the update/forget pair over rows that store could create.
+// The steering families (persona, rule) already refuse for every
+// program-lineage session at the daemon's gate, so the client layer adds
+// nothing for them; this refusal is the seat's own word about teaching.
+const MEMORY_WRITE_TOOLS = new Set([
+  "memory_memory_remember",
+  "memory_memory_update",
+  "memory_memory_forget",
+]);
+
+async function refusedBySeat(
+  core: Core,
+  tool: string,
+  sessionID: string,
+): Promise<string | undefined> {
+  if (!MEMORY_WRITE_TOOLS.has(tool)) {
+    return undefined;
+  }
+  const denied = await core.memoryWriteDenied(sessionID);
+  if (!denied) {
+    return undefined;
+  }
+  return "this session's memory writes are denied: the reply's author does not teach this store. State what you learned in your answer instead.";
 }
 
 // The execute.after hook: the pending moment block is consumed

@@ -16,8 +16,6 @@ import type {
   PostedReview,
   Verdict,
 } from "./contracts/forge.js";
-import type { ObservationSource } from "./contracts/memory.js";
-
 export interface PhaseTiming {
   phase: string;
   durationMs: number;
@@ -210,7 +208,12 @@ export interface ReplyRecord {
   author: string;
   inReplyTo: string;
   outcome: "posted" | "failed" | "skipped";
-  learning?: ObservationSource;
+  /**
+   * Retired since DV-626: the server gateway no longer writes a stored
+   * observation (the answer session stores its own learning through its
+   * memory tools), so new records never carry one. Older rows do.
+   */
+  learning?: string;
   /** The posted answer's forge id (posted outcome only). */
   postedCommentId?: string;
   /** The answer text exactly as posted (posted outcome only). */

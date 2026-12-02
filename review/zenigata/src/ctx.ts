@@ -6,7 +6,6 @@
 
 import type { Config } from "./config.js";
 import type { ForgeAdapter } from "./contracts/forge.js";
-import type { MemoryGateway } from "./contracts/memory.js";
 import type { SessionDriver } from "./contracts/session.js";
 import type { ReviewIndex } from "./journal.js";
 import type { LogRing } from "./log-ring.js";
@@ -45,7 +44,6 @@ export interface Ctx {
   config: Config;
   forge: ForgeAdapter;
   sessions: SessionDriver;
-  memory: MemoryGateway;
   /** The persona text injected into every prompt; data, never code. */
   persona: string;
   metrics: Metrics;

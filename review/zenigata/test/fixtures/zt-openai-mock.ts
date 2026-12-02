@@ -111,6 +111,27 @@ const refusedAsPolicy = (result: string) =>
  * "parent-tool" row per reviewer probe's final call, saying whether the
  * grant's tool call returned its marker, and the acceptance pass's
  * "review-flow" rows naming each hop of the scripted review chain. */
+/** The probe rows' marker: the fake memory server's recall carries it
+ * back as the evidence the session's memory tool really ran (DV-626). */
+const MEMORY_RECALL_MARKER = "zt-accept-memory-correction";
+/** The session-start block's markers, detectable in the session's own
+ * context: the fake daemon's standing doc and its matched fact, and the
+ * deployment-composed floor's recall wording. */
+const MEMORY_DOC_MARKER = "zt-accept-memory-doc";
+const MEMORY_FACT_MARKER = "zt-accept-memory-fact";
+const FLOOR_RECALL_MARKER = "Recall before substantive work";
+/** The reply flow's learning marker: the answer session's
+ * memory_remember content carries it, and the mock's chain keys its
+ * final turn on the tool result's stored ack. */
+const REPLY_LEARNING_MARKER = "zt-accept-reply-learning";
+
+/** Whether the review chain's memory hop is scripted: boot #1's mock
+ * carries the hop — the plugin-live serve's reviewer session recalls
+ * between the skill load and the diff look; boot #2's ships none (a hop
+ * a pluginless serve cannot settle would stall the review against the
+ * run deadline). */
+const MEMORY_HOPS = process.env.ZT_MOCK_MEMORY_HOPS === "1";
+
 interface MockEvent {
   kind:
     | "chat"
@@ -136,6 +157,19 @@ interface MockEvent {
   /** Whether the call was refused by the permission policy: the denial text
    * the evaluator sets, distinguishable from a tool failing on its own. */
   deniedByPolicy?: boolean;
+  /** The memory-in-session evidence (DV-626), recorded on every chat row:
+   * whether the request's tool list carries the memory plugin's tools
+   * direct by name (the arrival question the probes settle), and whether
+   * the session's context carries the session-start block's and the
+   * floor's markers. */
+  memoryListed?: boolean;
+  memoryDoc?: boolean;
+  memoryFact?: boolean;
+  floorRecall?: boolean;
+  /** The driving turn's own words (the last user message's head), so a
+   * row's consumer can tell which probe or flow the request belonged
+   * to. */
+  user?: string;
   at: number;
 }
 
@@ -144,11 +178,34 @@ const events: MockEvent[] = [];
 interface ChatBody {
   model: string;
   stream?: boolean;
+  tools?: Array<{ type?: string; function?: { name?: string } }>;
   messages: Array<{
     role: string;
     content: unknown;
     tool_calls?: Array<{ id?: string; function?: { name?: string } }>;
   }>;
+}
+
+/** The memory arrival and delivery markers, read from one request: the
+ * tool list (body.tools, the session's tool snapshot the request carries)
+ * and the messages' context (the system prompt and the injections). */
+function readMemoryEvidence(body: ChatBody): {
+  memoryListed: boolean;
+  memoryDoc: boolean;
+  memoryFact: boolean;
+  floorRecall: boolean;
+} {
+  const names = (body.tools ?? [])
+    .map((t) => t?.function?.name ?? "")
+    .filter(Boolean);
+  const memoryListed = names.some((n) => n.startsWith("memory_memory_"));
+  const context = JSON.stringify(body.messages);
+  return {
+    memoryListed,
+    memoryDoc: context.includes(MEMORY_DOC_MARKER),
+    memoryFact: context.includes(MEMORY_FACT_MARKER),
+    floorRecall: context.includes(FLOOR_RECALL_MARKER),
+  };
 }
 
 function toolResultText(body: ChatBody): string {
@@ -225,17 +282,79 @@ function choose(body: ChatBody): Scripted {
       .reverse()
       .find((m) => m.role === "user");
     const asks = typeof lastUser?.content === "string" ? lastUser.content : "";
+    // The reply flow's chain (DV-626): the answer session first stores
+    // its durable learning with its own memory tool, then — the stored
+    // ack being in the messages — writes the JSON answer the reply flow
+    // posts in thread.
+    if (/replied to your review comment/i.test(asks)) {
+      if (toolResultText(body).includes(REPLY_LEARNING_MARKER)) {
+        return {
+          content: JSON.stringify({
+            answer:
+              "Checked again: the README change is the whole diff, and the approval stands. Happy to re-review on a re-request.",
+          }),
+          finish: "stop",
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: "call_reply_remember",
+            type: "function",
+            function: {
+              name: "memory_memory_remember",
+              arguments: JSON.stringify({
+                content:
+                  "zt-accept-reply-learning: the acceptance reply's session-native durable observation",
+                source: "insight",
+              }),
+            },
+          },
+        ],
+        finish: "tool_calls",
+      };
+    }
     // The stamp-effect write probes carry their own target path in the
     // prompt: the mock cannot see the probe session's workdir, and a
     // write outside the session's location takes a separate gate.
     const stampTarget = /\/\S*zt-compat-stamp-write\.txt/.exec(asks)?.[0];
     if (sawToolResult(body)) {
+      // The memory probe's result side (DV-626) rides first: its prompt
+      // is its own, so its row cannot be touched by the review chain's
+      // marker checks below — the review pass and the memory probe both
+      // recall from the same fake memory door, and a shape-less marker
+      // check would hand the probe's turns to the review chain.
+      if (/memory probe/i.test(asks)) {
+        const memoryResultText = toolResultText(body);
+        const call = [...body.messages]
+          .reverse()
+          .find(
+            (m) =>
+              m.role === "assistant" &&
+              Array.isArray(m.tool_calls) &&
+              m.tool_calls.length > 0,
+          );
+        events.push({
+          kind: "parent-tool",
+          probe: "memory-recall",
+          tool: call?.tool_calls?.[0]?.function?.name ?? "unknown",
+          succeeded: memoryResultText.includes(MEMORY_RECALL_MARKER),
+          deniedByPolicy: refusedAsPolicy(memoryResultText),
+          result: memoryResultText.slice(0, 300),
+          at: Date.now(),
+        });
+        return { content: "compat memory probe settled", finish: "stop" };
+      }
       // The acceptance pass's review chain (PRJ-548) is detected from the
-      // result content each hop left behind, before the probes' generic
-      // final handler: only the review flow carries the skill's rendered
-      // content, the diff marker, and the forge fake's ack.
+      // result content each hop left behind, gated on the pass's own
+      // prompt — the review session's user message stays the review
+      // prompt for every one of its turns, and no probe shares it. Only
+      // the review flow carries the skill's rendered content, the diff
+      // marker, and the forge fake's ack.
       const reviewResult = toolResultText(body);
-      if (reviewResult.includes("ztforge-accepted")) {
+      const isReviewPass =
+        /review pull request/i.test(asks) || /please review/i.test(asks);
+      if (isReviewPass && reviewResult.includes("ztforge-accepted")) {
         events.push({
           kind: "review-flow",
           stage: "posted",
@@ -244,7 +363,7 @@ function choose(body: ChatBody): Scripted {
         });
         return { content: REVIEW_BODY, finish: "stop" };
       }
-      if (reviewResult.includes("<skill_content")) {
+      if (isReviewPass && reviewResult.includes("<skill_content")) {
         const loaded = reviewResult.includes('name="review-pr"');
         events.push({
           kind: "review-flow",
@@ -252,6 +371,28 @@ function choose(body: ChatBody): Scripted {
           succeeded: loaded,
           at: Date.now(),
         });
+        // The chain's memory hop (boot #1 only): the plugin-live
+        // reviewer session recalls the repo's stored corrections out of
+        // the memory store through its own tool before it looks at the
+        // diff. A pluginless serve never sees this branch's call — a hop
+        // it cannot settle would stall the pass.
+        if (MEMORY_HOPS) {
+          return {
+            toolCalls: [
+              {
+                id: "call_review_recall",
+                type: "function",
+                function: {
+                  name: "memory_memory_recall",
+                  arguments: JSON.stringify({
+                    query: "review corrections",
+                  }),
+                },
+              },
+            ],
+            finish: "tool_calls",
+          };
+        }
         return {
           toolCalls: [
             {
@@ -268,7 +409,24 @@ function choose(body: ChatBody): Scripted {
           finish: "tool_calls",
         };
       }
-      if (reviewResult.includes(DIFF_MARKER)) {
+      if (isReviewPass && reviewResult.includes(MEMORY_RECALL_MARKER)) {
+        return {
+          toolCalls: [
+            {
+              id: "call_review_shell",
+              type: "function",
+              function: {
+                name: "shell",
+                arguments: JSON.stringify({
+                  command: `echo ${DIFF_MARKER}`,
+                }),
+              },
+            },
+          ],
+          finish: "tool_calls",
+        };
+      }
+      if (isReviewPass && reviewResult.includes(DIFF_MARKER)) {
         return {
           toolCalls: [
             {
@@ -493,6 +651,25 @@ function choose(body: ChatBody): Scripted {
         finish: "tool_calls",
       };
     }
+    if (/memory probe/i.test(asks)) {
+      // The memory probe (DV-626): a recall through the memory plugin's
+      // MCP server. A plugin-live session runs it against the fake
+      // memory door; a pluginless session answers it as the
+      // unavailable-tool refusal — both rows land for the asserts.
+      return {
+        toolCalls: [
+          {
+            id: "call_memory_probe",
+            type: "function",
+            function: {
+              name: "memory_memory_recall",
+              arguments: JSON.stringify({ query: "review corrections" }),
+            },
+          },
+        ],
+        finish: "tool_calls",
+      };
+    }
     if (/toolchain/i.test(asks)) {
       // The toolchain probe: the same foreground shell grant the shell
       // probe uses, running the two programs the runtime's PATH wrapper
@@ -637,6 +814,13 @@ function handleChat(res: ServerResponse, body: ChatBody): void {
   const skillListed = JSON.stringify(body.messages).includes(
     "<id>review-pr</id>",
   );
+  // The memory-in-session evidence (DV-626), read once per request: the
+  // tool list's direct-by-name memory entries and the context's two
+  // delivery markers.
+  const memoryEvidence = readMemoryEvidence(body);
+  const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
+  const driving =
+    typeof lastUser?.content === "string" ? lastUser.content.slice(0, 60) : "";
 
   events.push({
     kind: "chat",
@@ -644,6 +828,8 @@ function handleChat(res: ServerResponse, body: ChatBody): void {
     waitedMs: wait,
     sawToolResult: sawToolResult(body),
     skillListed,
+    user: driving,
+    ...memoryEvidence,
     at: Date.now(),
   });
 
@@ -704,6 +890,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       body = {
         model: parsed.model ?? "",
         stream: parsed.stream,
+        tools: parsed.tools ?? [],
         messages: parsed.messages ?? [],
       };
     } catch {

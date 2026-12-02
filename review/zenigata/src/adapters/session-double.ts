@@ -41,11 +41,19 @@ export class SessionDouble implements SessionDriver {
   async createSession(
     directory: string,
     agent: string,
-    _opts?: { signal?: AbortSignal },
+    opts?: {
+      signal?: AbortSignal;
+      metadata?: Record<string, unknown>;
+    },
   ): Promise<string> {
     const sessionId = `ses-double-${this.nextSessionNumber.value}`;
     this.nextSessionNumber.value += 1;
-    this.createdSessions.push({ sessionId, directory, agent });
+    this.createdSessions.push({
+      sessionId,
+      directory,
+      agent,
+      ...(opts?.metadata === undefined ? {} : { metadata: opts.metadata }),
+    });
     return sessionId;
   }
 

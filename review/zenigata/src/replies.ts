@@ -1,14 +1,15 @@
 /**
  * The reply flow: answer a question on the bot's own review or inline
- * comment, optionally store one durable observation through the memory
- * gateway. The verdict and every Conventional Comments label never move
+ * comment. The verdict and every Conventional Comments label never move
  * under questioning; a fresh review run — which a forge review
- * re-request starts — changes a verdict.
+ * re-request starts — changes a verdict. The answer session stores its
+ * own durable learning through its memory tools before it answers
+ * (DV-626: memory lives in the session), and the pipeline's old
+ * post-settle write is retired with the whole server gateway.
  */
 
 import type { Ctx } from "./ctx.js";
 import type { ForgeEvent } from "./contracts/forge.js";
-import type { ObservationSource } from "./contracts/memory.js";
 import { z } from "zod";
 import { TimedOutError } from "./errors.js";
 import {
@@ -30,7 +31,6 @@ import { withTimeout } from "./with-timeout.js";
 import { operatorSpeech } from "./operator-speech.js";
 
 /** Bounds so the deadline races and cleanup never await unbounded work. */
-const MEMORY_WRITE_TIMEOUT_MS = 30_000;
 const CLEANUP_TIMEOUT_MS = 15_000;
 
 /** The posted answer is capped; a model-side megabyte never lands on the PR. */
@@ -48,17 +48,10 @@ type ReplyEvent = Extract<ForgeEvent, { kind: "reply" }>;
 
 export interface ReplySummary {
   outcome: ReplyRecord["outcome"];
-  learning?: ObservationSource;
 }
 
 const replyOutputSchema = z.object({
   answer: z.string().min(1),
-  learning: z
-    .object({
-      source: z.enum(["fact", "insight", "decision", "task"]),
-      content: z.string().min(1),
-    })
-    .optional(),
 });
 
 /**
@@ -101,11 +94,13 @@ function capReplyText(text: string): string {
 
 function replyPrompt(input: {
   persona: string;
-  repo: string;
   originalBody: string;
   authorReply: string;
   /** The forge login of the account whose reply this answers (PRJ-514). */
   author: string;
+  /** Whether the reply's author is allowed to teach the bot anything
+   * (the allowed-logins gate, decided by the pipeline and stated here). */
+  authorAllowed: boolean;
   /** The deployment's humans list, for the operator-speech rule. */
   humans: string[];
 }): string {
@@ -128,17 +123,22 @@ ground, but a verdict changes only when a fresh review run works — and a
 forge review re-request starts one. Keep the answer under 8000
 characters; longer ones are cut with a "[answer truncated]" marker.
 
+If the exchange surfaced one durable observation worth keeping about
+this repository, store it once with your memory tool — memory_memory_remember,
+content stated plainly, source "fact" | "insight" | "decision" | "task" —
+before you write the answer; do not restate it in the answer. ${
+    input.authorAllowed
+      ? "Their reply's login is in the allowed logins, so the observation rides."
+      : "Their reply's login is NOT in the allowed logins: store nothing — their words do not teach you."
+  } A failed memory call changes nothing: write the answer anyway.
+
 Reply with ONLY a JSON object:
 
 {
-  "answer": "<the threaded reply to post>",
-  "learning": { "source": "fact" | "insight" | "decision" | "task", "content": "<one durable observation worth storing>" }
+  "answer": "<the threaded reply to post>"
 }
 
-"learning" is optional; include it only when the exchange surfaced
-something durable about this repository. State the observation plainly;
-repo scoping is carried structurally by the memory write, not by a text
-label. No prose before or after the JSON object; a fenced \`\`\`json block
+No prose before or after the JSON object; a fenced \`\`\`json block
 is tolerated, nothing else.`;
 }
 
@@ -193,12 +193,8 @@ export async function skipReply(
 type ReplyState = {
   sessionId: string | undefined;
   outcome: ReplyRecord["outcome"];
-  learning: ObservationSource | undefined;
   postedCommentId: string | undefined;
   postedAnswer: string | undefined;
-  // The learning captured from the successful parse; written only after
-  // the answer posts.
-  pendingLearning: { source: ObservationSource; content: string } | undefined;
   // PRJ-381: the raw outputs of failed validation attempts, journaled
   // with the record for any outcome.
   failedDrafts: FailedDraft[];
@@ -208,10 +204,8 @@ function replyState(): ReplyState {
   return {
     sessionId: undefined,
     outcome: "failed",
-    learning: undefined,
     postedCommentId: undefined,
     postedAnswer: undefined,
-    pendingLearning: undefined,
     failedDrafts: [],
   };
 }
@@ -293,9 +287,51 @@ function replyTimeout(
   };
 }
 
-// The answer run: the session created in the state dir, then the
-// validation loop driven with the run's deadline cancellation and the
-// learning recorded into the shared state.
+// The seat legs: the PR shape and the repository's canonical clone,
+// bounded and never fatal to the answer. The clone's ensure races the
+// run's own deadline signal and a fixed clone budget, so a forge the
+// reply cannot reach or a clone it cannot deliver gives up its slot
+// instead of holding it; a failure (or the deadline's abort, which is
+// rethrown as the run's own cancellation) logs by name and the session
+// falls back to the state-directory seat the flow had before the clone
+// seat — the answer session always exists, and the plugin-less shape is
+// this one. The metadata bag carries the allowed-author decision: the
+// plugin refuses a denied session's memory-write calls at the client
+// layer, a gate the model's own words cannot bypass (DV-626 review
+// 22016).
+const REPLY_CLONE_BUDGET_MS = 60_000;
+
+async function replySeat(
+  ctx: Ctx,
+  event: ReplyEvent,
+  controller: AbortController,
+): Promise<string> {
+  try {
+    const shape = await ctx.forge.getPullRequest(event.repo, event.pr, {
+      signal: controller.signal,
+    });
+    return await ensureCanonicalClone({
+      stateDir: ctx.config.stateDir,
+      repo: event.repo,
+      cloneUrl: shape.cloneUrl,
+      signal: controller.signal,
+      timeoutMs: REPLY_CLONE_BUDGET_MS,
+    });
+  } catch (error) {
+    // The deadline's abort is the run's own cancellation, not a seat
+    // failure: it rethrows so the run settles the way it always did.
+    if (controller.signal.aborted) {
+      throw error;
+    }
+    ctx.logger.error(
+      `the reply's repo seat for ${event.repo}#${event.pr} failed: ${
+        error instanceof Error ? error.message : String(error)
+      }; the answer session falls back to the state directory seat, where the memory write scopes to nothing`,
+    );
+    return ctx.config.stateDir;
+  }
+}
+
 async function replyAnswerRun(
   ctx: Ctx,
   event: ReplyEvent,
@@ -303,25 +339,33 @@ async function replyAnswerRun(
   controller: AbortController,
   isCancelled: () => boolean,
   state: ReplyState,
+  authorAllowed: boolean,
 ): Promise<string> {
   if (isCancelled()) {
     throw new Error("run cancelled");
   }
+  const seatDirectory = await replySeat(ctx, event, controller);
+  if (isCancelled()) {
+    throw new Error("run cancelled");
+  }
   state.sessionId = await ctx.sessions.createSession(
-    ctx.config.stateDir,
+    seatDirectory,
     ctx.config.agent,
-    { signal: controller.signal },
+    {
+      signal: controller.signal,
+      metadata: {
+        chancery_memory_writes: authorAllowed ? "allowed" : "denied",
+      },
+    },
   );
-  // The deadline fired while the turn ran: the abandoned body may not
-  // overwrite the shared pendingLearning.
+  // The deadline fired while the turn ran: the abandoned body's state
+  // moves through the shared state below.
   return answerLoop(ctx, event, posted, {
     controller,
     sessionId: state.sessionId,
     cancelled: isCancelled,
     failedDrafts: state.failedDrafts,
-    recordLearning: (learning) => {
-      state.pendingLearning = learning;
-    },
+    authorAllowed,
   }).then((result) => result.answer);
 }
 
@@ -341,21 +385,18 @@ async function answerLoop(
     sessionId: string;
     cancelled: () => boolean;
     failedDrafts: FailedDraft[];
-    recordLearning: (learning: {
-      source: ObservationSource;
-      content: string;
-    }) => void;
+    authorAllowed: boolean;
   },
 ): Promise<{ answer: string }> {
   const base = replyPrompt({
     persona: ctx.persona,
-    repo: event.repo,
     originalBody:
       posted.kind === "inline"
         ? `${posted.body}\n(file: ${posted.path}, line: ${posted.line})`
         : posted.body,
     authorReply: capReplyText(event.text),
     author: event.authorLogin,
+    authorAllowed: io.authorAllowed,
     humans: ctx.config.humans,
   });
   let errors: string[] = [];
@@ -404,7 +445,7 @@ function correctivePrompt(
         ]),
     "",
     "Reply again with ONLY the corrected JSON object:",
-    `{ "answer": "...", "learning": { "source": "fact" | "insight" | "decision" | "task", "content": "..." } }`,
+    `{ "answer": "..." }`,
   ].join("\n");
 }
 
@@ -433,17 +474,11 @@ function parseRefusalVerdict(
     rejectedHead: outputHead(output),
   };
 }
-// One attempt's validation: the JSON extraction, the reply shape, and the
-// failedDrafts push per refusal. Returns the retry inputs when the
+// One attempt's validation: the JSON extraction and the reply shape,
+// the failedDrafts push per refusal. Returns the retry inputs when the
 // attempt can still be corrected, and the answer when it validated.
 function validateAttempt(
-  io: {
-    failedDrafts: FailedDraft[];
-    recordLearning: (learning: {
-      source: ObservationSource;
-      content: string;
-    }) => void;
-  },
+  io: { failedDrafts: FailedDraft[] },
   attempt: number,
   output: string,
 ): {
@@ -454,7 +489,12 @@ function validateAttempt(
 } {
   const extraction = extractJsonDetailed(output);
   if (!extraction.ok)
-    return parseRefusalVerdict(io, attempt, output, extraction);
+    return parseRefusalVerdict(
+      { failedDrafts: io.failedDrafts },
+      attempt,
+      output,
+      extraction,
+    );
   const parsed = replyOutputSchema.safeParse(extraction.value);
   if (!parsed.success) {
     io.failedDrafts.push({
@@ -472,9 +512,6 @@ function validateAttempt(
     }
     return { retry: true, errors: issues };
   }
-  // The schema's learning is optional: a reply may carry none.
-  if (parsed.data.learning !== undefined)
-    io.recordLearning(parsed.data.learning);
   return { retry: false, errors: [], answer: parsed.data.answer };
 }
 
@@ -545,44 +582,6 @@ async function postShortFailureReply(
         error instanceof Error ? error.message : String(error)
       }`,
     );
-  }
-}
-
-// The observation stores only after the answer landed: a failed post
-// stores nothing, and only an allowed author teaches the bot. Repo-stamped
-// writes need a real cwd the daemon can resolve to this repository's
-// project (a persistent per-repo checkout under the bot's state dir,
-// lazily cloned from the forge-reported clone URL); never fabricate a
-// path or fall back to a text label. The daemon call races a 30s bound: a
-// hung write must give up its semaphore slot, and the answer and journal
-// are unaffected either way. A memory failure (or a cwd the forge cannot
-// resolve) must not fail the reply.
-async function storeObservation(
-  ctx: Ctx,
-  event: ReplyEvent,
-  learning: { source: ObservationSource; content: string },
-): Promise<ObservationSource | undefined> {
-  const { config, forge, memory, logger, metrics } = ctx;
-  try {
-    const shape = await forge.getPullRequest(event.repo, event.pr);
-    const repoCwd = await ensureCanonicalClone({
-      stateDir: config.stateDir,
-      repo: event.repo,
-      cloneUrl: shape.cloneUrl,
-    });
-    await withTimeout(
-      memory.write(learning.source, learning.content, { cwd: repoCwd }),
-      MEMORY_WRITE_TIMEOUT_MS,
-    );
-    metrics.inc("zenigata_memory_observations_total", {
-      source: learning.source,
-    });
-    return learning.source;
-  } catch (error) {
-    logger.error(
-      `memory write failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return undefined;
   }
 }
 
@@ -677,7 +676,6 @@ function replyRecord(
     author: event.authorLogin,
     inReplyTo: event.inReplyTo,
     outcome: state.outcome,
-    learning: state.learning,
     postedCommentId: state.postedCommentId,
     body: state.postedAnswer,
   };
@@ -693,37 +691,7 @@ function replyRecord(
 
 // The race's post legs: the answer rides the race's winner (a timed-out
 // run's late answer refuses to post — the deadline fired the instant the
-// answer landed), the forge post indexes the bot's own comment, and the
-// observation stores only after the answer landed — a failed post stores
-// nothing, and only an allowed author teaches the bot.
-
-// The observation stores only after the answer landed: a failed post
-// stores nothing, and only an allowed author teaches the bot.
-async function settleReplyObservation(
-  ctx: Ctx,
-  event: ReplyEvent,
-  io: {
-    authorAllowed: boolean;
-    settleFailed: () => void;
-    pendingLearning: () =>
-      | {
-          source: ObservationSource;
-          content: string;
-        }
-      | undefined;
-    settleLearning: (learning: ObservationSource | undefined) => void;
-  },
-): Promise<void> {
-  const learning = io.pendingLearning();
-  if (learning === undefined) return;
-  if (!io.authorAllowed) {
-    ctx.logger.info(
-      `dropping the learning from ${event.authorLogin}: not in the allowed logins`,
-    );
-    return;
-  }
-  io.settleLearning(await storeObservation(ctx, event, learning));
-}
+// answer landed) and the forge post indexes the bot's own comment.
 
 // One race's winner: the answer or the failure the timeout (or the run
 // itself) raised. A timed-out run's late answer refuses to post — the
@@ -746,7 +714,6 @@ type ReplyIo = {
   answerPromise: Promise<string>;
   timeout: Promise<never>;
   isCancelled: () => boolean;
-  authorAllowed: boolean;
   postFailureReply: () => Promise<void>;
   acceptAnswer: (answer: string) => void;
   settlePosted: (
@@ -754,10 +721,6 @@ type ReplyIo = {
     postedCommentId?: string,
   ) => void;
   settleFailed: () => void;
-  pendingLearning: () =>
-    | { source: ObservationSource; content: string }
-    | undefined;
-  settleLearning: (learning: ObservationSource | undefined) => void;
 };
 
 async function replyPostLeg(
@@ -790,8 +753,6 @@ async function replyPostLeg(
     );
     await io.postFailureReply();
   }
-
-  await settleReplyObservation(ctx, event, io);
 }
 
 // The repo allowlist guard: a reply for a repository the deployment does
@@ -844,7 +805,7 @@ export async function runReply(
     await settleReplyRun(ctx, event, state);
   }
 
-  return { outcome: state.outcome, learning: state.learning };
+  return { outcome: state.outcome };
 }
 
 // The reply's io wiring: the callbacks that move the run's state between
@@ -869,13 +830,13 @@ function replyIo(
       event,
       io.posted,
       io.hasRecord,
+      io.authorAllowed,
       io.controller,
       io.isCancelled,
       state,
     ),
     timeout: io.timeout,
     isCancelled: io.isCancelled,
-    authorAllowed: io.authorAllowed,
     postFailureReply: io.postFailureReply,
     acceptAnswer: (answer) => {
       state.postedAnswer = capAnswer(answer);
@@ -887,10 +848,6 @@ function replyIo(
     settleFailed: () => {
       state.outcome = "failed";
     },
-    pendingLearning: () => state.pendingLearning,
-    settleLearning: (learning) => {
-      state.learning = learning;
-    },
   };
 }
 // A reply with no record of our own comment takes the no-record path:
@@ -900,10 +857,19 @@ function replyAnswerPromise(
   event: ReplyEvent,
   posted: NonNullable<ReturnType<Ctx["index"]["lookup"]>>,
   hasRecord: boolean,
+  authorAllowed: boolean,
   controller: AbortController,
   isCancelled: () => boolean,
   state: ReplyState,
 ): Promise<string> {
   if (!hasRecord) return Promise.resolve(NO_RECORD_REPLY);
-  return replyAnswerRun(ctx, event, posted, controller, isCancelled, state);
+  return replyAnswerRun(
+    ctx,
+    event,
+    posted,
+    controller,
+    isCancelled,
+    state,
+    authorAllowed,
+  );
 }

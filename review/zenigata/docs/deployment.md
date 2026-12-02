@@ -133,7 +133,6 @@ malformed.
 | `ZENIGATA_EVENT_TOKEN`              | yes      | Bearer token the intake demands on inbound events.                                                                                                                                                                                                                                                                                                                                                      |
 | `ZENIGATA_OPENCODE_URL`             | no       | Base URL of the opencode background service the session driver talks to. The packaged stack composes it from the launcher's own serve port; a deployment that runs the bot against an external serve sets it. Unset means the packaged stack's serve.                                                                                                                                                   |
 | `ZENIGATA_OPENCODE_KEY`             | no       | The opencode service's password. The packaged stack shares one: the launcher hands it to the serve (as its password) and to the bot (as the Basic-auth key, username `opencode`), and mints one when unset, so the packaged stack carries no state-file password dance. A deployment that runs the bot against an external serve sources that serve's password into the secrets file.                   |
-| `ZENIGATA_MEMORY_URL`               | yes      | The full MCP endpoint URL of the memory daemon, query params included (below).                                                                                                                                                                                                                                                                                                                          |
 | `ZENIGATA_REVIEW_TIMEOUT_SECONDS`   | no       | Whole-run deadline; default `1800`. A run that exceeds it reaches no verdict and posts nothing: the journal record is the failure surface, and only a completed review reaches the PR. A review the forge created from an abandoned in-flight post can still land afterwards; the run accepts that, and the adapter SHOULD dedupe posts on `(repo, pr, expectedHeadSha)` (see `docs/forge-adapter.md`). |
 | `ZENIGATA_TURN_POLL_SECONDS`        | no       | Seconds between the session driver's turn-state polls; default `3`. Each poll is one short request; a long turn backs off mildly.                                                                                                                                                                                                                                                                       |
 | `ZENIGATA_TURN_BUDGET_SECONDS`      | no       | Seconds one prompt's turn may run before the driver calls it stuck: it interrupts the turn and the prompt fails; default `900`. The whole-run deadline backstops it.                                                                                                                                                                                                                                    |
@@ -142,23 +141,54 @@ malformed.
 | `ZENIGATA_WORKTREES_DIR`            | no       | Where the bot clones and reviews; default `<state dir>/worktrees`.                                                                                                                                                                                                                                                                                                                                      |
 | `ZENIGATA_RETENTION_WINDOW_SECONDS` | no       | Seconds a finished run's work — its opencode session and the per-PR review worktree — stays on disk before the retention sweep disposes and removes it; default `86400` (24h). The settled run's journal record names the retained work and stamps the settle moment, so the hourly sweep covers pre-restart runs too. `0` disables retention: the run tears its work down the moment it settles.       |
 
-## The memory URL
+## Memory lives in the session (the plugin's wiring)
 
-`ZENIGATA_MEMORY_URL` is the full MCP endpoint URL, query params included, composed by the deployment. It carries the
-shape `http://<host>:<port>/mcp?app=zenigata&initiator=agent`. The `initiator=agent` param is the lineage gate's
-deployment declaration: it tells the memory daemon that writes from this connection are agent-attributed observations.
-Dropping it changes what the daemon refuses, so a deployment that strips the params breaks the memory gateway's contract
-with the daemon. The gateway itself never modifies the URL; it connects to it as given.
+Memory is the reviewer session's own use, not the pipeline's: the runtime's serve composes the operator's memory plugin
+(DV-626), so its sessions get the memory tools every other client gets — recall before the review, a durable learning
+stored with the reply's own turn — and the pipeline holds no memory gateway of its own. A deployment composes the
+plugin's wiring as environment variables; the serve process inherits them and the plugin's registration reads them once,
+at load:
+
+| Variable            | Required | What it composes                                                                                                                                                                                    |
+| ------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MEMORY_DAEMON_URL` | yes      | The daemon's base URL (`http://<host>:<port>`); the plugin appends `/mcp?app=<client>&initiator=<agent>`.                                                                                           |
+| `MEMORY_INITIATOR`  | yes      | `agent` — the lineage gate's declaration that this client's sessions are agent-started.                                                                                                             |
+| `MEMORY_APP`        | yes      | `zenigata` — the client identity the daemon keys sessions by and stamps onto writes.                                                                                                                |
+| `MEMORY_QUEUE_DIR`  | yes      | The capture queue the daemon drains; the plugin enqueues session captures there. It must name the same directory the daemon was composed to read, or nothing ever drains what the sessions capture. |
+
+The plugin composes its MCP connection from these at load; a session's memory call is stamped with the session's own
+directory (`cwd`) and session id (`conversation_id`) before the call reaches the wire — the model cannot forge either.
+The review session sits in the review worktree, so its recall scopes to the repository under review. The reply's answer
+session sits in the repository's canonical clone, so its store scopes to the repository; when the clone or its PR lookup
+fails, the session falls back to the bot's state directory — the write then scopes to nothing and lands wherever the
+deployment's daemon resolves that path — and the answer runs exactly the same way. The reply's allowed-author decision
+rides the session's creation metadata (`chancery_memory_writes`): the plugin refuses a denied session's memory-write
+calls at the client layer, a gate the model's own words cannot bypass, so a reply from a login outside the allowed list
+teaches the store nothing regardless of what its session's prompt said. The store timing is the accepted shape: the
+answer session writes its observation before it posts the answer, so a forge post that later fails leaves the
+observation stored — the learning is what the session judged durable, and the run that carried it still settles on its
+own legs.
+
+### What an outage costs
+
+A deployment that ships none of the wiring loses nothing else: the plugin's load fails, the serve logs the named line —
+`failed to load plugin`, with the plugin at its `<runtime>/share/opencode/plugins/memory` path and the cause the
+plugin's own config read dying loudly ( `[memory] no <variable>: set <MEMORY_*> env var, ...client.json`, the first
+wiring variable it could not find) — the sessions run with no memory tools, and the review and the replies land exactly
+as without memory. The review's own prompt tells the session a failed or empty recall changes nothing, and the daemon's
+failure itself reads in the serve's log at its default verbosity (the `mcp http request failed` line naming the `memory`
+server); degradation never fails a run. `zenigata --check-config` (below) checks the wiring's presence and shape —
+including a `MEMORY_DAEMON_URL` trailing slash, which the plugin's string-concatenated MCP path cannot serve — so a
+deployment that means to carry memory finds its miss before the bot starts.
 
 ### Where the daemon must run
 
-The memory gateway stamps each write with a project by handing the daemon a filesystem path — a git checkout of the
-repository (the per-repo checkouts live under `<stateDir>/canonical-clones/`) — and the daemon resolves the project from
-that path on the host it runs on. The path only resolves if the daemon can see it: deploy the daemon on the same host as
-zenigata, or on a host sharing the filesystem that holds the bot's state directory. On a split deployment where the
-daemon cannot see the bot's paths, a write files with no project and recall cannot scope it; nothing fails loudly. A
-daemon that maintains its own checkouts of the served repositories removes this constraint; until that exists,
-co-location or a shared filesystem is part of this URL's contract.
+The plugin stamps each recall and store with a filesystem path — the review worktree under `<stateDir>/worktrees/` or
+the per-repo checkout under `<stateDir>/canonical-clones/` — and the daemon resolves the project from that path on the
+host it runs on. The path only resolves if the daemon can see it: deploy the daemon on the same host as zenigata, or on
+a host sharing the filesystem that holds the bot's state directory. On a split deployment where the daemon cannot see
+the bot's paths, a write files with no project and recall cannot scope it; nothing fails loudly. Co-location or a shared
+filesystem is part of this wiring's contract.
 
 ## What a deployment wires
 
@@ -168,19 +198,20 @@ service manager and provides the rest:
 - **One service for the pair.** The launcher starts the opencode serve inside the package's own config layout, then
   execs the bot in the foreground, so one service carries the whole stack, a stop or a crash takes both, and a restart
   on failure loops the pair. `git`, `node`, and the serve ride the package's own PATH.
-- **The environment above.** `ZENIGATA_ALLOWED_LOGINS`, `ZENIGATA_ADAPTER_URL`, `ZENIGATA_FORGE_URL`, and
-  `ZENIGATA_MEMORY_URL` have no defaults. Lists are comma-joined; an empty `ZENIGATA_ALLOWED_LOGINS` fails at boot, and
-  an unset `ZENIGATA_ALLOWED_REPOS` means every repository. `OPENCODE_SERVE_PORT` (default `8473`) sets the serve's
-  loopback port.
-- **The memory URL's lineage.** `ZENIGATA_MEMORY_URL` must carry `app=zenigata&initiator=agent`. Without
-  `initiator=agent` the daemon's lineage gate refuses every observation write and the bot silently never learns.
-  `zenigata --check-config` (below) checks both parameters.
+- **The environment above.** `ZENIGATA_ALLOWED_LOGINS`, `ZENIGATA_ADAPTER_URL`, `ZENIGATA_FORGE_URL`, and the memory
+  plugin's wiring (`MEMORY_DAEMON_URL`, `MEMORY_INITIATOR`, `MEMORY_APP`, `MEMORY_QUEUE_DIR`) have no defaults. Lists
+  are comma-joined; an empty `ZENIGATA_ALLOWED_LOGINS` fails at boot, and an unset `ZENIGATA_ALLOWED_REPOS` means every
+  repository. `OPENCODE_SERVE_PORT` (default `8473`) sets the serve's loopback port.
+- **The memory plugin's lineage.** `MEMORY_INITIATOR` must carry `agent` and `MEMORY_APP` must carry `zenigata`.
+  `zenigata --check-config` (below) checks the wiring's presence and both declarations.
 - **Secrets from a file the service manager reads**, never from the Nix store: `ZENIGATA_EVENT_TOKEN`,
   `ZENIGATA_ADAPTER_TOKEN`, and every credential the deployment's own config reads from the environment.
 - **A private state directory** at `ZENIGATA_STATE_DIR`, mode `0700`: the journal holds review bodies and failure
   messages, and the review worktrees' `.git/config` carries the credentialed clone URL for the whole run. Set `HOME` to
   the same directory so the serve's own database and session records land inside it.
-- **The deployment's config file**, when it has one: see the config layering below.
+- **The deployment's config file**, when it has one: see the config layering below. The daemon-rendered memory floor's
+  rule file rides the config's `instructions` route the same way the operator's own client carries it: the deployment
+  composes the rendered file beside its `opencode.jsonc` and names it there.
 
 ### The persona override
 

@@ -50,6 +50,15 @@
   nodejs_24,
   git,
   opencodeAssets,
+  # The memory client's opencode plugin (DV-626): the reviewer session
+  # carries the operator's session experience, and the plugin is how the
+  # serve's sessions get it — the memory tools registered as an MCP server,
+  # the session-start injection, the cwd and conversation stamping, and
+  # the floor's own rule file route. Composed as a configured plugin entry
+  # below; the deployment's wiring (MEMORY_DAEMON_URL, MEMORY_INITIATOR,
+  # MEMORY_APP, MEMORY_QUEUE_DIR) decides whether it loads — without it the
+  # serve logs the named plugin-load failure and rides on without memory.
+  memoryStorePlugin,
 }:
 
 let
@@ -146,8 +155,20 @@ let
     # deployment's own config shell key overrides it. /bin/sh is bash on
     # the NixOS hosts this runtime deploys to.
     shell = "/bin/sh";
+    # The memory plugin, configured (DV-626): the reviewer session carries
+    # the operator's session experience, so the memory client loads into
+    # this serve like it loads into the operator's own. The entry names the
+    # plugin folder in the store (a configured entry must name a
+    # directory); what a deployment composes for it in its environment —
+    # MEMORY_DAEMON_URL, MEMORY_INITIATOR, MEMORY_APP, MEMORY_QUEUE_DIR —
+    # decides whether the registration finds the daemon. An environment
+    # that ships no wiring loads the plugin to its failure, which the
+    # serve logs by name and the review rides on without memory. The
+    # PRJ-535 posture above is the floor's decision surface for OTHER
+    # plugins; this entry is zenigata's own reviewer experience, the same
+    # layer as the agent definition and the skills tree.
+    plugins = [ "${memoryStorePlugin}/share/opencode/plugins/memory" ];
   };
-
   runtimeConfigJson = writeText "opencode.json" (builtins.toJSON runtimeConfig);
 
   # The serve's config home: one derivation, plain symlink composition.

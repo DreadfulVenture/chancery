@@ -452,13 +452,16 @@ class OpenCodeSessionDriver implements SessionDriver {
   async createSession(
     directory: string,
     agent: string,
-    opts?: { signal?: AbortSignal },
+    opts?: {
+      signal?: AbortSignal;
+      metadata?: Record<string, unknown>;
+    },
   ): Promise<string> {
     const created = await this.client.session.create(
       {
         location: { directory },
         agent,
-        metadata: { chancery_origin: originRecord(null) },
+        metadata: { chancery_origin: originRecord(null), ...opts?.metadata },
         permissions: UNATTENDED_PERMISSIONS,
       },
       { signal: opts?.signal },

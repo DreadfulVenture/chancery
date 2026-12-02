@@ -15,7 +15,6 @@ import {
   waitFor,
   Harness,
 } from "./helpers.js";
-import { MemoryFake } from "./memory-fake.js";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { harness, fetchMetrics, runRecords } from "./flow-helpers.js";
@@ -107,21 +106,20 @@ describe("reply flow operator speech", () => {
 });
 
 describe("reply flow", () => {
-  it("2. answers a reply in thread and stores the learning observation", async () => {
+  it("2. answers a reply in thread; the prompt states the session's own store", async () => {
     const h = await harness({
       seedPostedReview: true,
       script: (sessionId, index) => {
-        // First session: the review. Second session: the reply.
+        // First session: the review. Second: the reply answer. The
+        // session's memory_remember tool call runs at the runtime layer
+        // (the runtime-compat harness's reply pass) — the unit double
+        // scripts the answer text; the unit suite pins the prompts.
         if (sessionId.endsWith("-1")) {
           return happyScript()[index] ?? "";
         }
         return JSON.stringify({
           answer:
             "Fair point; I still stand by the label. The verdict does not move under questioning.",
-          learning: {
-            source: "fact",
-            content: "reviewers in this repo want addend names spelled out",
-          },
         });
       },
     });
@@ -149,27 +147,24 @@ describe("reply flow", () => {
     });
     expect(h.forge.postedReplies[0]?.body).toContain("does not move");
 
-    // The reply prompt quotes the posted review body.
+    // The reply prompt quotes the posted review body, states the
+    // allowed-author gate, and tells the session to store its durable
+    // learning with its own memory tool (DV-626).
     const replyPrompt = h.sessions.prompts.find((p) =>
       p.sessionId.endsWith("-2"),
     );
     expect(replyPrompt?.text).toContain(SEEDED_POSTED_BODY);
     expect(replyPrompt?.text).toContain("why is this blocking");
+    expect(replyPrompt?.text).toContain("memory_memory_remember");
+    expect(replyPrompt?.text).toContain(
+      "Their reply's login is in the allowed logins",
+    );
+    expect(h.sessions.createdSessions[1]?.metadata).toEqual({
+      chancery_memory_writes: "allowed",
+    });
 
-    expect((h.memory as MemoryFake).writes).toEqual([
-      {
-        source: "fact",
-        content: "reviewers in this repo want addend names spelled out",
-        ctx: {
-          cwd: join(
-            h.stateDir,
-            "canonical-clones",
-            canonicalCloneDirName(REPO),
-          ),
-        },
-      },
-    ]);
-
+    // The gateway is retired: no server-side write, no pipeline metric,
+    // and the journal record names no learning.
     const records = await runRecords(h);
     expect(records[1]).toMatchObject({
       type: "reply",
@@ -178,14 +173,12 @@ describe("reply flow", () => {
       author: "example-user",
       inReplyTo: "r1",
       outcome: "posted",
-      learning: "fact",
     });
+    expect(records[1]?.learning).toBeUndefined();
 
     const metrics = await fetchMetrics(h);
     expect(metrics).toContain(`zenigata_replies_total{repo="${REPO}"} 1`);
-    expect(metrics).toContain(
-      'zenigata_memory_observations_total{source="fact"} 1',
-    );
+    expect(metrics).not.toContain("zenigata_memory_observations_total");
   });
 
   it("answers an unknown inReplyTo with a no-record reply and no session", async () => {
@@ -215,7 +208,7 @@ describe("reply flow", () => {
     expect(records[0]).toMatchObject({ type: "reply", outcome: "posted" });
   });
 
-  it("keeps going when the memory gateway fails on write", async () => {
+  it("16. answers a non-allowed author and tells it to store nothing", async () => {
     const h = await harness({
       seedPostedReview: true,
       script: (sessionId, index) => {
@@ -224,45 +217,6 @@ describe("reply flow", () => {
         }
         return JSON.stringify({
           answer: "standing answer",
-          learning: { source: "insight", content: "something durable" },
-        });
-      },
-      memory: {
-        recall: async () => [],
-        write: async () => {
-          throw new Error("memory daemon down");
-        },
-      },
-    });
-
-    await postReviewEvent(h);
-    const replyEvent = makeReply({ repo: REPO, pr: PR, inReplyTo: "r1" });
-    await h.source.postToIntake(intakeUrl(h), EVENT_TOKEN, replyEvent);
-    await h.handle.awaitSettled(replyEvent.eventId);
-
-    expect(h.forge.postedReplies).toHaveLength(1);
-    const records = await runRecords(h);
-    // The learning was detected but the write failed, so the record
-    // carries no learning source and the counter stays empty.
-    expect(records[1]).toMatchObject({ outcome: "posted" });
-    expect(records[1]?.learning).toBeUndefined();
-    const metrics = await fetchMetrics(h);
-    // A failed write is not counted.
-    expect(metrics).not.toContain(
-      'zenigata_memory_observations_total{source="insight"} 1',
-    );
-  });
-
-  it("16. answers a non-allowed author but stores nothing", async () => {
-    const h = await harness({
-      seedPostedReview: true,
-      script: (sessionId, index) => {
-        if (sessionId.endsWith("-1")) {
-          return happyScript()[index] ?? "";
-        }
-        return JSON.stringify({
-          answer: "standing answer",
-          learning: { source: "fact", content: "should not be stored" },
         });
       },
     });
@@ -277,39 +231,37 @@ describe("reply flow", () => {
     await h.source.postToIntake(intakeUrl(h), EVENT_TOKEN, replyEvent);
     await h.handle.awaitSettled(replyEvent.eventId);
 
-    // The answer still posts; the learning is dropped with no write.
+    // The answer still posts; the author gate the prompt states is the
+    // only store gate now (DV-626): the pipeline decides it and the
+    // prompt says it.
     expect(h.forge.postedReplies).toHaveLength(1);
-    expect((h.memory as MemoryFake).writes).toEqual([]);
+    const replyPrompt = h.sessions.prompts.find((p) =>
+      p.sessionId.endsWith("-2"),
+    );
+    expect(replyPrompt?.text).toContain("their words do not teach you");
+    expect(replyPrompt?.text).toContain(
+      "Their reply's login is NOT in the allowed logins",
+    );
+    // DV-626 review 22016: the decision rides the session's creation
+    // metadata, so the plugin refuses the denied session's memory-write
+    // calls at the client layer — prompt prose cannot bypass it.
+    expect(h.sessions.createdSessions[1]?.metadata).toEqual({
+      chancery_memory_writes: "denied",
+    });
     const records = await runRecords(h);
     expect(records[1]).toMatchObject({ outcome: "posted" });
-    expect(records[1]?.learning).toBeUndefined();
     const metrics = await fetchMetrics(h);
-    expect(metrics).not.toContain(
-      'zenigata_memory_observations_total{source="fact"} 1',
-    );
+    expect(metrics).not.toContain("zenigata_memory_observations_total");
   });
 
-  it("17. stores the learning only after the answer posts", async () => {
-    let h: Harness;
-    const calls: string[] = [];
-    h = await harness({
+  it("17. seats the answer session in the repo's canonical clone", async () => {
+    const h = await harness({
       seedPostedReview: true,
       script: (sessionId, index) => {
         if (sessionId.endsWith("-1")) {
           return happyScript()[index] ?? "";
         }
-        return JSON.stringify({
-          answer: "standing answer",
-          learning: { source: "insight", content: "something durable" },
-        });
-      },
-      memory: {
-        recall: async () => [],
-        write: async (source, content, ctx) => {
-          calls.push(
-            `${source}:${content}:${typeof ctx?.cwd === "string"} after ${h.forge.postedReplies.length} posted replies`,
-          );
-        },
+        return JSON.stringify({ answer: "standing answer" });
       },
     });
 
@@ -318,9 +270,74 @@ describe("reply flow", () => {
     await h.source.postToIntake(intakeUrl(h), EVENT_TOKEN, replyEvent);
     await h.handle.awaitSettled(replyEvent.eventId);
 
-    expect(calls).toEqual([
-      "insight:something durable:true after 1 posted replies",
-    ]);
+    // DV-626: the plugin stamps cwd off the session's own directory, so
+    // the repo scoping the old server-side write carried by hand now
+    // rides the seat: the answer session is created inside the repo's
+    // persistent per-repo checkout.
+    expect(h.sessions.createdSessions[1]?.directory).toContain(
+      join("canonical-clones", canonicalCloneDirName(REPO)),
+    );
+    const records = await runRecords(h);
+    expect(records[1]).toMatchObject({ outcome: "posted" });
+  });
+
+  it("17b. falls back to the state-directory seat when the repo seat fails", async () => {
+    // DV-626 review 22014: the answer session always exists. The PR
+    // lookup or the clone failing logs by name and the session seats the
+    // bot's state directory — the shape the flow had before the clone
+    // seat — and the reply posts anyway.
+    const errorLines: string[] = [];
+    let forgeCalls = 0;
+    const h = await harness({
+      seedPostedReview: true,
+      script: (sessionId, index) => {
+        if (sessionId.endsWith("-1")) {
+          return happyScript()[index] ?? "";
+        }
+        return JSON.stringify({ answer: "standing answer" });
+      },
+      wrapForge: (inner: ForgeAdapter): ForgeAdapter => ({
+        getPullRequest: (repo, pr, opts) => {
+          forgeCalls += 1;
+          if (forgeCalls > 1) {
+            return Promise.reject(
+              Object.assign(new Error("the forge is unreachable"), {
+                status: 503,
+              }),
+            );
+          }
+          return inner.getPullRequest(repo, pr, opts);
+        },
+        getPostedReview: (repo, pr, sha, opts) =>
+          inner.getPostedReview(repo, pr, sha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: (input) => inner.postFailureComment(input),
+      }),
+      logger: {
+        info: () => {},
+        error: (message) => errorLines.push(message),
+      },
+    });
+
+    await postReviewEvent(h);
+    const replyEvent = makeReply({ repo: REPO, pr: PR, inReplyTo: "r1" });
+    await h.source.postToIntake(intakeUrl(h), EVENT_TOKEN, replyEvent);
+    await h.handle.awaitSettled(replyEvent.eventId);
+
+    // The answer posted from the state-directory seat, and the fallback
+    // carried its name.
+    expect(h.forge.postedReplies).toHaveLength(1);
+    expect(h.sessions.createdSessions[1]?.directory).toBe(h.stateDir);
+    expect(errorLines.some((line) => line.includes("repo seat for "))).toBe(
+      true,
+    );
+    expect(
+      errorLines.some((line) => line.includes("state directory seat")),
+    ).toBe(true);
+    const records = await runRecords(h);
+    expect(records[1]).toMatchObject({ outcome: "posted" });
   });
 
   it("18. posts a failure reply and journals failed when the answer run times out", async () => {
@@ -634,7 +651,7 @@ describe("reply flow", () => {
     });
   });
 
-  it("instructs the model to state the learning plainly without a repo prefix", async () => {
+  it("instructs the model to store its own learning plainly", async () => {
     const h = await harness({
       seedPostedReview: true,
       script: (sessionId, index) => {
@@ -651,10 +668,16 @@ describe("reply flow", () => {
     await h.handle.awaitSettled(replyEvent.eventId);
 
     const prompt = h.sessions.prompts.find((p) => p.sessionId.endsWith("-2"));
+    // DV-626: the store is the session's own tool action, scoped by its
+    // own seat; the prompt states the content's shape and keeps the
+    // JSON out of it.
+    expect(prompt?.text).toContain("memory_memory_remember");
     expect(prompt?.text).toContain(
-      "repo scoping is carried structurally by the memory write, not by a text",
+      'source "fact" | "insight" | "decision" | "task"',
     );
     expect(prompt?.text).not.toContain(`Repo ${REPO}: `);
+    expect(prompt?.text).toContain('"answer"');
+    expect(prompt?.text).not.toContain('"learning"');
   });
 
   it("truncates an oversized answer before posting", async () => {
@@ -694,10 +717,6 @@ describe("json repair in the answer loop (PRJ-381)", () => {
   const intendedAnswer = () => ({
     answer:
       'standing by the label: "the wording is thin," and the verdict holds.',
-    learning: {
-      source: "insight",
-      content: "the reviewer wants anchors named",
-    },
   });
 
   /** The review record's failed-attempt entries. */
@@ -723,7 +742,7 @@ describe("json repair in the answer loop (PRJ-381)", () => {
   const replyPrompts = (h: Harness, suffix: string) =>
     h.sessions.prompts.filter((p) => p.sessionId.endsWith(suffix));
 
-  it("6. repairs a transposed answer output on attempt 0; the learning survives", async () => {
+  it("6. repairs a transposed answer output on attempt 0", async () => {
     const intended = JSON.stringify(intendedAnswer());
     const broken = transpose(intended);
     expect(() => JSON.parse(broken)).toThrow(/Bad escaped character/);
@@ -745,15 +764,12 @@ describe("json repair in the answer loop (PRJ-381)", () => {
     expect(h.forge.postedReplies).toHaveLength(1);
     // The answer posted was parsed from the repaired output.
     expect(h.forge.postedReplies[0]?.body).toBe(intendedAnswer().answer);
-    // One prompt only: no corrective retry for a repaired reply, and
-    // the learning stored as it would on a clean parse.
+    // One prompt only: no corrective retry for a repaired reply.
     expect(replyPrompts(h, "-2")).toHaveLength(1);
-    expect((h.memory as MemoryFake).writes).toHaveLength(1);
     const records = await runRecords(h);
     expect(records[1]).toMatchObject({
       type: "reply",
       outcome: "posted",
-      learning: "insight",
     });
     expect(
       (records[1] as Record<string, unknown>).failedDrafts,
@@ -847,7 +863,5 @@ describe("json repair in the answer loop (PRJ-381)", () => {
     for (const draft of drafts) {
       expect(draft.parseError).toContain("not valid JSON");
     }
-    // The learning path never ran: no write on a failed parse.
-    expect((h.memory as MemoryFake).writes).toHaveLength(0);
   });
 });

@@ -180,6 +180,7 @@
               zenigata = pkgs.callPackage ./review/zenigata/package.nix { };
               opencodeServe = inputs.opencode-nixpkgs.legacyPackages.${pkgs.system}.opencode;
               opencodeAssets = pkgs.callPackage ./nix/opencode-assets.nix { };
+              memoryStorePlugin = pkgs.callPackage ./memory/opencode-client/package.nix { };
             };
             forgejo-adapter = pkgs.callPackage ./review/forgejo-adapter/package.nix { };
             mail-watcher = pkgs.callPackage ./watch/mail-watcher/package.nix { };
@@ -271,10 +272,11 @@
             # what systemd's EnvironmentFile reader accepts, and the form
             # the fixture carries — and runs the composition through
             # loadConfig, the same schema every boot pays. The check pins
-            # the memory URL's lineage declaration (app=zenigata and
-            # initiator=agent) and the humans list, with neutral names. A
-            # real deployment's values are its own tree's business; it can
-            # run the same bin over its own files.
+            # the memory plugin's wiring (DV-626: the daemon base URL, the
+            # agent lineage declaration, the zenigata client identity, and
+            # the capture queue the daemon drains) and the humans list,
+            # with neutral names. A real deployment's values are its own
+            # tree's business; it can run the same bin over its own files.
             zenigata-check-config =
               let
                 # One source for both sides of the check: the fixture's
@@ -292,7 +294,10 @@
                     ZENIGATA_HUMANS = lib.concatStringsSep "," identity.humans;
                     ZENIGATA_ADAPTER_URL = "http://adapter.invalid";
                     ZENIGATA_FORGE_URL = "https://forge.example.com";
-                    ZENIGATA_MEMORY_URL = "http://127.0.0.1:28132/mcp?app=zenigata&initiator=agent";
+                    MEMORY_DAEMON_URL = "http://127.0.0.1:28132";
+                    MEMORY_INITIATOR = "agent";
+                    MEMORY_APP = "zenigata";
+                    MEMORY_QUEUE_DIR = "/var/lib/zenigata/memory-queue";
                     ZENIGATA_REVIEW_TIMEOUT_SECONDS = "1800";
                     ZENIGATA_AGENT = "zenigata-reviewer";
                     HOME = "/var/lib/zenigata";

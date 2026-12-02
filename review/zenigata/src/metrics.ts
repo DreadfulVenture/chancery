@@ -35,12 +35,6 @@ const FAMILIES: Array<CounterDef | HistogramDef> = [
     labels: ["repo"],
   },
   {
-    kind: "counter",
-    name: "zenigata_memory_observations_total",
-    help: "Observations written through the memory gateway, by source.",
-    labels: ["source"],
-  },
-  {
     kind: "histogram",
     name: "zenigata_review_phase_seconds",
     help: "Duration of review pipeline phases in seconds.",

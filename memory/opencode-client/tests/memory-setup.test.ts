@@ -18,6 +18,101 @@ test("the memory server is registered as the plugin loads", async () => {
   );
 });
 
+test("a deployment declares its client identity", async () => {
+  // The registry keys sessions on the pair the daemon sees, so the
+  // declared app rides the MCP URL and every capture row together.
+  await withDaemon(
+    () => SILENT,
+    async ({ fire, sessionHooks, sessions, mcp }) => {
+      assert.match(mcp.memory.url, /app=zenigata&/);
+      sessions.set("s-app", { metadata: {} });
+      await fire(sessionHooks, "prompt", {
+        sessionID: "s-app",
+        messageID: "um-1",
+        prompt: { text: "this is a long enough test prompt message" },
+      });
+      const user = queued().find(
+        (line) => line.role === "user" && line.conversation_id === "s-app",
+      );
+      assert.equal(user?.app, "zenigata");
+    },
+    { app: "zenigata" },
+  );
+});
+
+test("MEMORY_APP overrides the client.json declaration", async () => {
+  process.env.MEMORY_APP = "zenigata";
+  try {
+    await withDaemon(
+      () => SILENT,
+      async ({ mcp }) => {
+        assert.match(mcp.memory.url, /app=zenigata&/);
+      },
+      { app: "other-app" },
+    );
+  } finally {
+    delete process.env.MEMORY_APP;
+  }
+});
+
+test("a seat-denied session's memory writes refuse at the client layer", async () => {
+  // DV-626 review 22016: the creation seat's decision rides the session
+  // metadata, and a denied session's write calls die at the before-hook —
+  // a gate the model's own words cannot bypass — while its reads run on.
+  await withDaemon(
+    () => SILENT,
+    async ({ fire, toolHooks, sessions }) => {
+      sessions.set("s-denied", {
+        metadata: { chancery_memory_writes: "denied" },
+      });
+      sessions.set("s-allowed", {
+        metadata: { chancery_memory_writes: "allowed" },
+      });
+      sessions.set("s-unmarked", { metadata: {} });
+
+      await assert.rejects(
+        fire(toolHooks, "execute.before", {
+          sessionID: "s-denied",
+          id: "c1",
+          tool: "memory_memory_remember",
+          input: { content: "x", source: "fact" },
+        }),
+        /memory writes are denied/,
+        "the denied session's store refused at the hook",
+      );
+      await assert.rejects(
+        fire(toolHooks, "execute.before", {
+          sessionID: "s-denied",
+          id: "c2",
+          tool: "memory_memory_update",
+          input: { id: "x", content: "y" },
+        }),
+        /memory writes are denied/,
+        "the denied session's update refused at the hook",
+      );
+      await fire(toolHooks, "execute.before", {
+        sessionID: "s-denied",
+        id: "c3",
+        tool: "memory_memory_recall",
+        input: { query: "q" },
+      });
+      // An allowed or unmarked session's writes pass untouched.
+      await fire(toolHooks, "execute.before", {
+        sessionID: "s-allowed",
+        id: "c4",
+        tool: "memory_memory_remember",
+        input: { content: "x", source: "fact" },
+      });
+      await fire(toolHooks, "execute.before", {
+        sessionID: "s-unmarked",
+        id: "c5",
+        tool: "memory_memory_remember",
+        input: { content: "x", source: "fact" },
+      });
+    },
+  );
+});
+
 test("a prompt is captured and persists no synthetic", async () => {
   // Nothing rides message arrival: capture is the only prompt-time work,
   // and the retired channels (/nudge, /tool-recall) never fire.

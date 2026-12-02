@@ -13,7 +13,14 @@ export interface SessionDriver {
   createSession(
     directory: string,
     agent: string,
-    opts?: { signal?: AbortSignal },
+    /** The caller's signal cuts in-flight calls; `metadata` merges under
+     * the driver's own `chancery_origin` record — the creation seat's
+     * extra declarations (DV-626: the memory-write gate), read by the
+     * plugin the session runs with. */
+    opts?: {
+      signal?: AbortSignal;
+      metadata?: Record<string, unknown>;
+    },
   ): Promise<string>;
   /** Send one prompt and wait for the turn to finish. */
   prompt(

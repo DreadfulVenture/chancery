@@ -42,9 +42,6 @@ import type {
   PendingReviewRequest,
 } from "../src/contracts/forge.js";
 import type { SessionDriver } from "../src/contracts/session.js";
-import type { MemoryGateway } from "../src/contracts/memory.js";
-import { MemoryFake } from "./memory-fake.js";
-
 const exec = promisify(execFile);
 
 export const REPO = "acme/widget";
@@ -224,7 +221,6 @@ export interface Harness {
   handle: ServerHandle;
   forge: ForgeDouble;
   sessions: SessionDouble;
-  memory: MemoryGateway;
   source: ForgeEventSource;
   config: Config;
   fixture: GitFixture;
@@ -242,7 +238,6 @@ export interface HarnessOptions {
   forgeOverrides?: Partial<SeededPr>;
   /** Extra seeded PRs (same fixture diff/refs) for cross-PR scenarios. */
   extraPrs?: Array<{ repo: string; pr: number }>;
-  memory?: MemoryGateway;
   env?: Record<string, string | undefined>;
   /**
    * Seed the double with the review the session "posted" through its
@@ -317,7 +312,6 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
     forge.setPendingReviewRequest(request.repo, request.pr, request.pending);
   }
   const sessions = new SessionDouble(options.script);
-  const memory = options.memory ?? new MemoryFake();
 
   const env: Record<string, string | undefined> = {
     ZENIGATA_STATE_DIR: stateDir,
@@ -329,7 +323,6 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
     ZENIGATA_ADAPTER_TOKEN: "adapter-secret",
     ZENIGATA_EVENT_TOKEN: EVENT_TOKEN,
     ZENIGATA_OPENCODE_URL: "http://opencode.invalid",
-    ZENIGATA_MEMORY_URL: "http://memory.invalid",
     ZENIGATA_LISTEN_PORT: "0",
     ...options.env,
   };
@@ -359,7 +352,6 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
   const deps: ServerDeps = {
     forge: forgeForServer,
     sessions: sessionsForServer,
-    memory,
   };
   if (options.sweepNowMs !== undefined) {
     deps.sweepClock = { now: () => options.sweepNowMs as number };
@@ -378,7 +370,6 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
     handle,
     forge,
     sessions,
-    memory,
     source: new ForgeEventSource(),
     config,
     fixture,

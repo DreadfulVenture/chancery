@@ -4,15 +4,15 @@
  * file, and the identity list that deployment carries. The flake's
  * `zenigata-check-config` check runs it over a fixture deployment. This
  * module composes the first two the way a deployed boot composes them —
- * the secrets file layered over the plain environment — and validates the composition through loadConfig, the same schema every
- * boot pays. The check pins the lineage declaration: the memory URL
- * must carry `app=zenigata&initiator=agent`, the shape docs/deployment.md
- * pins. The `initiator` value is how the deployment tells the gate its
- * conversations are agent-started: the gate reads a conversation it has
- * not seen as the agent-lineage class (`unanchored`) on a declared
- * connection, as `absent` on an undeclared one. The observation grant is
- * the same either way; the class the conversation carries and the
- * refusal its non-observation writes get are what differ.
+ * the secrets file layered over the plain environment — and validates the
+ * composition through loadConfig, the same schema every
+ * boot pays. The check pins the memory plugin's wiring (DV-626): the
+ * serve's plugin composes its MCP endpoint, lineage declaration, client
+ * identity, and capture queue from the deployment's environment, and the
+ * lineage declaration reads `MEMORY_INITIATOR=agent` — the same shape
+ * docs/deployment.md pins. Without a daemon URL the plugin fails its
+ * load by name and the memory legs are inert, so the deployment declares
+ * them here the way it declares every other surface.
  */
 
 import { readFileSync } from "node:fs";
@@ -105,9 +105,67 @@ export function readIdentityExpectations(path: string): IdentityExpectations {
 }
 
 /**
+ * The memory plugin's wiring check (DV-626): the serve loads the memory
+ * client the runtime floor composes, and the deployment's environment is
+ * what its registration finds. The daemon base URL and the capture queue
+ * are required — without the queue no daemon drains what the sessions
+ * enqueue — and the declarations are the ones the registry keys on.
+ */
+function checkMemoryWiring(
+  bootEnvironment: Record<string, string | undefined>,
+): string[] {
+  const failures: string[] = [];
+  const memoryDaemonUrl = bootEnvironment.MEMORY_DAEMON_URL ?? "";
+  if (!memoryDaemonUrl.trim()) {
+    failures.push(
+      "MEMORY_DAEMON_URL must name the memory daemon's base URL: without it the memory plugin fails its load by name and every memory leg is inert",
+    );
+  } else {
+    const trimmed = memoryDaemonUrl.trim();
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error(`scheme ${parsed.protocol}`);
+      }
+    } catch {
+      failures.push(
+        "MEMORY_DAEMON_URL is not an http(s) URL the memory plugin can compose its MCP endpoint from",
+      );
+    }
+    if (trimmed.endsWith("/")) {
+      // The plugin composes its MCP endpoint by string concatenation, so
+      // a trailing slash builds a double-slash path the daemon's router
+      // may not serve; reject the shape, naming the variable (DV-626
+      // review 22018).
+      failures.push(
+        "MEMORY_DAEMON_URL must not carry a trailing slash: the plugin appends its /mcp path itself, so http://host:port/ composes http://host:port//mcp",
+      );
+    }
+  }
+  if (!(bootEnvironment.MEMORY_QUEUE_DIR ?? "").trim()) {
+    failures.push(
+      "MEMORY_QUEUE_DIR must name the capture queue the daemon drains: the plugin enqueues session captures there, and a queue nothing reads loses them silently",
+    );
+  }
+  if (
+    (bootEnvironment.MEMORY_INITIATOR ?? "").trim().toLowerCase() !== "agent"
+  ) {
+    failures.push(
+      "MEMORY_INITIATOR must carry agent: without the declaration an unseen conversation reads as class 'absent' instead of the agent-lineage class, which changes the conversation's attribution class and the refusal its non-observation writes get — the observation grant itself is the same either way",
+    );
+  }
+  if ((bootEnvironment.MEMORY_APP ?? "").trim() !== "zenigata") {
+    failures.push(
+      "MEMORY_APP must carry zenigata: the daemon keys sessions and stamps writes by the client the connection declares, and the review bot's registry rows are the reviewer session's own",
+    );
+  }
+  return failures;
+}
+
+/**
  * Validate one rendered deployment the boot path validates itself: the
- * composition must load clean, its memory URL must carry the lineage
- * gate's declaration, and the identity list must equal the array the
+ * composition must load clean, the memory plugin's wiring must carry the
+ * lineage declaration, and the identity list must equal the array the
  * deployment expects — the expectation pins what the environment
  * actually carries, not what a condition happened to produce.
  */
@@ -118,44 +176,30 @@ export function checkRenderedConfig(input: {
 }): ConfigCheckResult {
   const failures: string[] = [];
   const bootEnvironment = { ...input.rendered, ...input.secrets };
-  let config: Config | undefined;
   try {
-    config = loadConfig(bootEnvironment);
+    const config = loadConfig(bootEnvironment);
+    failures.push(
+      ...checkMemoryWiring(bootEnvironment),
+      ...identityFailures(config.humans, input.want.humans),
+    );
+    return { config, failures };
   } catch (error) {
     failures.push(
       `the composed boot environment fails boot-time validation: ${
         error instanceof Error ? error.message : String(error)
       }`,
     );
-  }
-  if (config === undefined) {
     return { failures };
   }
-  let memoryUrl: URL;
-  try {
-    memoryUrl = new URL(bootEnvironment.ZENIGATA_MEMORY_URL ?? "");
-  } catch {
-    // An unparsable URL already failed loadConfig's own schema, and the
-    // named failure above is the one the operator fixes; the lineage
-    // check has nothing further to say about it.
-    return { config, failures };
+}
+
+function identityFailures(got: string[], want: string[]): string[] {
+  if (JSON.stringify(got) === JSON.stringify(want)) {
+    return [];
   }
-  if (memoryUrl.searchParams.get("app") !== "zenigata") {
-    failures.push(
-      "ZENIGATA_MEMORY_URL must carry app=zenigata: the daemon stamps the client name off the connection, and docs/deployment.md pins the shape <host>:<port>/mcp?app=zenigata&initiator=agent",
-    );
-  }
-  if (memoryUrl.searchParams.get("initiator") !== "agent") {
-    failures.push(
-      "ZENIGATA_MEMORY_URL must carry initiator=agent: without the declaration an unseen conversation reads as class 'absent' instead of the agent-lineage class, which changes the conversation's attribution class and the refusal its non-observation writes get — the observation grant itself is the same either way",
-    );
-  }
-  if (JSON.stringify(config.humans) !== JSON.stringify(input.want.humans)) {
-    failures.push(
-      `the identity list 'humans' rendered as ${JSON.stringify(config.humans)}, wanted ${JSON.stringify(input.want.humans)}`,
-    );
-  }
-  return { config, failures };
+  return [
+    `the identity list 'humans' rendered as ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`,
+  ];
 }
 
 /**
@@ -194,6 +238,6 @@ export function runConfigCheck(args: string[]): void {
     process.exit(1);
   }
   console.log(
-    "zenigata --check-config: the composed boot environment loads clean, declares its lineage, and carries the identity list",
+    "zenigata --check-config: the composed boot environment loads clean, carries the memory plugin's wiring, and declares the identity list",
   );
 }

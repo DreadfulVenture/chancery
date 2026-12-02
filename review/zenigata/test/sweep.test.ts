@@ -317,7 +317,6 @@ describe("sweep steps (unit): idempotency and failure classification", () => {
     adapterToken: "t",
     eventToken: "t",
     opencodeUrl: "http://opencode.invalid",
-    memoryUrl: "http://memory.invalid",
     reviewTimeoutSeconds: 1,
     agent: "zenigata-reviewer",
     worktreesDir: "/tmp/zenigata-sweep-unit/worktrees",

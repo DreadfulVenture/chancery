@@ -2,10 +2,13 @@
  * The review pipeline: guards, a per-PR git worktree (kept past the run
  * for the retention sweep, PRJ-382), one prompt through the SessionDriver,
  * status bookkeeping, and the failure/abort paths. The reviewer session
- * runs its own skill flow — review-pr, then humanizer — and posts the
- * review itself with the forge tools the deployment passes it (review
- * 665); the pipeline dispatches and records. runReview is exported pure
- * enough to drive from tests; startServer wires it into the intake.
+ * runs its own skill flow — review-pr, then humanizer — recalls the
+ * repository's stored corrections through its own memory tools (DV-626:
+ * memory lives in the session, the way the operator's sessions carry it),
+ * and posts the review itself with the forge tools the deployment passes
+ * it (review 665); the pipeline dispatches and records. runReview is
+ * exported pure enough to drive from tests; startServer wires it into the
+ * intake.
  */
 
 import { execFile } from "node:child_process";
@@ -138,7 +141,10 @@ function parseCloneUrl(cloneUrl: string): URL {
 /**
  * The one driving prompt: the ask, the material the harness holds, and
  * the status contract. The session runs its own skill flow — review-pr,
- * then humanizer — computes the diff in the worktree it sits in, reads
+ * then humanizer — computes the diff in the worktree it sits in, recalls
+ * the repository's stored corrections through its own memory tools
+ * before it judges (a failed recall reads as a tool error the session
+ * continues past; a memory outage never reaches this pipeline), reads
  * what else it needs with the forge tools the deployment passes it, and
  * posts the review itself (review 665). The pipeline stages nothing
  * beyond this.
@@ -152,12 +158,7 @@ function reviewPrompt(input: {
   headSha: string;
   title: string;
   body: string;
-  recalls: Array<{ content: string; source: string }>;
 }): string {
-  const recalled =
-    input.recalls.length === 0
-      ? "(no stored corrections)"
-      : input.recalls.map((r) => `- [${r.source}] ${r.content}`).join("\n");
   return `${input.persona}
 
 Review pull request ${input.repo}#${input.pr} and post the review
@@ -167,8 +168,10 @@ Title: ${input.title}
 Body:
 ${input.body}
 
-Corrections previously stored for this repository:
-${recalled}
+Before you judge the diff, recall at least once with your memory tools —
+memory_memory_recall ("review corrections", scoped to the worktree you
+sit in) — and weigh the corrections stored for this repository; a failed
+or empty recall changes nothing.
 
 End your final reply with exactly one status line and nothing after it —
 "review-status: posted" once the review is on the pull request,
@@ -374,30 +377,9 @@ async function intakeGuard(
   return fetched;
 }
 
-// Recall is advisory: stored corrections improve the review, and a
-// memory outage must not fail it. Scope by cwd (the review's worktree
-// checkout) so read and write resolve the same workspace through the
-// daemon's resolver.
-async function recallCorrections(
-  memory: Ctx["memory"],
-  dir: string,
-  logger: Ctx["logger"],
-) {
-  return memory
-    .recall("review corrections", { cwd: dir })
-    .catch((error: unknown) => {
-      logger.error(
-        `memory recall failed, continuing without stored corrections: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return [];
-    });
-}
-
-// The review stage: one prompt, the session's own skill flow, and its
-// posting. The session ends its reply with the status line the
-// bookkeeping stage records.
+// The review stage: one prompt, the session's own skill flow, its own
+// memory recall (DV-626), and its posting. The session ends its reply
+// with the status line the bookkeeping stage records.
 async function reviewSession(
   ctx: Ctx,
   event: ReviewRequestedEvent,
@@ -412,7 +394,7 @@ async function reviewSession(
   controller: AbortController,
   state: RunState,
 ): Promise<string | undefined> {
-  const { config, sessions, memory, logger, persona } = ctx;
+  const { config, sessions, persona } = ctx;
   state.sessionId = await sessions.createSession(dir, config.agent, {
     signal: controller.signal,
   });
@@ -420,7 +402,6 @@ async function reviewSession(
   // status page reads the session's turn-by-turn log through the
   // driver with it while the run runs.
   ctx.tracker.markSession(event.eventId, state.sessionId);
-  const recalls = await recallCorrections(memory, dir, logger);
   await sessions.prompt(
     state.sessionId!,
     reviewPrompt({
@@ -432,7 +413,6 @@ async function reviewSession(
       headSha: shape.headSha,
       title: shape.title,
       body: shape.body,
-      recalls,
     }),
     { signal: controller.signal },
   );

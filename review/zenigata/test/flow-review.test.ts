@@ -215,25 +215,6 @@ describe("review flow", () => {
     expect(await runRecords(h)).toHaveLength(1);
   });
 
-  it("14. keeps going when the memory gateway fails on recall", async () => {
-    const h = await harness({
-      script: happyScript(),
-      memory: {
-        recall: async () => {
-          throw new Error("memory daemon down");
-        },
-        write: async () => {
-          throw new Error("memory daemon down");
-        },
-      },
-    });
-
-    await postReviewEvent(h);
-
-    const records = await runRecords(h);
-    expect(records[0]).toMatchObject({ outcome: "posted" });
-  });
-
   it("rejects a dash-leading ref before git runs", async () => {
     const h = await harness({
       script: happyScript(),
@@ -438,14 +419,6 @@ describe("review flow", () => {
   it("9. stages the material the harness holds in the one prompt", async () => {
     const h = await harness({
       script: happyScript(),
-      memory: {
-        recall: async () => [
-          { content: "this repo's fixtures carry the token", source: "fact" },
-        ],
-        write: async () => {
-          throw new Error("unused");
-        },
-      },
     });
 
     await postReviewEvent(h);
@@ -455,7 +428,11 @@ describe("review flow", () => {
     expect(prompt).toContain("base main");
     expect(prompt).toContain("Title: add two lines");
     expect(prompt).toContain("a fixture pull request");
-    expect(prompt).toContain("[fact] this repo's fixtures carry the token");
+    // DV-626: the prompt no longer renders recalled corrections (the
+    // server gateway is retired); it tells the session to recall the
+    // repository's stored corrections through its own memory tools.
+    expect(prompt).toContain("memory_memory_recall");
+    expect(prompt).not.toContain("Corrections previously stored");
   });
 
   it("10. injects the persona from the override file, or the packaged default", async () => {

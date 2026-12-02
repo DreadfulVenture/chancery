@@ -16,10 +16,11 @@ nothing landed and how to re-request (see `docs/deployment.md`, "The head-move n
 
 The bot core consumes two contracts and nothing concrete: a `ForgeAdapter`, which isolates it from whatever forge the
 deployment runs, and a `SessionDriver`, which isolates it from the agent runtime. The concrete adapters — HTTP for the
-forge side, the opencode background service for the sessions, the memory daemon's MCP endpoint for observations — live
-in `src/adapters/`, so a deployment can swap either side without touching the pipeline. The intake server accepts
-adapter events, the review pipeline dispatches and records — the worktree build, the one prompt, the status bookkeeping
-— and everything the bot does lands in an append-only journal and a set of metrics.
+forge side, the opencode background service for the sessions — live in `src/adapters/`, so a deployment can swap either
+side without touching the pipeline. Memory lives in the session itself (DV-626): the runtime's serve composes the
+operator's memory plugin, and the sessions recall and store through its tools the way the operator's own sessions do.
+The intake server accepts adapter events, the review pipeline dispatches and records — the worktree build, the one
+prompt, the status bookkeeping — and everything the bot does lands in an append-only journal and a set of metrics.
 
 ## Layout
 
@@ -62,4 +63,4 @@ The output carries `bin/zenigata`, the packaged persona at `persona.md`, and the
 - `docs/forge-adapter.md` — the HTTP contract an adapter author implements.
 - `docs/session-driver.md` — the session driver contract and the version-pin rationale.
 - `docs/deployment.md` — every environment variable, what a deployment wires itself, metrics, the journal schema, and
-  the memory URL composition.
+  the memory plugin's wiring.

@@ -1,6 +1,6 @@
 /**
  * The acceptance harness's local fakes (PRJ-548): one server carrying the
- * three surfaces the service-shaped invocation needs on loopback —
+ * four surfaces the service-shaped invocation needs on loopback —
  *
  *   - the forge adapter fake the BOT talks to (the adapter contract of
  *     src/adapters/forge.ts: PR shape, diff, posted-review lookup, the
@@ -10,6 +10,15 @@
  *     as <server>_<tool>, here `ztforge_create_review`), whose tool call
  *     lands the same review on the adapter fake's record — one forge
  *     state, two doors;
+ *   - the memory-daemon fake the REVIEWER SESSION's memory plugin talks
+ *     to (DV-626): the daemon's MCP endpoint served at /memory-mcp/mcp —
+ *     the plugin composes <daemon_url>/mcp itself — with the recall and
+ *     remember tools, plus the plain-HTTP hooks the plugin rides:
+ *     /memory-mcp/session-open, /memory-mcp/compliance, and
+ *     /memory-mcp/tool-moment. The fake answers every hook the way a
+ *     real daemon would: the session-start block carries the doc and one
+ *     fact the probes detect, the compliance reply carries no section,
+ *     the tool-moment reply holds nothing;
  *   - the events feed (GET /events) the runner asserts from.
  *
  * Streamable-HTTP MCP by hand: JSON-RPC over POST, one JSON response per
@@ -42,6 +51,8 @@ interface FakeEvent {
     | "diff-fetch"
     | "lookup"
     | "review-post"
+    | "reply-post"
+    | "failure-post"
     | "mcp-call"
     | "mcp-error";
   at: number;
@@ -124,7 +135,7 @@ function landReview(
   return { ok: true };
 }
 
-function handleMcp(
+function handleForgeMcp(
   req: IncomingMessage,
   res: ServerResponse,
   raw: string,
@@ -224,20 +235,227 @@ function handleMcp(
   });
 }
 
+// The memory-daemon fake's one stored correction: the recall and
+// remember probes detect the marker in the tool result, and the review
+// pass's recall row carries it.
+const MEMORY_MARKER = "zt-accept-memory-correction";
+
+// The memory door's RPC side: the same by-hand streamable-HTTP shape the
+// forge door uses, with the daemon's real tool names. The daemon serves
+// the memory tools under names the decorate-free canonical form carries
+// (`memory_recall`); the opencode serve mounts them as
+// `<server>_<tool>` (`memory_memory_...`) and the RPC calls arrive with
+// the canonical name stripped by the client.
+function handleMemoryMcp(
+  req: IncomingMessage,
+  res: ServerResponse,
+  raw: string,
+): void {
+  let rpc: {
+    id?: number | string;
+    method?: string;
+    params?: { protocolVersion?: string; name?: string; arguments?: unknown };
+  };
+  try {
+    rpc = JSON.parse(raw);
+  } catch {
+    json(res, 400, { error: "bad json" });
+    return;
+  }
+  if (rpc.method === "initialize") {
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "mcp-session-id": "zt-accept-memory-session",
+    });
+    res.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: {
+          protocolVersion: rpc.params?.protocolVersion ?? "2025-03-26",
+          capabilities: { tools: {} },
+          serverInfo: { name: "zt-memory", version: "0.0.1" },
+        },
+      }),
+    );
+    return;
+  }
+  if (rpc.method === "notifications/initialized") {
+    res.writeHead(202);
+    res.end();
+    return;
+  }
+  if (rpc.method === "tools/list") {
+    json(res, 200, {
+      jsonrpc: "2.0",
+      id: rpc.id,
+      result: {
+        tools: [
+          {
+            name: "memory_recall",
+            description: "Search the fake memory store",
+            inputSchema: {
+              type: "object",
+              properties: {
+                query: { type: "string" },
+                cwd: { type: "string" },
+                limit: { type: "number" },
+                workspace: { type: "string" },
+              },
+              required: ["query"],
+            },
+          },
+          {
+            name: "memory_remember",
+            description: "Store one observation in the fake memory store",
+            inputSchema: {
+              type: "object",
+              properties: {
+                content: { type: "string" },
+                source: { type: "string" },
+                cwd: { type: "string" },
+              },
+              required: ["content", "source"],
+            },
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (rpc.method === "tools/call") {
+    const name = rpc.params?.name ?? "";
+    if (name !== "memory_recall" && name !== "memory_remember") {
+      json(res, 200, {
+        jsonrpc: "2.0",
+        id: rpc.id,
+        error: { code: -32601, message: `no handler for ${name}` },
+      });
+      return;
+    }
+    events.push({
+      kind: "mcp-call",
+      at: Date.now(),
+      detail: {
+        server: "memory",
+        tool: name,
+        arguments: rpc.params?.arguments,
+      },
+    });
+    const text =
+      name === "memory_recall"
+        ? JSON.stringify({
+            status: "ok",
+            count: 1,
+            results: [
+              {
+                content: `${MEMORY_MARKER}: recall returns the fake's row`,
+                source: "fact",
+              },
+            ],
+          })
+        : `stored: ${String(
+            (rpc.params?.arguments as { content?: string } | undefined)
+              ?.content ?? "",
+          ).slice(0, 120)}`;
+    json(res, 200, {
+      jsonrpc: "2.0",
+      id: rpc.id,
+      result: {
+        content: [{ type: "text", text }],
+      },
+    });
+    return;
+  }
+  json(res, 200, {
+    jsonrpc: "2.0",
+    id: rpc.id,
+    error: { code: -32601, message: `no handler for ${rpc.method}` },
+  });
+}
+
+// The memory door's hook side: the plain-HTTP legs the plugin's hooks
+// fetch on every prompt and tool call. The session-open reply carries a
+// doc and one fact whose markers the probes detect in the session's
+// context; the compliance reply carries no section (silence); the
+// tool-moment reply holds nothing.
+function handleMemoryHook(
+  req: IncomingMessage,
+  res: ServerResponse,
+  raw: string,
+): void {
+  try {
+    const body = JSON.parse(raw || "{}") as Record<string, unknown>;
+    // The plugin composes its hook URLs off the daemon base it was
+    // wired with, so the calls arrive under the memory-mcp prefix; the
+    // door's own routes are the tails.
+    const path = req.url?.split("?")[0] ?? "";
+    events.push({
+      kind: "mcp-call",
+      at: Date.now(),
+      detail: { server: "memory-hook", path, body },
+    });
+    if (path === "/memory-mcp/session-open") {
+      json(res, 200, {
+        status: "ok",
+        project: "zt-accept",
+        doc_created_at: "2026-12-01T00:00:00Z",
+        inputs_count: 1,
+        doc: "zt-accept-memory-doc: the fake daemon's standing doc",
+        topk: [
+          {
+            id: "m1",
+            timestamp: "2026-12-01T00:00:00Z",
+            veracity: "stated",
+            author_type: "operator",
+            content: "zt-accept-memory-fact: the fake daemon's matched fact",
+          },
+        ],
+      });
+      return;
+    }
+    if (path === "/memory-mcp/compliance") {
+      json(res, 200, { status: "ok", section: "" });
+      return;
+    }
+    if (path === "/memory-mcp/tool-moment") {
+      json(res, 200, { held: false, deliveries: [] });
+      return;
+    }
+    json(res, 404, { error: "no such hook" });
+  } catch {
+    json(res, 400, { error: "bad json" });
+  }
+}
+
 const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   const chunks: Buffer[] = [];
   req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     const raw = Buffer.concat(chunks).toString("utf8");
-    if (req.method === "POST" && req.url?.split("?")[0] === "/mcp") {
-      handleMcp(req, res, raw);
+    const path = req.url?.split("?")[0] ?? "";
+    if (req.method === "POST" && path === "/mcp") {
+      handleForgeMcp(req, res, raw);
       return;
     }
-    if (req.method === "GET" && req.url?.split("?")[0] === "/mcp") {
+    if (req.method === "GET" && path === "/mcp") {
       // The SDK's optional server-stream probe: no server-initiated
       // stream is offered here, and a 405 says so per the spec.
       res.writeHead(405);
       res.end();
+      return;
+    }
+    if (req.method === "POST" && path === "/memory-mcp/mcp") {
+      handleMemoryMcp(req, res, raw);
+      return;
+    }
+    if (req.method === "GET" && path === "/memory-mcp/mcp") {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    if (req.method === "POST" && path.startsWith("/memory-mcp/")) {
+      handleMemoryHook(req, res, raw);
       return;
     }
     if (req.method === "GET" && req.url?.startsWith("/pr?")) {
@@ -287,6 +505,26 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     }
     if (req.method === "GET" && req.url?.startsWith("/events")) {
       json(res, 200, { events, posts });
+      return;
+    }
+    if (req.method === "POST" && path === "/reply") {
+      try {
+        const payload = JSON.parse(raw) as Record<string, unknown>;
+        events.push({ kind: "reply-post", at: Date.now(), detail: payload });
+        json(res, 200, { commentId: `reply-${events.length}` });
+      } catch {
+        json(res, 400, { error: "bad json" });
+      }
+      return;
+    }
+    if (req.method === "POST" && path === "/failure") {
+      try {
+        const payload = JSON.parse(raw) as Record<string, unknown>;
+        events.push({ kind: "failure-post", at: Date.now(), detail: payload });
+        json(res, 200, {});
+      } catch {
+        json(res, 400, { error: "bad json" });
+      }
       return;
     }
     res.writeHead(404);

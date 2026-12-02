@@ -84,30 +84,93 @@ async function withCloneLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
  * and memory-stamping operations. A failed initial clone leaves no unusable
  * directory behind.
  */
+// The bounded race the two optional bounds compose (DV-626 review
+// 22015): the work against the caller's signal and its wall-clock bound,
+// the loser rejected with its bound's name instead of holding the
+// caller's slot forever — the abandoned work keeps running, the way
+// every here-bound race's loser does. With neither bound the work runs
+// as it always did.
+function raceTheBounds(
+  work: () => Promise<string>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number | undefined,
+): Promise<string> {
+  const bounds: Array<Promise<never>> = [];
+  if (timeoutMs !== undefined) {
+    bounds.push(
+      new Promise<never>((_, reject) => {
+        const timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `the canonical clone was still working after ${timeoutMs}ms`,
+              ),
+            ),
+          timeoutMs,
+        );
+        // A bot that settles elsewhere must not keep the process alive
+        // waiting for a clone that already lost.
+        timer.unref?.();
+      }),
+    );
+  }
+  if (signal !== undefined) {
+    bounds.push(
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) {
+          reject(new Error("the seat's deadline already fired"));
+          return;
+        }
+        signal.addEventListener(
+          "abort",
+          () => reject(new Error("the seat's deadline fired")),
+          { once: true },
+        );
+      }),
+    );
+  }
+  return Promise.race([work(), ...bounds]);
+}
+
 export async function ensureCanonicalClone(input: {
   stateDir: string;
   repo: string;
   cloneUrl: string;
+  /** The caller's deadline signal: the ensure gives up with it instead of
+   * holding the caller's slot (the reply seat races the run's own
+   * deadline). Nothing bounds it when the caller passes none — the review
+   * pipeline's git stage keeps its run-deadline posture. */
+  signal?: AbortSignal;
+  /** The wall-clock bound the whole ensure races, clone and lock included
+   * (DV-626 review 22015): a clone the forge cannot deliver abandons with
+   * the bound's name. */
+  timeoutMs?: number;
 }): Promise<string> {
-  const root = canonicalClonesRoot(input.stateDir);
-  const dir = canonicalCloneDir(input.stateDir, input.repo);
-  await mkdir(root, { recursive: true });
-  if (await isUsableGitDir(dir)) {
-    return dir;
-  }
-  await withCloneLock(dir, async () => {
+  const work = async (): Promise<string> => {
+    const root = canonicalClonesRoot(input.stateDir);
+    const dir = canonicalCloneDir(input.stateDir, input.repo);
+    await mkdir(root, { recursive: true });
     if (await isUsableGitDir(dir)) {
-      return;
+      return dir;
     }
-    await rm(dir, { recursive: true, force: true });
-    try {
-      await git(["clone", "--no-checkout", "--", input.cloneUrl, dir]);
-    } catch (error) {
+    await withCloneLock(dir, async () => {
+      if (await isUsableGitDir(dir)) {
+        return;
+      }
       await rm(dir, { recursive: true, force: true });
-      throw error;
-    }
-  });
-  return dir;
+      try {
+        await git(["clone", "--no-checkout", "--", input.cloneUrl, dir]);
+      } catch (error) {
+        await rm(dir, { recursive: true, force: true });
+        throw error;
+      }
+    });
+    return dir;
+  };
+  if (input.signal !== undefined || input.timeoutMs !== undefined) {
+    return raceTheBounds(work, input.signal, input.timeoutMs);
+  }
+  return work();
 }
 
 /** Fetch refs into the canonical clone using the (possibly credentialed) URL. */

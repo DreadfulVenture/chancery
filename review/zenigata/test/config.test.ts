@@ -9,7 +9,6 @@ const baseEnv: Record<string, string | undefined> = {
   ZENIGATA_ADAPTER_TOKEN: "adapter-secret",
   ZENIGATA_EVENT_TOKEN: "event-secret",
   ZENIGATA_OPENCODE_URL: "http://opencode.invalid",
-  ZENIGATA_MEMORY_URL: "http://memory.invalid",
 };
 
 describe("loadConfig", () => {

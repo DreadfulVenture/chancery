@@ -54,7 +54,6 @@ import { IntakeServer } from "./http/app.js";
 import { SurfaceRoute } from "./http/surface.js";
 import type { Server } from "node:http";
 import type { Config } from "./config.js";
-import type { MemoryGateway } from "./contracts/memory.js";
 import type { ForgeAdapter } from "./contracts/forge.js";
 import type { Clock, Logger } from "./ctx.js";
 import type { SessionDriver } from "./contracts/session.js";
@@ -64,7 +63,6 @@ import { runReply } from "./replies.js";
 export interface ServerDeps {
   forge: ForgeAdapter;
   sessions: SessionDriver;
-  memory: MemoryGateway;
   logger?: Logger;
   /**
    * Test seams for the two background chains: production callers leave
@@ -86,9 +84,9 @@ export interface ServerDeps {
   /**
    * The narration ring the human page's log tail renders from (PRJ-461).
    * Production callers leave it unset and the server owns one; index.ts
-   * passes the same ring the memory gateway's logger feeds, so a
-   * narration line emitted outside the server still reaches the page.
-   * Every line pushed through it is redacted at capture.
+   * passes the same ring the unit's console sink feeds, so a narration
+   * line emitted outside the server still reaches the page. Every line
+   * pushed through it is redacted at capture.
    */
   logRing?: LogRing;
 }
@@ -298,7 +296,6 @@ async function runtimeAssembly(
     config,
     forge: deps.forge,
     sessions: deps.sessions,
-    memory: deps.memory,
     persona,
     metrics,
     logger,

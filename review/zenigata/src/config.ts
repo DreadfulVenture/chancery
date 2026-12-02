@@ -29,7 +29,6 @@ export interface Config {
   eventToken: string;
   opencodeUrl: string;
   opencodeKey?: string;
-  memoryUrl: string;
   reviewTimeoutSeconds: number;
   agent: string;
   worktreesDir: string;
@@ -266,7 +265,6 @@ const KNOWN_VARIABLES: readonly string[] = [
   "ZENIGATA_EVENT_TOKEN",
   "ZENIGATA_OPENCODE_URL",
   "ZENIGATA_OPENCODE_KEY",
-  "ZENIGATA_MEMORY_URL",
   "ZENIGATA_REVIEW_TIMEOUT_SECONDS",
   "ZENIGATA_WORKTREES_DIR",
   "ZENIGATA_TURN_POLL_SECONDS",
@@ -286,6 +284,8 @@ const RETIRED_VARIABLES: Readonly<Record<string, string>> = {
     "retired (PRJ-518); remove the variable from the configuration",
   ZENIGATA_ACCESS:
     "retired (PRJ-518); remove the variable from the configuration",
+  ZENIGATA_MEMORY_URL:
+    "retired (DV-626): memory moved into the review session through the memory plugin; the deployment composes the plugin's wiring (MEMORY_DAEMON_URL, MEMORY_INITIATOR, MEMORY_APP, MEMORY_QUEUE_DIR) instead",
 };
 
 /**
@@ -341,7 +341,6 @@ function configFrom(
       "http://127.0.0.1:8473",
     ),
     opencodeKey: optional(env, "ZENIGATA_OPENCODE_KEY"),
-    memoryUrl: url(env, "ZENIGATA_MEMORY_URL"),
     reviewTimeoutSeconds: int(
       env,
       "ZENIGATA_REVIEW_TIMEOUT_SECONDS",
