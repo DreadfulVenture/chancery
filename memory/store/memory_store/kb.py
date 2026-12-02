@@ -357,9 +357,9 @@ def delta_scan(
 
 
 def _consumed_evictions(store, project: str) -> set:
-    """Evictions already fed to a landed build for this project
-    (PRJ-172): a tombstone whose claim the composer cannot fully drop
-    would otherwise re-feed — and keep nonempty — every pass forever.
+    """Evictions already fed to a landed build for this project: a
+    tombstone whose claim the composer cannot fully drop would
+    otherwise re-feed — and keep nonempty — every pass forever.
     Local meta, like the fold cursor: each machine consumes its own
     fold, converging as its own tombstones and versions converge."""
     return set(json.loads(_meta_get(store, f"kb_evictions_done:{project}") or "[]"))
@@ -371,9 +371,10 @@ def eviction_scan(store, project: str) -> list[tuple[str, str]]:
     have not yet been fed to a landed build. The composer receives
     their text — an id alone cannot name the prose to drop. Tombstones
     without content (predating the column) are skipped; consumed ones
-    stop re-feeding: a mark unclaimed turns the forget-only delta into
-    a skip, so mass tombstones (the correction split) cannot make sleep
-    build the same rows every debounce window forever."""
+    stop re-feeding: a tombstoned id stays in the project's past
+    journals forever, so the forget-only delta never empties on its
+    own — the mark is what turns it into a skip instead of a build
+    every debounce window."""
     consumed = _consumed_evictions(store, project)
     return [
         (row["row_id"], row["content"] or "")

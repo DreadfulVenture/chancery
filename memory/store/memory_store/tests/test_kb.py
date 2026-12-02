@@ -672,7 +672,7 @@ class KbPassTests(unittest.TestCase):
         self.assertTrue(self.store._meta_get("kb_next_build_at:example"))
 
     def test_evictions_ride_the_first_batch(self):
-        # A landing consumes the evictions it was fed (PRJ-172), so they
+        # A landing consumes the evictions it was fed, so they
         # ride the pass's first batch; later batches fold clean.
         self._deliberate("m1", "example", "the old claim", "2026-10-01T00:00:00Z")
         kb.kb_build_pass(self.store, summarizer=self._composer(), emit=None, debounce_seconds=0)
@@ -1031,10 +1031,10 @@ class KbReadVerbTests(unittest.TestCase):
 
 
 class EvictionConsumptionTests(unittest.TestCase):
-    """An eviction feeds exactly one landed build (PRJ-172): the forget
-    that enacts a moved ruling enacts once; without the consumption mark
-    a mass tombstone (the correction split) re-feeds every pass and
-    keeps every debounce window a non-skip for the project."""
+    """An eviction feeds exactly one landed build: the forget
+    enacts once; without the consumption mark the tombstoned id
+    re-feeds every pass and keeps every debounce window a non-skip
+    for the project."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -1060,7 +1060,8 @@ class EvictionConsumptionTests(unittest.TestCase):
             self.store, summarizer=lambda *a, **k: "gate: staging.", emit=None, debounce_seconds=0
         )
         self.assertEqual(first["built"], 1)
-        # The correction split moves the row: tombstone-with-content.
+        # The forget rides content on its tombstone: the eviction
+        # scan reads the prose from there, not from the deleted row.
         self.store.forget("agent_memory", "mx1")
         self.store.conn.execute(
             "UPDATE forget_tombstones SET content = ? WHERE row_id = 'mx1'",
