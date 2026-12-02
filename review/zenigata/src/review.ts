@@ -107,14 +107,19 @@ export function worktreeDirName(repo: string, pr: number): string {
 }
 
 /** Schemes a clone URL may use; anything else is refused. */
-const CLONE_SCHEMES = new Set(["https", "http", "ssh", "git", "file"]);
+const CLONE_SCHEMES = new Set(["https", "ssh", "git", "file"]);
 
+// `http` is refused (DV-279): the adapter contract composes credentials
+// into the URL, and an http clone would ship them in cleartext. A guard
+// that exists to keep dangerous transports out does not pass one that
+// leaks secrets.
 // `file` stays on the list because the test fixtures clone from bare
-// file:// URLs; the adapter contract composes credentials for https/ssh.
+// file:// URLs.
 
 /**
  * Parse and allowlist the clone URL. `ext::` and other transports run
- * arbitrary local commands, so only the schemes above get through.
+ * arbitrary local commands, and http would carry credentials in
+ * cleartext, so only the schemes above get through.
  */
 function parseCloneUrl(cloneUrl: string): URL {
   let parsed: URL;

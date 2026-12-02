@@ -245,6 +245,75 @@ describe("review flow", () => {
     expect(records[0]).toMatchObject({ outcome: "failed" });
   });
 
+  it("rejects an http cloneUrl before git runs (DV-279)", async () => {
+    const h = await harness({
+      script: happyScript(),
+      forgeOverrides: {
+        // Port 1 refuses immediately, so a guard miss would fail the git
+        // stage in well under the review deadline.
+        cloneUrl: "http://user:supersecrettoken@127.0.0.1:1/repo.git",
+      },
+    });
+
+    await postReviewEvent(h);
+
+    expect(h.forge.postedReviews).toHaveLength(0);
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    expect(h.forge.postedFailures).toHaveLength(0);
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    const failure = records[0]?.failure as
+      | { stage?: string; message?: string }
+      | undefined;
+    // The allowlist is the security line for transports; http would ship
+    // the adapter-composed credentials in cleartext, so the guard refuses
+    // the scheme before any git argv forms.
+    expect(failure?.stage).toBe("git");
+    expect(failure?.message).toMatch(/cloneUrl scheme http: is not allowed/);
+  });
+
+  it("admits an https cloneUrl past the guard (DV-279)", async () => {
+    const h = await harness({
+      script: happyScript(),
+      forgeOverrides: {
+        cloneUrl: "https://user:supersecrettoken@127.0.0.1:1/repo.git",
+      },
+    });
+
+    await postReviewEvent(h);
+
+    // The guard admits the scheme, so the run reaches the git stage and
+    // fails on the unreachable host, never on the allowlist.
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    const failure = records[0]?.failure as
+      | { stage?: string; message?: string }
+      | undefined;
+    expect(failure?.stage).toBe("git");
+    expect(failure?.message).toMatch(/git clone .* failed:/);
+    expect(failure?.message).not.toMatch(/scheme .* is not allowed/);
+  });
+
+  it("admits an ssh cloneUrl past the guard (DV-279)", async () => {
+    const h = await harness({
+      script: happyScript(),
+      forgeOverrides: {
+        cloneUrl: "ssh://user:supersecrettoken@127.0.0.1:1/repo.git",
+      },
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "failed" });
+    const failure = records[0]?.failure as
+      | { stage?: string; message?: string }
+      | undefined;
+    expect(failure?.stage).toBe("git");
+    expect(failure?.message).toMatch(/git clone .* failed:/);
+    expect(failure?.message).not.toMatch(/scheme .* is not allowed/);
+  });
+
   it("redacts the cloneUrl when the URL parser rejects it", async () => {
     const h = await harness({
       script: happyScript(),
