@@ -82,6 +82,30 @@ failure message) — nothing else is observable.
   --identity <identity-file>
 ```
 
+## Measuring a bare token
+
+A bare token is a one-line file holding only the token. `check-env` and `list-keys` parse dotenv and fail on it with
+`secret operation failed`. To check a bare token's length, run `measure`:
+
+```bash
+<skill-dir>/bin/age-env-secret measure \
+  --secret services/<secret>.age \
+  --identity <identity-file>
+```
+
+It prints three lines and nothing else:
+
+```text
+bytes_without_trailing_newlines=40
+lines=1
+trailing_newline=yes
+```
+
+The length counts bytes, after removing every trailing newline, because that is what a consumer reading the file with
+`$(< file)` receives. A carriage return stays in the count, so for a token saved with a Windows line ending, the count
+comes out one byte longer than the token. Compare the length with the token's documented length. Never print part of the
+token to check it.
+
 ## Adding a recipient to an existing multi-host secret
 
 Do NOT use `agenix -r` (rekey). From the workstation's identity it can fail partway through the repository, modifying

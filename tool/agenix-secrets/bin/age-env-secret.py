@@ -131,6 +131,18 @@ def list_keys(arguments: argparse.Namespace) -> None:
         print(f"{name}={len(value)}")
 
 
+def measure(arguments: argparse.Namespace) -> None:
+    content = decrypt(arguments.secret, arguments.identity)
+    # The length matches what a shell consumer reading $(< file) receives:
+    # command substitution strips every trailing newline, and only newlines,
+    # so a carriage return stays in the count.
+    length = len(content.rstrip(b"\n"))
+    trailing_newline = "yes" if content.endswith(b"\n") else "no"
+    print(f"bytes_without_trailing_newlines={length}")
+    print(f"lines={len(split_lines(content))}")
+    print(f"trailing_newline={trailing_newline}")
+
+
 def can_decrypt(arguments: argparse.Namespace) -> None:
     # The answer is the returncode alone: the decrypted content goes
     # straight to the OS's null device and never enters this process.
@@ -178,6 +190,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_secret_arguments(list_parser)
     list_parser.set_defaults(handler=list_keys)
 
+    measure_parser = commands.add_parser(
+        "measure",
+        help="Print the byte length, line count, and trailing-newline presence of any secret, such as a bare token.",
+    )
+    add_secret_arguments(measure_parser)
+    measure_parser.set_defaults(handler=measure)
+
     can_decrypt_parser = commands.add_parser(
         "can-decrypt",
         help="Check that the identity decrypts the secret, discarding any plaintext.",
@@ -195,7 +214,7 @@ def main() -> int:
     except (OSError, SecretOperationError):
         print("secret operation failed", file=sys.stderr)
         return 1
-    if arguments.command != "list-keys":
+    if arguments.command not in {"list-keys", "measure"}:
         print("valid")
     return 0
 

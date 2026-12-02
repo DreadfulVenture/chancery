@@ -419,6 +419,84 @@ class AgeEnvSecretTests(unittest.TestCase):
         self.assertEqual(result.stderr, "secret operation failed\n")
         self.assertEqual(self.decrypt(), content)
 
+    def measure(self) -> subprocess.CompletedProcess[str]:
+        return self.helper(
+            "measure",
+            "--secret",
+            str(self.secret),
+            "--identity",
+            str(self.identity),
+        )
+
+    def test_measure_reports_a_bare_token_with_a_trailing_newline(self) -> None:
+        self.encrypt(b"MEASURE_CANARY_TOKEN_0123456789\n")
+
+        result = self.measure()
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            result.stdout, "bytes_without_trailing_newlines=31\nlines=1\ntrailing_newline=yes\n"
+        )
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("MEASURE_CANARY", result.stdout + result.stderr)
+
+    def test_measure_reports_a_bare_token_without_a_trailing_newline(self) -> None:
+        self.encrypt(b"MEASURE_CANARY_TOKEN_0123456789")
+
+        result = self.measure()
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            result.stdout, "bytes_without_trailing_newlines=31\nlines=1\ntrailing_newline=no\n"
+        )
+
+    def test_measure_reports_a_multi_line_file(self) -> None:
+        self.encrypt(b"MEASURE_CANARY_FIRST\nMEASURE_CANARY_SECOND\n\n")
+
+        result = self.measure()
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            result.stdout, "bytes_without_trailing_newlines=42\nlines=3\ntrailing_newline=yes\n"
+        )
+        self.assertNotIn("MEASURE_CANARY", result.stdout + result.stderr)
+
+    def test_measure_counts_a_carriage_return_a_shell_consumer_keeps(self) -> None:
+        self.encrypt(b"MEASURE_CANARY_TOKEN\r\n")
+
+        result = self.measure()
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            result.stdout, "bytes_without_trailing_newlines=21\nlines=1\ntrailing_newline=yes\n"
+        )
+
+    def test_measure_reports_an_empty_file(self) -> None:
+        self.encrypt(b"")
+
+        result = self.measure()
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            result.stdout, "bytes_without_trailing_newlines=0\nlines=0\ntrailing_newline=no\n"
+        )
+
+    def test_measure_reports_an_undecryptable_secret_through_the_catch_all(self) -> None:
+        wrong_identity, _ = self.create_identity("wrong")
+        self.encrypt(b"MEASURE_CANARY_TOKEN\n")
+
+        result = self.helper(
+            "measure",
+            "--secret",
+            str(self.secret),
+            "--identity",
+            str(wrong_identity),
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "secret operation failed\n")
+
     def test_the_helper_carries_its_own_age(self) -> None:
         self.encrypt(b"DATABASE_URL=test-database-value\n")
 
