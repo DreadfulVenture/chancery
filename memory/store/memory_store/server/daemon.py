@@ -1321,6 +1321,15 @@ class DaemonState:
     def call_tool(
         self, name: str, arguments: dict, *, app: str, connection_initiator: str = ""
     ) -> dict:
+        # The registry is canonical (ADR 20261110-commands-grouped-by-domain),
+        # but clients call under the names their catalog publishes: opencode
+        # decorates every tool of this server with its `memory_` prefix and
+        # Cursor with `MCP:`, so a direct call under a catalog name lands here
+        # decorated and missed every handler. The same mapping the
+        # tool-moment and compliance routes apply resolves it; a canonical
+        # name passes through untouched, so every name that resolves today
+        # keeps resolving exactly as it did.
+        name = toolmatch.canonical_mcp_name(app, name, known=self.mcp_tool_names)
         arguments = dict(arguments or {})
         # The gate runs before anything else touches the arguments and
         # before any state changes: it reads the conversation off the

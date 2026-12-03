@@ -1192,6 +1192,87 @@ class RuleForgetWireTests(DaemonStateTest):
         self.assertEqual(records[-1]["kind"], "forget")
 
 
+class CatalogNameTests(unittest.TestCase):
+    """The call boundary takes the names the clients' catalogs publish
+    (DV-242): opencode decorates every tool of this server with the server
+    name (`memory_`), so an agent working from its catalog calls
+    `memory_tool_rule_add` while the registry keys `tool_rule_add`. The
+    dispatcher resolves the decoration the same way the tool-moment and
+    compliance routes already do, so a call under a catalog name reaches
+    the handler instead of answering `unknown tool`."""
+
+    def setUp(self):
+        self.fixture = DaemonFixture()
+        self.store = self.fixture.store
+        self.state = self.fixture.state
+
+    def tearDown(self):
+        self.store.close()
+
+    def test_the_five_tool_rule_commands_resolve_through_catalog_names(self):
+        added = self.state.call_tool(
+            "memory_tool_rule_add",
+            {
+                "kind": "command",
+                "key": "tofu plan",
+                "note": "check the plan first",
+                "cwd": "/tmp/example",
+            },
+            app="opencode",
+        )
+        rule_id = added["rule_id"]
+        looked = self.state.call_tool(
+            "memory_tool_rule_lookup",
+            {"kind": "command", "key": "tofu plan", "cwd": "/tmp/example"},
+            app="opencode",
+        )
+        self.assertEqual([row["rule_id"] for row in looked["rules"]], [rule_id])
+        promoted = self.state.call_tool(
+            "memory_tool_rule_promote", {"rule_id": rule_id}, app="opencode"
+        )
+        copied = self.state.call_tool(
+            "memory_tool_rule_copy",
+            {"rule_id": promoted["promoted_rule_id"], "cwd": "/tmp/other"},
+            app="opencode",
+        )
+        self.state.call_tool(
+            "memory_tool_rule_remove", {"rule_id": copied["rule_id"]}, app="opencode"
+        )
+        self.state.call_tool(
+            "memory_tool_rule_remove",
+            {"rule_id": promoted["promoted_rule_id"]},
+            app="opencode",
+        )
+        self.assertEqual(self.store.tool_bindings(), [])
+
+    def test_the_decorated_memory_names_resolve(self):
+        """opencode's catalog shows the memory family doubly decorated
+        (`memory_memory_remember`): the canonical name already carries
+        `memory_` and the server adds its own. One prefix comes off."""
+        result = self.state.call_tool_unshimmed(
+            "memory_memory_remember",
+            {"content": "the fleet runs Debian 13", "source": "fact"},
+            app="opencode",
+        )
+        self.assertEqual(result["status"], "ok")
+
+    def test_an_undeclared_client_takes_its_name_verbatim(self):
+        """A client with no known decoration gets no mapping: its
+        decorated name is what it meant, and the registry answers."""
+        from memory_store.mcp_commands.command import ToolError
+
+        with self.assertRaises(ToolError):
+            self.state.call_tool("memory_tool_rule_add", {}, app="test")
+        with self.assertRaises(ToolError):
+            self.state.call_tool("memory_tool_rule_add", {}, app="opencode-but-renamed")
+
+    def test_a_decorated_name_that_maps_to_nothing_stays_unknown(self):
+        from memory_store.mcp_commands.command import ToolError
+
+        with self.assertRaises(ToolError):
+            self.state.call_tool("memory_not_a_tool", {}, app="opencode")
+
+
 class MatcherRerenderKindsTests(unittest.TestCase):
     """The pull-side re-render decision: enrolments and forgets re-derive
     the tool matchers, since the matchers come from the bindings; rule
