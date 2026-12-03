@@ -181,18 +181,6 @@ export interface SessionDomain {
   // drive-project re-targets the session it runs in to the director agent;
   // the command degrades to a plain prompt when the surface lacks it.
   switchAgent?(input: { sessionID: string; agent: string }): Promise<unknown>;
-  // The prompt hook fires inside the prompt request, awaited, before the
-  // runner builds the session's tool snapshot
-  // (packages/core/src/session/prompt.ts hooks.trigger → admission.admit →
-  // execution.wake). The permission re-assert registers its late agent
-  // transform here (PRJ-469). A host without this hook logs the error
-  // below and skips the re-assert, so the config floor's deny strips the
-  // write-half tools from the director agent's catalog as before the fix.
-  // The callback's input is the host's SessionPrompt shape, whose
-  // messageID is required on the prompt event — verified in the opencode
-  // tree, in the SessionPrompt interface
-  // (packages/plugin/src/effect/session.ts). The union below marks it
-  // optional because the context event carries no messageID.
   // The context hook is the model-request assembly hook: the host fires it
   // per model call over the LLM transcript, whose messages carry
   // {role, content, id?, metadata?} — messages is required and content is
@@ -201,13 +189,11 @@ export interface SessionDomain {
   // (packages/ai/src/schema/messages.ts at v2.2.5; the event is built from
   // SessionModelRequest.baseTranscript's toLLMMessages output,
   // packages/core/src/session/runner/llm.ts, also at v2.2.5). The
-  // delegation reminder's splice registers here (PRJ-529). The two events
-  // share the hook name, not the shape.
+  // delegation reminder's splice registers here (PRJ-529).
   hook?(
     name: string,
     callback: (input: {
       sessionID: string;
-      messageID?: string;
       agent?: string;
       messages: Array<{
         id?: string;
@@ -219,9 +205,7 @@ export interface SessionDomain {
         }>;
         metadata?: Record<string, unknown>;
       }>;
-      prompt?: unknown;
       metadata?: Record<string, unknown>;
-      delivery?: unknown;
     }) => Promise<void> | void,
   ): Promise<{ dispose: () => Promise<void> }>;
 }

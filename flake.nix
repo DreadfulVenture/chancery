@@ -26,8 +26,9 @@
         # The config contribution other repos overlay onto their own OpenCode
         # configuration: plan-mode permissions, the watched instruction files
         # (the contract and the rules the deployment places at these paths,
-        # the floor rendered by the daemon), the director tooling's deny floor with the ticket
-        # resolver's read-only allows, and the plugin entries naming the
+        # the floor rendered by the daemon), the director tooling's deny floor
+        # with the director agent's allows and the ticket resolver's
+        # read-only allows, and the plugin entries naming the
         # director, linear-adapter, and mail-watcher-plugin packages' store
         # paths. Keyed by system,
         # because the plugin entries are per-system store paths: a deployment
@@ -35,6 +36,14 @@
         # malformed — at the source, not a consumer's host build.
         opencodeConfig =
           let
+            directorTools = [
+              "director_dispatch"
+              "director_steer"
+              "manifest_write"
+              "manifest_drop"
+              "worktree_add"
+              "worktree_remove"
+            ];
             planPermissions = [
               {
                 action = "edit";
@@ -69,6 +78,11 @@
             ) planPermissions;
             fragment = system: {
               agents.plan.permissions = planPermissions;
+              agents.director.permissions = map (action: {
+                inherit action;
+                effect = "allow";
+                resource = "*";
+              }) directorTools;
               instructions = [
                 "~/.local/services/memory/contract.md"
                 "~/.local/services/chancery/rules/writing.md"
@@ -78,50 +92,46 @@
                 "~/.local/services/chancery/rules/review.md"
                 "~/.local/services/memory/data/memory-floor.md"
               ];
-              # The deny-by-default floor for the director tooling: the six
-              # mutating director tools and the question tool are denied to
-              # every agent, and the director agent's own definition
-              # re-allows the six its job needs. The allow does not win by
-              # composition order: a plugin-registered agent's own rules
-              # land before the config-level rules. It wins because the
-              # plugin registers a late agent transform from the
-              # session.prompt hook, whose appends replay after the config
-              # plugin's appends on every agent rebuild, so the definition's
-              # allows are the last matching rules. The floor and that
-              # re-allow live in this repo and move in lockstep: a rule here
-              # without its counterpart allow in
-              # coordinate/director/agent/director.md strips a tool from the
-              # director agent, so both halves of a pair ride the same
-              # change. (The host evaluates last-match-wins: the host's
-              # Permission.evaluate takes the last rule matching the action
-              # and resource, in the opencode tree.)
-              permission = {
-                director_dispatch."*" = "deny";
-                director_steer."*" = "deny";
-                manifest_write."*" = "deny";
-                manifest_drop."*" = "deny";
-                worktree_add."*" = "deny";
-                worktree_remove."*" = "deny";
-                question."*" = "deny";
-                # The Linear ticket resolver (coordinate/linear-adapter)
-                # rides the director's dispatch and worktree gates, and those
-                # calls evaluate permissions in the calling session: the
-                # resolver tool, and the host's Linear issue lookup and team
-                # list it wraps, are unlisted actions otherwise, and an
-                # unlisted action asks — a headless session has nobody to
-                # answer. The Linear tools carry two spellings: a gateway's
-                # product-prefixed `<key>_Linear-<tool>`, and a direct
-                # server keyed `linear`. A server keyed otherwise (the
-                # adapter's `server` option) needs its own two allows. All
-                # are read-only lookups, so the allows are safe to carry for
-                # every agent; they are inert on a host that links none of
-                # the tools.
-                ticket_resolve."*" = "allow";
-                "*_Linear-get_issue"."*" = "allow";
-                "*_Linear-list_teams"."*" = "allow";
-                linear_get_issue."*" = "allow";
-                linear_list_teams."*" = "allow";
-              };
+              # The deny-by-default floor for the director tooling: every
+              # agent is denied the director's mutating tools and the
+              # question tool, and agents.director.permissions grants the
+              # director agent those tools back. Both halves come from
+              # directorTools, so no tool is denied without the director's
+              # allow; this fragment is the only place the director gets
+              # them. At opencode v2.4.4 an allow the director plugin
+              # registers itself can lose to this deny after a config reload,
+              # so the allow lives here. If the director plugin doesn't load,
+              # the agents.director entry still creates a bare director
+              # agent; its allows are inert, because the six tools are the
+              # director plugin's own.
+              permission =
+                builtins.listToAttrs (
+                  map (tool: {
+                    name = tool;
+                    value."*" = "deny";
+                  }) directorTools
+                )
+                // {
+                  question."*" = "deny";
+                  # The Linear ticket resolver (coordinate/linear-adapter)
+                  # rides the director's dispatch and worktree gates, and those
+                  # calls evaluate permissions in the calling session: the
+                  # resolver tool, and the host's Linear issue lookup and team
+                  # list it wraps, are unlisted actions otherwise, and an
+                  # unlisted action asks — a headless session has nobody to
+                  # answer. The Linear tools carry two spellings: a gateway's
+                  # product-prefixed `<key>_Linear-<tool>`, and a direct
+                  # server keyed `linear`. A server keyed otherwise (the
+                  # adapter's `server` option) needs its own two allows. All
+                  # are read-only lookups, so the allows are safe to carry for
+                  # every agent; they are inert on a host that links none of
+                  # the tools.
+                  ticket_resolve."*" = "allow";
+                  "*_Linear-get_issue"."*" = "allow";
+                  "*_Linear-list_teams"."*" = "allow";
+                  linear_get_issue."*" = "allow";
+                  linear_list_teams."*" = "allow";
+                };
               # The director plugin, its Linear ticket resolver, and the
               # mail-watcher's session-side tools, loaded from the packages'
               # store paths as configured plugins. A configured entry must
@@ -493,6 +503,51 @@
                 }
               " && touch "$out"
             '';
+
+            # The director tooling's floor and the director agent's allows
+            # ship as a pair in this system's opencodeConfig fragment: every
+            # tool the floor denies to all agents, question aside, must be
+            # allowed to the director, every director allow must have its
+            # deny, and the director's mutating tools must all be on the
+            # floor. A half-pair either strips a tool from the director or
+            # leaves it open to every agent.
+            opencode-config-director-allow =
+              let
+                fragment = self.opencodeConfig.${pkgs.system};
+                denied = lib.filter (
+                  tool: tool != "question" && (fragment.permission.${tool}."*" or null) == "deny"
+                ) (lib.attrNames fragment.permission);
+                allowed = map (rule: rule.action) (
+                  lib.filter (rule: rule.effect == "allow" && rule.resource == "*") (
+                    fragment.agents.director.permissions or [ ]
+                  )
+                );
+                mutating = [
+                  "director_dispatch"
+                  "director_steer"
+                  "manifest_write"
+                  "manifest_drop"
+                  "worktree_add"
+                  "worktree_remove"
+                ];
+                problems =
+                  map (tool: "${tool} is denied to every agent but not allowed to the director") (
+                    lib.subtractLists allowed denied
+                  )
+                  ++ map (tool: "${tool} is allowed to the director but missing from the deny floor") (
+                    lib.subtractLists denied allowed
+                  )
+                  ++ map (tool: "${tool} is missing from the deny floor") (lib.subtractLists denied mutating);
+              in
+              pkgs.runCommand "opencode-config-director-allow-check" { } (
+                if problems == [ ] then
+                  ''touch "$out"''
+                else
+                  ''
+                    echo ${lib.escapeShellArg (lib.concatStringsSep "\n" problems)} >&2
+                    exit 1
+                  ''
+              );
 
             # The adapter's own load: the packaged plugin must be a plugin
             # OpenCode can activate (id, setup) — the same layout-slip guard

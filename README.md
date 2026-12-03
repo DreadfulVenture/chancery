@@ -191,8 +191,9 @@ clients look, writes the client config, and runs the daemon under its own servic
 - `.#mail-watcher` (below), `.#oc-wake`, `.#memory-hub` (the sync relay, `bin/memory-hub`), and the zenigata and
   forgejo-adapter packages, whose own docs carry their deployment contracts.
 - `opencodeConfig.<system>`: the fragment a deployment overlays onto its OpenCode config. It carries the plan agent's
-  permissions, the `instructions` list, the deny-by-default floor for the director tooling with the ticket resolver's
-  read-only allows, and `plugins` entries holding the director and linear-adapter store paths.
+  permissions, the `instructions` list, the deny-by-default floor for the director tooling with the director agent's
+  allows for those tools and the ticket resolver's read-only allows, and `plugins` entries holding the director and
+  linear-adapter store paths.
 
 `writs/skills/` ships as one full tree per client because `review-pr` is composed per client at build: its
 `@workspaceSetup@` marker gets the host's workspace block spliced over it, so each client loads a complete document;

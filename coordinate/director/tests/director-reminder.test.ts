@@ -225,15 +225,12 @@ async function leaveText(): Promise<string> {
 test("registers on the context hook", async () => {
   const fixture = fakeContext();
   const cleanup = await plugin.setup(fixture.ctx);
-  // Two hooks ride the entry: the permission re-assert's prompt hook and
-  // the reminder's context hook. Both dispose with teardown.
-  assert.equal(fixture.hooks.length, 2);
   assert.deepEqual(
     fixture.hooks.map((hook) => hook.name),
-    ["prompt", "context"],
+    ["context"],
   );
   await cleanup?.();
-  assert.deepEqual(fixture.hookDisposals, ["prompt", "context"]);
+  assert.deepEqual(fixture.hookDisposals, ["context"]);
 });
 
 test("the persistence trigger subscribes types-filtered, like plan.ts's subscription", async () => {
@@ -445,7 +442,7 @@ test("a failed persistence store is caught; the reconciled window keeps its spli
   // The splice landed before the failure: the window carries the
   // reminder, the failure is named once, and nothing rejects.
   assert.equal(thrown, undefined);
-  assert.equal(fixture.hooks.length, 2);
+  assert.equal(fixture.hooks.length, 1);
   assert.equal(fixture.synthetics.length, 0);
   assert.equal(logs.length, 1);
   assert.match(logs[0], /reminder persistence for ses-director failed/);
@@ -571,7 +568,7 @@ test("the reminder legs degrade without the event surface; the reconcile stands 
   await fixture.fireHook("context", ctx);
 
   // The load does not fail, the reconcile still registers and splices.
-  assert.equal(fixture.hooks.length, 2);
+  assert.equal(fixture.hooks.length, 1);
   assert.equal(ctx.messages.length, 2);
   assert.equal(fixture.synthetics.length, 1);
   assert.equal(fixture.synthetics[0].resume, false);

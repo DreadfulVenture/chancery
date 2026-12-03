@@ -120,8 +120,13 @@ applies configured plugins before config-file agents, and the config layer sets 
 the consumer's values win. Permission rules evaluate last-match-wins (the host's `Permission.evaluate` takes the last
 matching rule), and the consumer's rules land after the shipped ones.
 
-The local-permission rules and this file move in lockstep: a rule in the module's permission floor without its
-counterpart allow here strips a tool from the director agent.
+The flake's `opencodeConfig` fragment is what grants the director agent its mutating tools: `director_dispatch`,
+`director_steer`, `manifest_write`, `manifest_drop`, `worktree_add`, and `worktree_remove`. The fragment denies them to
+every agent and allows them to the director through `agents.director.permissions`, both generated from one list in the
+flake. This file carries no allow for them: at opencode v2.4.4 an allow the plugin registers itself can lose to the
+config-level deny. A deployment that loads the plugin without the fragment has no floor for those tools. The
+`opencode-config-director-allow` flake check fails when a denied tool lacks the director's allow or an allow lacks its
+deny.
 
 ## Checks
 

@@ -126,8 +126,8 @@
 // module. That interrupt attempts its own notice rather than staying
 // silent; the pump can be torn down by the same shutdown before it sends.
 
-// The entry composes the family: the guidance registration and the
-// permission re-assert (registration.ts), the delegation reminder legs
+// The entry composes the family: the guidance registration
+// (registration.ts), the delegation reminder legs
 // (reminder.ts), the pump's tracking and delivery (tracker.ts), and the
 // tools — the lane (dispatch.ts), the pull leg (reports.ts), the
 // manifest surface (manifest.ts), and the worktree lifecycle
@@ -140,7 +140,6 @@ import { makeManifestTools } from "./manifest.ts";
 import {
   registerAgent,
   registerCommands,
-  registerPermissionReassert,
   registerSkills,
 } from "./registration.ts";
 import { makeReportReadTool } from "./reports.ts";
@@ -175,14 +174,9 @@ export type {
 
 const setup = async (ctx: HostContext): Promise<() => void> => {
   const debug = makeDebug(ctx);
-  const directorPermissions = await registerAgent(ctx, debug);
+  await registerAgent(ctx, debug);
   await registerSkills(ctx, debug);
   await registerCommands(ctx, debug);
-  const hookRegistration = await registerPermissionReassert(
-    ctx,
-    directorPermissions,
-    debug,
-  );
   // The per-turn delegation reminder (PRJ-519): both legs, degrade like
   // every registration here — a host without a surface runs without the
   // leg, and the load does not fail.
@@ -216,7 +210,6 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
     controller.abort();
     reminder.controller?.abort();
     void Promise.resolve(registration?.dispose?.());
-    void Promise.resolve(hookRegistration?.dispose?.());
     void Promise.resolve(reminder.registration?.dispose?.());
   };
 };

@@ -195,20 +195,6 @@ export function fakeContext(
     path: string;
     content: string;
   }> = [];
-  // The agent transforms in registration order, and a replay that models
-  // the host's agent state: every read after a change rebuilds from the
-  // defaults and replays every registered transform in insertion order
-  // (packages/core/src/state.ts). Immediate application models one
-  // replay; replayAgents() runs the whole chain again, so a test that
-  // registers a transform between two replays sees the host's ordering.
-  const agentTransforms: Array<
-    (editor: {
-      update: (
-        id: string,
-        update: (agent: Record<string, any>) => void,
-      ) => void;
-    }) => void
-  > = [];
   const applyAgentTransform = (
     fn: (editor: {
       update: (
@@ -217,7 +203,6 @@ export function fakeContext(
       ) => void;
     }) => void,
   ) => {
-    agentTransforms.push(fn);
     fn({
       update: (id, update) => {
         const current = agents.get(id) ?? defaultAgent(id);
@@ -225,36 +210,6 @@ export function fakeContext(
         update(current);
       },
     });
-  };
-  const replayAgents = () => {
-    agents.clear();
-    for (const fn of agentTransforms) {
-      fn({
-        update: (id, update) => {
-          const current = agents.get(id) ?? defaultAgent(id);
-          agents.set(id, current);
-          update(current);
-        },
-      });
-    }
-  };
-  // The last matching rule for an action, the host's evaluation
-  // (Permission.evaluate's findLast over the merged ruleset; Wildcard
-  // matching is exact for the names these tests use).
-  const lastRule = (
-    agentId: string,
-    action: string,
-  ): { action: string; resource: string; effect: string } | undefined => {
-    const rules = agents.get(agentId)?.permissions ?? [];
-    for (let i = rules.length - 1; i >= 0; i -= 1) {
-      const rule = rules[i] as {
-        action: string;
-        resource: string;
-        effect: string;
-      };
-      if (rule.action === action || rule.action === "*") return rule;
-    }
-    return undefined;
   };
   // The session hooks the module registered, with a fire helper per name.
   const hooks: Array<{
@@ -516,7 +471,6 @@ export function fakeContext(
     switched,
     switchedAgents,
     agents,
-    agentTransforms,
     skills,
     commands,
     mails,
@@ -525,8 +479,6 @@ export function fakeContext(
     hooks,
     hookDisposals,
     fireHook,
-    replayAgents,
-    lastRule,
   };
 }
 
