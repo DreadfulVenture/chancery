@@ -96,8 +96,39 @@ Work fitting none of these archetypes has no guidance here. Say that rather than
 
 ### 4. Draft
 
-Nothing in this step comes from this file. On the template path the headings and their bracketed instructions are the
-spec; on the archetype path the file just read is.
+On the template path the headings and their bracketed instructions are the spec. On the archetype path the file you just
+read is the spec. Neither spec says how to write the sentences. The person picking the ticket up reads the draft cold.
+Apply these rules to the title and every section, on both paths.
+
+Write every sentence in one of two shapes: a process does a plain thing ("the plugin refuses a write from an
+unregistered conversation"), or a condition holds ("an empty result means nothing matched").
+
+You run the test on the draft before moving to step 5. Read the draft aloud, sentence by sentence:
+
+- **Who does what?** The subject is a person or a named process. You put the action in the verb. Never give an artifact
+  one of the storytelling verbs ("lands", "rides", "flows", "catches up", "shrinks"). Say who acts, or state the
+  condition:
+
+  > Before: the legacy corrected transcripts catch up their identity stamps
+  >
+  > After: every corrected transcript carries its identity stamps
+
+- **One fact per sentence.** Put one fact in each sentence. A second fact is a second sentence:
+
+  > Before: context's authenticated HTTP surface lets an operator list the sessions whose active corrected transcript
+  > carries stamp-less speech segments
+  >
+  > After: An operator lists sessions over the authenticated HTTP API. A session is in the list when its active
+  > corrected transcript has speech segments without stamps.
+
+- **No nouns stacked before a verb.** When you read two or more nouns between the subject and its verb, rewrite the
+  sentence as two sentences.
+
+Never repair a broken sentence by swapping in a new verb. Say who acts, or state the condition:
+
+> Before: the queue shrinks toward its end
+>
+> After: the queue is empty once the last job finishes
 
 ### 5. Humanize and judge
 
