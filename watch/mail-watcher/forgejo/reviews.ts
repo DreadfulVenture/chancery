@@ -37,8 +37,9 @@ export type ReviewsPollHost = {
 // on the page it registered against. The baseline read is one read,
 // through the same client a pass reads with; when Forgejo cannot
 // answer it (an outage, an answer that does not parse), the kernel
-// stamps the watch baseline-pending, and the first poll pass spends its
-// page instead — the backlog never wakes, whatever the timing. (The
+// stamps the watch baseline-pending with the register time, and the
+// first poll pass that reads spends the reviews submitted up to that
+// time instead — the backlog never wakes, whatever the timing. (The
 // kind guard and the unread-to-pending mapping are the base class's
 // baseline template.)
 export const readBaselineOf = async (
@@ -95,13 +96,25 @@ const reviewsPage = async (
   return { data };
 };
 
+// The baseline-pending pass's split: a review submitted after the
+// register time arrived after the watch and wakes; the rest is the
+// backlog, spent and waking nobody. A review without a submit time that
+// parses, or a row with no register time, has no honest split point and
+// is spent. The submit time is Forgejo's clock and the register time the
+// host's, so a review within the clock skew can land on either side.
 const baselineReviews = (
   reviews: Array<NonNullable<ReturnType<typeof parseReviews>>[number]>,
+  baselineAt: number | null,
 ): WatchEvent[] =>
-  reviews.map((review) => ({
-    ...reviewEventOf(review),
-    baseline: true,
-  }));
+  reviews.map((review) => {
+    const submitted =
+      review.submittedAt === undefined ? NaN : Date.parse(review.submittedAt);
+    return baselineAt !== null &&
+      Number.isFinite(submitted) &&
+      submitted > baselineAt
+      ? reviewEventOf(review)
+      : { ...reviewEventOf(review), baseline: true };
+  });
 
 // The page the parser refused: said on the watch's own line, and the
 // pass's drain answers whatever the queue still holds.
@@ -180,7 +193,9 @@ export const reviewsPollOf = async (
   }
   const reviews = parseReviews(read.data);
   if (!reviews) return unparsedReviews(host.debug, cursor, queued, watch);
-  if (cursor.baselinePending) return baselineReviews(reviews);
+  if (cursor.baselinePending) {
+    return baselineReviews(reviews, cursor.baselineAt);
+  }
   return [
     ...drainedReviews(cursor, queued),
     ...freshReviewEvents(watch, cursor, queued, reviews),

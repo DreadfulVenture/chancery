@@ -336,6 +336,128 @@ test("a register whose baseline read cannot run stamps baseline-pending; the fir
     await forgejo.close();
   }
 });
+test("a review submitted while the register's baseline read was failing wakes once when Forgejo recovers; the backlog never does", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const before = new Date(Date.now() - 60_000).toISOString();
+    state.reviews.set("83", [
+      {
+        id: 163,
+        reviewer: "zenigata",
+        state: "REQUEST_CHANGES",
+        submittedAt: before,
+      },
+      { id: 165, reviewer: "example-user", state: "COMMENT" },
+    ]);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        state.outage = true;
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr-reviews", repo: "acme/widgets", ref: "83" },
+          { sessionID: "ses-1" },
+        );
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(row.baseline, "pending");
+        assert.equal(typeof row.baselineAt, "number");
+
+        // A review lands during the outage, after the register.
+        state.reviews.get("83")!.push({
+          id: 171,
+          reviewer: "zenigata",
+          state: "APPROVED",
+          submittedAt: new Date(Date.now() + 1000).toISOString(),
+        });
+        await settle(10);
+        assert.equal(fixture.mails.length, 0);
+
+        state.outage = false;
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(
+          fixture.mails[0].text.includes(
+            "review 171 by zenigata — APPROVED on acme/widgets#83",
+          ),
+          fixture.mails[0].text,
+        );
+        await settle(60);
+        assert.equal(fixture.mails.length, 1, "the backlog never wakes");
+        const current = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(current.baseline, undefined);
+        assert.equal(current.baselineAt, undefined);
+        assert.deepEqual(current.delivered, {
+          163: true,
+          165: true,
+          171: true,
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+test("a pr-reviews pending row stamped without a register time spends its first page whole", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.reviews.set("83", [
+      { id: 163, reviewer: "zenigata", state: "REQUEST_CHANGES" },
+      {
+        id: 171,
+        reviewer: "zenigata",
+        state: "APPROVED",
+        submittedAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
+    const fixture = fakeContext(
+      [
+        {
+          id: "ses-1",
+          metadata: {
+            chancery: {
+              watches: [
+                {
+                  id: "w-legacy1",
+                  session: "ses-1",
+                  kind: "pr-reviews",
+                  repo: "acme/widgets",
+                  ref: "83",
+                  baseline: "pending",
+                  delivered: {},
+                },
+              ],
+            },
+          },
+        },
+      ],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await waitFor(
+          () => stampedWatches(fixture, "ses-1").at(0)?.baseline === undefined,
+        );
+        await settle(40);
+        assert.equal(fixture.mails.length, 0, "the whole page is backlog");
+        assert.deepEqual(stampedWatches(fixture, "ses-1").at(0)!.delivered, {
+          163: true,
+          171: true,
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
 test("the pr-reviews kind validates at register and is idempotent per session; another session owns its own watch", async () => {
   const forgejo = await startForgejo(forgejoState());
   try {

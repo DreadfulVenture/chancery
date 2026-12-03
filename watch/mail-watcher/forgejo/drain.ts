@@ -15,8 +15,8 @@ import type { ForgejoIngest } from "./reads.ts";
 
 // A queue entry the watch consumes or cannot: the entry's family and
 // the watch's kind and ref decide. A baseline-pending watch takes
-// nothing — the fresh page its first pass spends whole covers the
-// queue's entries, and the spend's markers keep their replays absorbed
+// nothing — the fresh page its first pass reads covers the queue's
+// entries, and the markers that pass writes keep their replays absorbed
 // (the baseline race's resolution). A queue entry the watch cannot
 // consume stays queued for the watch that can; a repo's register still
 // in flight is no consumer at all.

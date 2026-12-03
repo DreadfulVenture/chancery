@@ -64,6 +64,7 @@ type ReviewSpec = {
   reviewer: string;
   state: string;
   url?: string;
+  submittedAt?: string;
 };
 
 // The pull request's own state fields a test wants the PR read to carry;
@@ -297,6 +298,9 @@ export async function startForgejo(state: ForgejoState) {
               user: { login: review.reviewer },
               state: review.state,
               ...(review.url ? { html_url: review.url } : {}),
+              ...(review.submittedAt
+                ? { submitted_at: review.submittedAt }
+                : {}),
             })),
           );
           return;

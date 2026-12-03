@@ -450,3 +450,147 @@ test("a second register on the same repo and number returns the claimed watch; a
     await forgejo.close();
   }
 });
+
+// A github-pr watch registered while the api fails, with one review and
+// one comment as its backlog: `arrive` lands what the outage hides, then
+// the api recovers and the pass settles. Answers the mails and the row.
+const pendingThenRecovered = async (
+  arrive: (state: ReturnType<typeof ghState>) => void,
+  wakes: number,
+) => {
+  const state = ghState();
+  state.pull = mkPull();
+  state.reviews = [mkReview(101)];
+  state.comments = [mkComment(201)];
+  state.outage = true;
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    let row: ReturnType<typeof ghRow>;
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await register(fixture, "ses-1", {
+          kind: "github-pr",
+          repo: REPO,
+          ref: "12",
+        });
+        await waitFor(() => ghRow(fixture, "ses-1", "github-pr") !== undefined);
+        const pending = ghRow(fixture, "ses-1", "github-pr")!;
+        assert.equal(pending.baseline, "pending");
+        assert.equal(typeof pending.baselineAt, "number");
+        arrive(state);
+        await settle(10);
+        assert.equal(fixture.mails.length, 0);
+        state.outage = false;
+        await waitFor(
+          () => ghRow(fixture, "ses-1", "github-pr")?.baseline === undefined,
+        );
+        await waitFor(() => fixture.mails.length >= wakes);
+        await settle(60);
+        row = ghRow(fixture, "ses-1", "github-pr")!;
+        assert.equal(row.baselineAt, undefined);
+      } finally {
+        await cleanup?.();
+      }
+    });
+    return { mails: fixture.mails.map((mail) => mail.text), row: row! };
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+};
+
+test("a review and a comment made while the register's baseline read was failing each wake once when the api recovers; the backlog never does", async () => {
+  const later = new Date(Date.now() + 1000).toISOString();
+  const { mails, row } = await pendingThenRecovered((state) => {
+    state.reviews.push(mkReview(102, { submitted_at: later }));
+    state.comments.push(mkComment(202, { created_at: later }));
+    state.pull = mkPull({ updated_at: later });
+  }, 2);
+  assert.equal(mails.length, 2, mails.join("\n---\n"));
+  assert.ok(mails.some((text) => text.includes("review 102 by ada")));
+  assert.ok(mails.some((text) => text.includes("comment 202")));
+  assert.ok(!mails.some((text) => text.includes("review 101")));
+  assert.ok(!mails.some((text) => text.includes("comment 201")));
+  assert.ok(
+    !mails.some((text) => text.includes("— changed")),
+    "the comment accounts for the bump",
+  );
+  assert.deepEqual(row.delivered, {
+    r101: true,
+    c201: true,
+    r102: true,
+    c202: true,
+  });
+});
+
+test("a record bump no item accounts for, made while the register's baseline read was failing, wakes once as the change", async () => {
+  const later = new Date(Date.now() + 1000).toISOString();
+  const { mails, row } = await pendingThenRecovered((state) => {
+    state.pull = mkPull({ updated_at: later });
+  }, 1);
+  assert.equal(mails.length, 1, mails.join("\n---\n"));
+  assert.ok(mails[0].includes("— changed"), mails[0]);
+  assert.deepEqual(row.delivered, {
+    r101: true,
+    c201: true,
+    [`chg@${later}`]: true,
+  });
+});
+
+test("a github pending row stamped without a register time spends its first pages whole", async () => {
+  const later = new Date(Date.now() + 60_000).toISOString();
+  const state = ghState();
+  state.pull = mkPull({ updated_at: later });
+  state.reviews = [mkReview(101), mkReview(102, { submitted_at: later })];
+  state.comments = [mkComment(202, { created_at: later })];
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([
+      {
+        id: "ses-1",
+        metadata: {
+          chancery: {
+            watches: [
+              {
+                id: "w-legacy1",
+                session: "ses-1",
+                kind: "github-pr",
+                repo: REPO,
+                ref: "12",
+                baseline: "pending",
+                delivered: {},
+              },
+            ],
+          },
+        },
+      },
+    ]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await waitFor(
+          () => ghRow(fixture, "ses-1", "github-pr")?.baseline === undefined,
+        );
+        await settle(40);
+        assert.equal(fixture.mails.length, 0, "the whole page is backlog");
+        assert.deepEqual(ghRow(fixture, "ses-1", "github-pr")!.delivered, {
+          r101: true,
+          r102: true,
+          c202: true,
+          [`chg@${later}`]: true,
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+});

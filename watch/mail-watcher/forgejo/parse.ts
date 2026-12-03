@@ -98,6 +98,7 @@ const ZReviewRow = z.looseObject({
       .pipe(z.string().min(1)),
   }),
   html_url: z.string().min(1).optional().catch(undefined),
+  submitted_at: z.string().min(1).optional().catch(undefined),
 });
 
 export const parseReviews = (data) => {
@@ -113,6 +114,9 @@ export const parseReviews = (data) => {
       state: review.state,
       reviewer: review.user.login,
       ...(review.html_url !== undefined ? { url: review.html_url } : {}),
+      ...(review.submitted_at !== undefined
+        ? { submittedAt: review.submitted_at }
+        : {}),
     });
   }
   return reviews;

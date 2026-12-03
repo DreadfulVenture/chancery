@@ -100,9 +100,12 @@
 // a watch registered after a fast pipeline reports the finished result
 // never spends a close, so a close is never spent silently.
 // When the register-time read cannot run, the row stamps baseline-pending
-// and the first poll pass spends its pages instead; the terminal arrives
-// one pass late (the kernel's spend pass consumes the whole answer, so
-// the terminal cannot ride it) — a narrow, named trade.
+// with the register time, and the first poll pass that reads splits its
+// pages at that time: the reviews, comments, and record bump at or
+// before it are spent, and later ones wake. A pending row carrying no
+// register time spends its first pages whole. The pending pass reads no
+// close, so a pull request closed by then reports its close on the next
+// pass — a narrow, named trade.
 //
 // The change wake's account rule, stateless across passes: the record's
 // updated_at bump is accounted for when a parsed review or comment
@@ -182,7 +185,9 @@ import {
   parseRecord,
   parseReviewRows,
   parseWorkflowRunPage,
+  type ParsedComment,
   type ParsedRecord,
+  type ParsedReview,
 } from "./parse.ts";
 import {
   changeEventOf,
@@ -266,6 +271,15 @@ const readConfigOf = (
   }
   const url = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
   return { token: rawToken.trim(), url };
+};
+
+// The api's timestamps carry their offset, so they parse as absolute
+// times against the host's register time; the two clocks can drift, so
+// an item within the skew of the register can land on either side.
+const arrivedAfter = (ts: string | undefined, at: number | null): boolean => {
+  if (at === null || ts === undefined) return false;
+  const time = Date.parse(ts);
+  return Number.isFinite(time) && time > at;
 };
 
 const refUsable = (watch: AdoptedWatch): boolean => {
@@ -422,7 +436,8 @@ export class GitHubSource extends WatchSource {
   // and never on a close: a register-time baseline never spends a
   // terminal. When the api
   // cannot answer, the kernel stamps the watch baseline-pending and the
-  // first poll pass spends its pages instead. The kind guard and the
+  // first poll pass that reads spends what predates the register
+  // instead. The kind guard and the
   // unread-to-pending mapping are the base's template.
   protected baselineKinds(): readonly string[] {
     return [GH_KIND_PR, GH_KIND_ISSUE];
@@ -465,7 +480,8 @@ export class GitHubSource extends WatchSource {
   // The poll read, per kind — a pure read answering normalized events.
   // Null answers "the read gave nothing usable" (the pass skips; a
   // baseline-pending row keeps its flag); an array answers a successful
-  // read (a baseline-pending row spends it, empty or not). Never writes
+  // read (a baseline-pending row spends its baseline-marked events, empty
+  // or not, and the rest wake). Never writes
   // stamps, never delivers — the kernel owns both.
   async poll(
     watch: AdoptedWatch,
@@ -516,8 +532,8 @@ export class GitHubSource extends WatchSource {
     return this.freshEvents(watch, cursor, pass, pr, number, record);
   }
 
-  // The baseline-pending pass's spend: the reviews and comments the
-  // pages carry, plus the record's change marker, all baseline-true.
+  // The baseline-pending pass: the reviews and comments the pages carry
+  // and the record's change, split at the register time.
   private async baselineEvents(
     watch: AdoptedWatch,
     cursor: WatchCursor,
@@ -551,17 +567,46 @@ export class GitHubSource extends WatchSource {
       });
       return null;
     }
-    return [
-      ...reviewRows.map((review) => ({
-        ...reviewEventOf(review),
-        baseline: true,
-      })),
-      ...commentRows.map((comment) => ({
-        ...commentEventOf(comment),
-        baseline: true,
-      })),
-      { ...changeEventOf(record), baseline: true },
+    return this.baselineSplit(cursor, record, reviewRows, commentRows);
+  }
+
+  // The baseline-pending pass's split at the register time: a review
+  // submitted, a comment created, or a record bump after it arrived after
+  // the watch and wakes; the rest is the backlog, spent and waking
+  // nobody. A post-register bump takes the open pass's change rule over
+  // the post-register items, so an item that accounts for it is its one
+  // wake. An item without a time that parses, or a row with no register
+  // time, has no honest split point and is spent.
+  private baselineSplit(
+    cursor: WatchCursor,
+    record: ParsedRecord,
+    reviewRows: ParsedReview[],
+    commentRows: ParsedComment[],
+  ): WatchEvent[] {
+    const arrived = (ts: string | undefined) =>
+      arrivedAfter(ts, cursor.baselineAt);
+    const late = (event: WatchEvent, ts: string | undefined) =>
+      arrived(ts) ? event : { ...event, baseline: true };
+    const events = [
+      ...reviewRows.map((review) =>
+        late(reviewEventOf(review), review.submittedAt),
+      ),
+      ...commentRows.map((comment) =>
+        late(commentEventOf(comment), comment.createdAt),
+      ),
     ];
+    if (!arrived(record.updatedAt)) {
+      events.push({ ...changeEventOf(record), baseline: true });
+      return events;
+    }
+    const change = this.changeEvent(
+      record,
+      cursor,
+      reviewRows.filter((review) => arrived(review.submittedAt)),
+      commentRows.filter((comment) => arrived(comment.createdAt)),
+    );
+    if (change) events.push(change);
+    return events;
   }
 
   // The open watch's fresh events: the reviews and comments neither

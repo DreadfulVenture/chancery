@@ -166,7 +166,8 @@ export class ForgejoSource extends WatchSource {
   // The poll read, per kind — a pure read answering normalized events.
   // Null answers "the read gave nothing usable" (the pass skips; a
   // baseline-pending row keeps its flag); an array answers a successful
-  // read (a baseline-pending row spends it, empty or not). The cursor is
+  // read (a baseline-pending row spends its baseline-marked events, empty
+  // or not, and the rest wake). The cursor is
   // the watch's stamp-carried progress; the memo shares this pass's
   // reads with the projection. The ingest queue's entries (PRJ-542)
   // answer ahead of the REST rows, in the order the read of each
