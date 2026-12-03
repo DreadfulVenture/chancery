@@ -99,3 +99,9 @@ domains, employer systems or addresses, the machine names of the operator's host
 (other systems' PR or project numbers), internal tool names, or personal usernames in fixtures. Use the neutral
 placeholders the tree already carries: the example.com forge, git, and service hosts, the neutral login, "the operator",
 and host role words ("the hub host", "a client host", "a laptop"). PRJ-### ids and "the operator" are expected and fine.
+
+A pull request's title and body are publication surfaces too: the squash merge bakes them into the mirrored history.
+Before creating a PR or updating its title or body, run a publication pass over the exact text — host names become role
+words ("the forge host", "the sessions host", "the daemon host"), private domains and paths go unnamed, deployment
+forensics and incident specifics reduce to the defect class, and process narration stays out (it lives in the ticket).
+The pass is a required step, not a style habit.
