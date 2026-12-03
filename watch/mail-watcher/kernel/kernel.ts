@@ -13,7 +13,9 @@
 // - Baseline-on-register is stamp-carried, not cursor-inferred. Register
 //   spends the backlog itself (the source's baseline read), and a watch
 //   whose register-time read could not run carries `baseline: "pending"`
-//   on the stamp — the first pass spends its page and wakes nobody. A
+//   and the register time on the stamp — the first successful pass
+//   spends the events its source marks baseline and wakes nobody for
+//   them; the rest of that page delivers once the spend commits. A
 //   watch whose first event is terminal must DELIVER on that first pass
 //   (a watch created after a fast pipeline reports the finished result),
 //   so "first pass" alone can never mean "spend silently".
@@ -203,6 +205,20 @@ function sourceKindMap(sources: WatchSource[]): Map<string, WatchSource> {
   return sourceOfKind;
 }
 
+// A register whose own baseline read could not run leaves the baseline
+// to the first poll pass; the marker and the register time ride the
+// stamp so a reload does not turn the backlog into a wake, nor a
+// post-register message into backlog. A pending row without a time gets
+// none guessed for it.
+const pendingOf = (
+  row: StampRow,
+): Pick<AdoptedWatch, "baseline" | "baselineAt"> => {
+  if (row.baseline !== "pending") return {};
+  return typeof row.baselineAt === "number" && Number.isFinite(row.baselineAt)
+    ? { baseline: "pending", baselineAt: row.baselineAt }
+    : { baseline: "pending" };
+};
+
 // Adoption reads without writing: a row whose kind sits outside the
 // registered kinds (a legacy leg's own row family) keeps its delivered
 // markers exactly as its owner wrote them; nothing rebuilds it.
@@ -230,10 +246,7 @@ function adoptInto(
       delivered: isRecord(row.delivered)
         ? ({ ...row.delivered } as Record<string, boolean>)
         : {},
-      // A register whose own baseline read could not run leaves the
-      // baseline to the first poll pass; the marker rides the stamp so
-      // a reload does not turn it back into a backlog wake.
-      ...(row.baseline === "pending" ? { baseline: "pending" as const } : {}),
+      ...pendingOf(row),
       ...(row.claimedBy && typeof row.claimedBy === "string"
         ? { claimedBy: row.claimedBy }
         : {}),
@@ -547,16 +560,17 @@ const settleTerminal = async (
 
 // The baseline spend: a register whose own baseline read could not run
 // (the source was down, the entry unusable) left the baseline to this
-// pass — the page as it stands is the backlog, spent whole, waking
+// pass — the page's baseline events are the backlog, spent, waking
 // nobody. The spend sends no mail, so a write that failed after
 // applying needs no failedWrites record — the next pass reads the
-// taken marker and wakes nothing either way.
+// taken marker and wakes nothing either way. Answers whether the spend
+// committed and the watch is still adopted.
 const spendBaseline = async (
   state: KernelState,
   source: WatchSource,
   watch: AdoptedWatch,
   events: WatchEvent[],
-) => {
+): Promise<boolean> => {
   const ids = events
     .filter((event) => event.baseline === true)
     .map((event) => event.id);
@@ -572,26 +586,29 @@ const spendBaseline = async (
         ...Object.fromEntries(ids.map((id) => [id, true])),
       };
       delete row.baseline;
+      delete row.baselineAt;
       return rows;
     },
   );
   if (spent === null) {
     state.registry.delete(watch.id);
     state.debug("watch.forgotten", { id: watch.id });
-    return;
+    return false;
   }
   if (spent === undefined) {
     state.registry.delete(watch.id);
     state.debug("watch.inert", { id: watch.id });
-    return;
+    return false;
   }
-  if (spent === false) return;
+  if (spent === false) return false;
   watch.baseline = undefined;
+  watch.baselineAt = undefined;
   for (const id of ids) watch.delivered[id] = true;
   // The family's historical op name for the spend — the Forgejo source's
   // pr-reviews is the spender this slice — kept so the MEMORY_SPAN_LOG
   // debug surface reads exactly as before.
   state.debug("review.baseline.spent", { id: watch.id, count: ids.length });
+  return true;
 };
 
 // The delivered events, under the privacy contract: an event carrying a
@@ -636,6 +653,10 @@ const pollWatch = async (
   const cursor: WatchCursor = {
     delivered: watch.delivered,
     baselinePending: watch.baseline === "pending",
+    baselineAt:
+      watch.baseline === "pending" && watch.baselineAt !== undefined
+        ? watch.baselineAt
+        : null,
   };
   const events = await source.poll(watch, cursor, { memo });
   if (events === null) return;
@@ -644,15 +665,24 @@ const pollWatch = async (
     // event outside the union is refused exactly as a deliverable one
     // — said once, never marked.
     const spendable: WatchEvent[] = [];
+    const arrived: WatchEvent[] = [];
     for (const event of events) {
-      const why = eventWhy(event);
-      if (why) {
-        refuseEvent(state, source, watch, event, why);
-        continue;
+      if (event?.baseline === true) {
+        const why = eventWhy(event);
+        if (why) {
+          refuseEvent(state, source, watch, event, why);
+          continue;
+        }
+        spendable.push(event);
+      } else {
+        arrived.push(event);
       }
-      spendable.push(event);
     }
-    await spendBaseline(state, source, watch, spendable);
+    // The events the source left unmarked arrived after the register:
+    // they deliver only once the spend commits, so a failed spend leaves
+    // the row pending and the next pass splits the same page again.
+    const committed = await spendBaseline(state, source, watch, spendable);
+    if (committed) await deliverEvents(state, source, watch, arrived);
     return;
   }
   await deliverEvents(state, source, watch, events);

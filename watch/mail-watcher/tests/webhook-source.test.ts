@@ -69,6 +69,7 @@ const watch = (kind: string, ref: string): AdoptedWatch => ({
 const cursor = (delivered: Record<string, boolean> = {}): WatchCursor => ({
   delivered,
   baselinePending: false,
+  baselineAt: null,
 });
 
 const runEntry = (
@@ -365,7 +366,7 @@ test("the baseline race: a baseline-pending watch takes nothing, and the backlog
   // Baseline pending: the pass spends the page whole and takes nothing.
   const pending = await source.poll(
     watch("pr-reviews", "7"),
-    { delivered: {}, baselinePending: true },
+    { delivered: {}, baselinePending: true, baselineAt: null },
     { memo: new Map() },
   );
   assert.deepEqual(

@@ -388,6 +388,44 @@ test("baseline pending: the first pass spends the page and wakes nobody; a later
   }
 });
 
+test("baseline pending: a mixed page spends its baseline events and delivers the rest once the spend commits", async () => {
+  const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+  const seen: Array<number | null> = [];
+  const { kernel, cleanup } = await boot(fixture, [
+    {
+      baseline: async () => null,
+      poll: (watch, cursor) => {
+        if (cursor.baselinePending) {
+          seen.push(cursor.baselineAt);
+          return [thingEvent("b1", { baseline: true }), thingEvent("late")];
+        }
+        return [thingEvent("b1"), thingEvent("late")];
+      },
+    },
+  ]);
+  try {
+    const before = Date.now();
+    await kernel.register(
+      { kind: "thing", repo: "acme/widgets", ref: "7" },
+      "ses-1",
+    );
+    const row = () => stampedWatches(fixture, "ses-1")[0];
+    await waitFor(() => fixture.mails.length === 1);
+    assert.ok(fixture.mails[0].text.includes("event late"));
+    assert.equal(row().baseline, undefined);
+    assert.equal(row().baselineAt, undefined);
+    assert.deepEqual(row().delivered, { b1: true, late: true });
+    assert.ok(
+      typeof seen[0] === "number" && seen[0] >= before,
+      `baselineAt ${seen[0]}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(fixture.mails.length, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
 test("baseline pending: register stamps the flag, before any pass could spend it", async () => {
   const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
   // A pass cadence no test tick reaches: the register's stamp is read

@@ -54,9 +54,13 @@ export type WatchEvent = {
 // stamp (the delivered markers are the cursor's store) and interpreted
 // by the source. `baselinePending` is the stamp-carried register-baseline
 // flag, not a first-pass inference — see the header comment.
+// `baselineAt` is the register time (epoch ms) a pending row carries, so
+// a source can tell the backlog from what arrived after the register;
+// null on a row that is not pending or that carries no time.
 export type WatchCursor = {
   delivered: Record<string, boolean>;
   baselinePending: boolean;
+  baselineAt: number | null;
 };
 
 // The per-pass read memo: one read per (source, surface) key, shared by
@@ -121,6 +125,8 @@ export type AdoptedWatch = {
   ref: string;
   delivered: Record<string, boolean>;
   baseline?: "pending";
+  /** The register time (epoch ms) of a baseline-pending row. */
+  baselineAt?: number;
   claimedBy?: string;
   note?: string;
   /**
@@ -194,8 +200,8 @@ export interface WatchSource {
    * Forgejo source's pr-reviews): the events the source already carries
    * at register are the spent backlog. Answers the spent ids; null
    * means the read could not run — the row is stamped baseline-pending
-   * and the first poll pass spends its page instead. A throw reads the
-   * same.
+   * with the register time, and the first successful poll pass spends
+   * the backlog instead. A throw reads the same.
    */
   baseline?(seed: WatchRowSeed): Promise<Record<string, boolean> | null>;
   /**
@@ -203,8 +209,10 @@ export interface WatchSource {
    * cursor === null semantics live in the cursor's fields, not in
    * null — see WatchCursor. Null answers "the read gave nothing usable"
    * (the pass skips; a baseline-pending row keeps its flag); an array
-   * answers a successful read (a baseline-pending row spends it, empty
-   * or not). Never writes stamps, never delivers.
+   * answers a successful read. On a baseline-pending row the kernel
+   * spends the array's baseline events, empty or not, and clears the
+   * flag; once that spend commits, any event not marked baseline is
+   * delivered the normal way. Never writes stamps, never delivers.
    */
   poll(
     watch: AdoptedWatch,

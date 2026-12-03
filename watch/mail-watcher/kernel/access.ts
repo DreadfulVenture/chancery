@@ -40,9 +40,9 @@ const claimedOutcome = (
 };
 
 // The register-time baseline: the source's own read. A read that
-// cannot run leaves the row baseline-pending — the first poll pass
-// spends its page instead, so the backlog never wakes, whatever the
-// timing.
+// cannot run leaves the row baseline-pending with the register time —
+// the first successful poll pass spends the backlog instead, so the
+// backlog never wakes, whatever the timing.
 const baselineOf = async (
   source: WatchSource,
   seed: WatchRowSeed,
@@ -80,7 +80,9 @@ const stampRegister = async (
     repo: seed.repo,
     ref: seed.ref,
     ...(claimGroup !== null ? { claimedBy: caller } : {}),
-    ...(pending ? { baseline: "pending" as const } : {}),
+    ...(pending
+      ? { baseline: "pending" as const, baselineAt: Date.now() }
+      : {}),
     ...(seed.note ? { note: seed.note } : {}),
     delivered: spentMap,
   };

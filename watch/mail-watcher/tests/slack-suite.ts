@@ -41,6 +41,7 @@ type WatchRow = {
   ref?: string;
   note?: string;
   baseline?: string;
+  baselineAt?: number;
   delivered?: Record<string, boolean>;
 };
 

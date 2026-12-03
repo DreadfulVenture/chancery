@@ -202,6 +202,198 @@ test("a register whose baseline read could not run leaves the backlog to the fir
     await forgejo.close();
   }
 });
+test("a message posted while the register's baseline read was failing wakes once when the read recovers; the backlog never does", async () => {
+  const state = slackState();
+  state.outage = true;
+  state.messages = [{ ts: tsAt(1), text: "the pre-watch history" }];
+  const slack = await startSlack(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: SLACK_TOKEN,
+      url: slack.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        const before = Date.now();
+        const reply = JSON.parse(
+          (
+            await tool(fixture, "watcher_register").execute(
+              { kind: "slack-channel", repo: "slack", ref: CHANNEL_ID },
+              { sessionID: "ses-1" },
+            )
+          ).content,
+        );
+        assert.equal(reply.ok, true);
+        await waitFor(() => slackRow(fixture, "ses-1") !== undefined);
+        const pending = slackRow(fixture, "ses-1")!;
+        assert.equal(pending.baseline, "pending");
+        assert.ok(
+          typeof pending.baselineAt === "number" &&
+            pending.baselineAt >= before &&
+            pending.baselineAt <= Date.now(),
+          `baselineAt ${pending.baselineAt}`,
+        );
+
+        // A message lands during the outage, after the register.
+        const during = tsAt(3600 + 30);
+        state.messages.push({ ts: during, text: "posted during the outage" });
+        await settle(10);
+        assert.equal(fixture.mails.length, 0);
+
+        state.outage = false;
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(
+          envelope(fixture.mails[0].text).includes(`message ${during}`),
+          fixture.mails[0].text,
+        );
+        assert.ok(
+          fixture.mails[0].text.includes("posted during the outage"),
+          fixture.mails[0].text,
+        );
+        const row = slackRow(fixture, "ses-1")!;
+        assert.equal(row.baseline, undefined);
+        assert.equal(row.baselineAt, undefined);
+        assert.deepEqual(row.delivered, {
+          [tsAt(1)]: true,
+          [during]: true,
+        });
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await slack.close();
+    await forgejo.close();
+  }
+});
+test("a pending row stamped without a register time spends its first page whole", async () => {
+  const state = slackState();
+  state.messages = [
+    { ts: tsAt(1), text: "older backlog" },
+    { ts: tsAt(3600 + 30), text: "newer than now" },
+  ];
+  const slack = await startSlack(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([
+      {
+        id: "ses-1",
+        metadata: {
+          chancery: {
+            watches: [
+              {
+                id: "w-legacy1",
+                session: "ses-1",
+                kind: "slack-channel",
+                repo: "slack",
+                ref: CHANNEL_ID,
+                baseline: "pending",
+                delivered: {},
+              },
+            ],
+          },
+        },
+      },
+    ]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: SLACK_TOKEN,
+      url: slack.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await waitFor(() => slackRow(fixture, "ses-1")?.baseline === undefined);
+        await settle(40);
+        assert.equal(fixture.mails.length, 0, "the whole page is backlog");
+        assert.deepEqual(slackRow(fixture, "ses-1")!.delivered, {
+          [tsAt(1)]: true,
+          [tsAt(3600 + 30)]: true,
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await slack.close();
+    await forgejo.close();
+  }
+});
+test("a restart between a failed baseline read and its recovery keeps the register time: the later post wakes once", async () => {
+  const state = slackState();
+  state.outage = true;
+  state.messages = [{ ts: tsAt(1), text: "the pre-watch history" }];
+  const slack = await startSlack(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const first = fakeContext([{ id: "ses-1", metadata: {} }]);
+    first.ctx.options = optionsWith(forgejo.url, {
+      token: SLACK_TOKEN,
+      url: slack.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(first);
+      try {
+        const reply = JSON.parse(
+          (
+            await tool(first, "watcher_register").execute(
+              { kind: "slack-channel", repo: "slack", ref: CHANNEL_ID },
+              { sessionID: "ses-1" },
+            )
+          ).content,
+        );
+        assert.equal(reply.ok, true);
+        await waitFor(() => slackRow(first, "ses-1") !== undefined);
+      } finally {
+        await cleanup?.();
+      }
+    });
+    const stamped = slackRow(first, "ses-1")!;
+    assert.equal(stamped.baseline, "pending");
+    assert.equal(typeof stamped.baselineAt, "number");
+
+    const during = tsAt(3600 + 30);
+    state.messages.push({ ts: during, text: "posted while down" });
+
+    const second = fakeContext([
+      {
+        id: "ses-1",
+        metadata: structuredClone(first.sessions.get("ses-1")!.metadata),
+      },
+    ]);
+    second.ctx.options = optionsWith(forgejo.url, {
+      token: SLACK_TOKEN,
+      url: slack.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(second);
+      try {
+        state.outage = false;
+        await waitFor(() => second.mails.length === 1);
+        assert.ok(
+          envelope(second.mails[0].text).includes(`message ${during}`),
+          second.mails[0].text,
+        );
+        assert.deepEqual(slackRow(second, "ses-1")!.delivered, {
+          [tsAt(1)]: true,
+          [during]: true,
+        });
+        await settle(60);
+        assert.equal(second.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+    assert.equal(first.mails.length, 0);
+  } finally {
+    await slack.close();
+    await forgejo.close();
+  }
+});
 test("two sessions subscribed to one channel each wake exactly once per message", async () => {
   const state = slackState();
   state.messages = [{ ts: tsAt(1), text: "the pre-watch history" }];

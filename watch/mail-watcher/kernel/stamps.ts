@@ -22,6 +22,7 @@ export type StampRow = {
   note?: unknown;
   delivered?: unknown;
   baseline?: unknown;
+  baselineAt?: unknown;
   claimedBy?: unknown;
   [key: string]: unknown;
 };
@@ -120,6 +121,7 @@ export const stampRowOf = (watch: AdoptedWatch): StampRow => ({
   ref: watch.ref,
   ...(watch.claimedBy ? { claimedBy: watch.claimedBy } : {}),
   ...(watch.baseline ? { baseline: watch.baseline } : {}),
+  ...(watch.baselineAt !== undefined ? { baselineAt: watch.baselineAt } : {}),
   ...(watch.note ? { note: watch.note } : {}),
   ...(watch.reviewers ? { reviewers: watch.reviewers } : {}),
   delivered: watch.delivered,

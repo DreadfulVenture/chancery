@@ -18,9 +18,13 @@
 // mail-second means the cursor advances exactly when the bookkeeping
 // lands. The channel's history at register is the spent backlog (the
 // register path's own baseline read; when Slack cannot answer it, the
-// row is stamped baseline-pending and the first poll pass spends its
-// page instead), so a watch wakes on messages that arrive after it,
-// never the history it registered against.
+// row is stamped baseline-pending with the register time, and the first
+// poll pass that reads splits its page at that time: messages at or
+// before it are spent, later ones wake), so a watch wakes on messages
+// that arrive after it, never the history it registered against. A
+// pending row carrying no register time spends its first page whole.
+// The split compares Slack's ts against the host's clock, so a message
+// posted within the clock skew of the register can land on either side.
 //
 // What wakes: channel messages only — no thread replies (a later
 // slice's conversations.replies read), no edit/delete re-delivery (an
@@ -592,8 +596,8 @@ export class SlackSource extends WatchSource {
   // The register-time baseline read: the channel's current page is the
   // spent backlog — the watch wakes on messages that arrive after it. A
   // read that cannot run (an outage, an answer that does not parse)
-  // leaves the row baseline-pending; the first poll pass spends its page
-  // instead. The backlog never wakes, whatever the timing. The kind
+  // leaves the row baseline-pending; the first poll pass that reads
+  // spends the messages up to the register time instead. The kind
   // guard and the unread-to-pending mapping are the base's template.
   protected baselineKinds(): readonly string[] {
     return [SLACK_KIND];
@@ -651,14 +655,9 @@ export class SlackSource extends WatchSource {
       );
       return null;
     }
-    // The register-time baseline's spend: the page as it stands is the
-    // backlog, spent whole, waking nobody.
     if (cursor.baselinePending) {
       this.noteWhy(channel, "");
-      return page.rows.map((row) => ({
-        ...messageEventOf(row),
-        baseline: true,
-      }));
+      return this.baselineSplit(page.rows, cursor.baselineAt, pass.memo);
     }
     this.noteStorm(page, channel);
     const fresh = classifyMessages(page.rows, floorMs, cursor.delivered);
@@ -667,6 +666,28 @@ export class SlackSource extends WatchSource {
       wakes.push(messageEventOf(row, await this.senderNameOf(row, pass.memo)));
     }
     return wakes;
+  }
+
+  // The register-time baseline's spend: messages at or before the
+  // register time are the backlog, spent and waking nobody; later ones
+  // arrived after the watch and wake. A row with no register time has no
+  // honest split point, so its whole page is spent.
+  private async baselineSplit(
+    rows: ParsedMessage[],
+    baselineAt: number | null,
+    memo: PassMemo,
+  ): Promise<WatchEvent[]> {
+    const cutoff =
+      baselineAt === null ? Number.POSITIVE_INFINITY : baselineAt / 1000;
+    const events: WatchEvent[] = [];
+    for (const row of rows) {
+      if (row.tsMs <= cutoff) {
+        events.push({ ...messageEventOf(row), baseline: true });
+      } else {
+        events.push(messageEventOf(row, await this.senderNameOf(row, memo)));
+      }
+    }
+    return events;
   }
 
   // The storm trade, said when it changes: a full page claiming more
