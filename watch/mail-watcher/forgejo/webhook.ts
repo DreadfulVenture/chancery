@@ -28,7 +28,8 @@
 // poll that cannot read Forgejo never invents a verdict, and a
 // delivery it cannot name never queues one.
 
-import { isRecord, type Debug, type WatchEvent } from "./kernel.ts";
+import { z } from "zod";
+import { isRecord, type Debug, type WatchEvent } from "../kernel/kernel.ts";
 
 // The Actions statuses the wake family reads, shared with the Forgejo
 // source's REST boundary (one vocabulary for the wire's two doors).
@@ -139,41 +140,64 @@ export const createIngestQueue = ({
   };
 };
 
+// The wire's de-shape leaves: one whole number-or-absent, one
+// non-empty string-or-absent (the emptiness reads on the trimmed
+// value, the kept value stays raw). A leaf that does not parse drops
+// the leaf and keeps the payload; every required decision still runs
+// on what arrived.
+const ZHookInt = z.number().int().catch(undefined);
+const ZHookString = z
+  .string()
+  .refine((value) => value.trim() !== "")
+  .catch(undefined);
+
 // The delivery's repo: the payload's repository record, full_name
 // first, owner/name assembled behind it. Both sides read lowercase —
 // the ingest queue keys by this name and the registered watch's repo
 // is canonicalized the same way at registration (the Forgejo source's
 // normalize), so a case-mismatched spelling can never miss a
 // delivery. No record, no repo, no event.
+const ZHookRepository = z.looseObject({
+  full_name: ZHookString,
+  name: ZHookString,
+  owner: z.looseObject({ login: ZHookString }).catch(undefined),
+});
+
 const repoNameOf = (repository: unknown): string | null => {
-  if (!isRecord(repository)) return null;
-  if (typeof repository.full_name === "string") {
-    const name = repository.full_name.trim().toLowerCase();
+  const parsed = ZHookRepository.safeParse(repository);
+  if (!parsed.success) return null;
+  const record = parsed.data;
+  if (record.full_name !== undefined) {
+    const name = record.full_name.trim().toLowerCase();
     if (/^[^/]+\/[^/]+$/.test(name)) return name;
   }
   const owner =
-    isRecord(repository.owner) && typeof repository.owner.login === "string"
-      ? repository.owner.login.trim().toLowerCase()
+    record.owner !== undefined && record.owner.login !== undefined
+      ? record.owner.login.trim().toLowerCase()
       : "";
   const name =
-    typeof repository.name === "string"
-      ? repository.name.trim().toLowerCase()
-      : "";
+    record.name !== undefined ? record.name.trim().toLowerCase() : "";
   if (owner && name) return `${owner}/${name}`;
   return null;
 };
 
-const intOf = (value: unknown): number | undefined =>
-  typeof value === "number" && Number.isInteger(value) ? value : undefined;
+// The review family's payload shape: the pull request's index rides the
+// record's own `number` (the GitHub-compatible field) behind `index`
+// (the REST record's name), and the review's reviewer, state, and url
+// are the fields a wake carries.
+const ZHookPull = z.looseObject({
+  number: ZHookInt,
+  index: ZHookInt,
+  merged: z.boolean().optional().catch(undefined),
+  merged_at: ZHookString,
+  closed_at: ZHookString,
+  updated_at: ZHookString,
+});
 
-const stringOf = (value: unknown): string | undefined =>
-  typeof value === "string" && value.trim() !== "" ? value : undefined;
-
-// The pull request payload's index: Forgejo carries it on the
-// pull_request record itself (number, the GitHub-compatible field;
-// index behind it, the REST record's name).
-const prIndexOf = (pull: Record<string, unknown>): number | undefined =>
-  intOf(pull.number) ?? intOf(pull.index);
+const prIndexOf = (pull: {
+  number?: number;
+  index?: number;
+}): number | undefined => pull.number ?? pull.index;
 
 /**
  * One verified delivery's normalized events: zero or one — a delivery
@@ -190,14 +214,20 @@ export const normalizeForgejoDelivery = (
   if (!isRecord(payload)) return null;
   const repo = repoNameOf(payload.repository);
   if (!repo) return null;
-  const action = stringOf(payload.action);
+  const action = ZHookString.safeParse(payload.action);
+  const actionName = action.success ? action.data : undefined;
 
   // The review family: a submitted review wakes the pr-reviews watches;
   // an edit or a dismissal does not (the review's id spent at submit),
   // and a PENDING review is an unsubmitted draft — the same drop the
   // REST reader applies.
   if (isRecord(payload.pull_request) && isRecord(payload.review)) {
-    return reviewDelivery(repo, action, payload.pull_request, payload.review);
+    return reviewDelivery(
+      repo,
+      actionName,
+      payload.pull_request,
+      payload.review,
+    );
   }
 
   // The pr family: the close is the pr watch's one terminal wake. The
@@ -205,7 +235,7 @@ export const normalizeForgejoDelivery = (
   // the how and the timestamp ride the merged flags exactly as the REST
   // lifecycle read maps them.
   if (isRecord(payload.pull_request)) {
-    return closeDelivery(repo, action, payload.pull_request);
+    return closeDelivery(repo, actionName, payload.pull_request);
   }
 
   // The run family: a run that reached a terminal status wakes the run
@@ -216,7 +246,7 @@ export const normalizeForgejoDelivery = (
   // has no content-derived id to carry: nothing is queued, and the REST
   // backstop covers it.
   if (isRecord(payload.workflow_run)) {
-    return runDelivery(repo, action, payload.workflow_run);
+    return runDelivery(repo, actionName, payload.workflow_run);
   }
 
   // The job family (workflow_job): the per-status job events the v17
@@ -225,6 +255,15 @@ export const normalizeForgejoDelivery = (
   // delivery answers and nothing is queued.
   return null;
 };
+
+// The review family's payload shape, beside its entry: the pull request
+// record and the review record, each leaf degrading to its own absence.
+const ZHookReview = z.looseObject({
+  id: ZHookInt,
+  state: ZHookString,
+  user: z.looseObject({ login: ZHookString }).catch(undefined),
+  html_url: ZHookString,
+});
 
 // The review family's ingest entry: the review's id the once-only
 // marker, the reviewer and state and url the mail renders.
@@ -235,17 +274,18 @@ const reviewDelivery = (
   review: Record<string, unknown>,
 ): IngestEntry | null => {
   if (action !== "submitted") return null;
-  const state = stringOf(review.state)?.trim() ?? "";
+  const parsedPull = ZHookPull.safeParse(pull);
+  const parsedReview = ZHookReview.safeParse(review);
+  if (!parsedPull.success || !parsedReview.success) return null;
+  const row = parsedReview.data;
+  const state = row.state?.trim() ?? "";
   if (state.toUpperCase() === "PENDING") return null;
-  const index = prIndexOf(pull);
-  const reviewId = intOf(review.id);
-  const reviewer =
-    isRecord(review.user) && typeof review.user.login === "string"
-      ? review.user.login.trim()
-      : "";
+  const index = prIndexOf(parsedPull.data);
+  const reviewId = row.id;
+  const reviewer = row.user?.login !== undefined ? row.user.login.trim() : "";
   if (index === undefined || reviewId === undefined || !state || !reviewer)
     return null;
-  const url = stringOf(review.html_url);
+  const url = row.html_url;
   return {
     family: "pr-review",
     repo,
@@ -272,11 +312,14 @@ const closeDelivery = (
   pull: Record<string, unknown>,
 ): IngestEntry | null => {
   if (action !== "closed") return null;
-  const index = prIndexOf(pull);
+  const parsedPull = ZHookPull.safeParse(pull);
+  if (!parsedPull.success) return null;
+  const row = parsedPull.data;
+  const index = prIndexOf(row);
   if (index === undefined) return null;
-  const merged = pull.merged === true;
-  const at = merged ? stringOf(pull.merged_at) : stringOf(pull.closed_at);
-  const updated = stringOf(pull.updated_at) ?? at ?? "";
+  const merged = row.merged === true;
+  const at = merged ? row.merged_at : row.closed_at;
+  const updated = row.updated_at ?? at ?? "";
   return {
     family: "pr-close",
     repo,
@@ -298,6 +341,20 @@ const closeDelivery = (
   };
 };
 
+// The run family's payload shape, beside its entry: the run record's
+// content-derived id's own fields (the payload's action and the run
+// record's updated_at), the status, and the url/sha/index leaves.
+const ZHookRun = z.looseObject({
+  id: ZHookInt,
+  status: ZHookString,
+  updated_at: ZHookString,
+  updated: ZHookString,
+  html_url: ZHookString,
+  head_sha: ZHookString,
+  run_number: ZHookInt,
+  index_in_repo: ZHookInt,
+});
+
 // The run family's ingest entry: a terminal delivery only, its
 // content-derived id from the action and updated_at, the head sha the
 // run watches match by.
@@ -306,9 +363,12 @@ const runDelivery = (
   action: unknown,
   run: Record<string, unknown>,
 ): IngestEntry | null => {
-  const runId = intOf(run.id);
-  const status = stringOf(run.status)?.trim().toLowerCase() ?? "";
-  const updated = stringOf(run.updated_at) ?? stringOf(run.updated);
+  const parsedRun = ZHookRun.safeParse(run);
+  if (!parsedRun.success) return null;
+  const row = parsedRun.data;
+  const runId = row.id;
+  const status = row.status?.trim().toLowerCase() ?? "";
+  const updated = row.updated_at ?? row.updated;
   if (
     runId === undefined ||
     !action ||
@@ -316,9 +376,9 @@ const runDelivery = (
     !TERMINAL_STATUSES.has(status)
   )
     return null;
-  const url = stringOf(run.html_url);
-  const sha = stringOf(run.head_sha);
-  const indexInRepo = intOf(run.run_number) ?? intOf(run.index_in_repo);
+  const url = row.html_url;
+  const sha = row.head_sha;
+  const indexInRepo = row.run_number ?? row.index_in_repo;
   return {
     family: "run",
     repo,

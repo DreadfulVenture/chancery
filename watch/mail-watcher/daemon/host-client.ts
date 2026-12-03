@@ -26,7 +26,7 @@
 import { readFileSync } from "node:fs";
 import os from "node:os";
 
-import { isRecord } from "../kernel.ts";
+import { isRecord } from "../kernel/kernel.ts";
 
 const HTTP_TIMEOUT_MS = 15_000;
 

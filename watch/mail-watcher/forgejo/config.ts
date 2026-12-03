@@ -19,7 +19,7 @@
 
 import os from "node:os";
 
-import { isRecord } from "./kernel.ts";
+import { isRecord } from "../kernel/kernel.ts";
 
 function debugOf() {
   let level = "";

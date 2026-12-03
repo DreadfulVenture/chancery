@@ -278,6 +278,7 @@ test("the daemon polls Forgejo, delivers mail through the session API, and keeps
         dbPath: join(stateHome, "pr-state.db"),
       },
       port: 0,
+      webhookPort: 0,
     });
     const client = routeClient(
       routeConfig({ options: { watcher: { daemonUrl: daemon.route.url } } }),

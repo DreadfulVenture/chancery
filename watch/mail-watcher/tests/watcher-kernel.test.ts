@@ -7,7 +7,7 @@ import {
   type WatchCursor,
   type WatchEvent,
   type WatchSource,
-} from "../kernel.ts";
+} from "../kernel/kernel.ts";
 
 // The watcher kernel's contract tests, against a fake source: sole-writer
 // semantics, adoption without re-delivery, baseline on register,

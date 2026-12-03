@@ -2,8 +2,8 @@
 // source (github.ts) owns what a read means; this module owns how it
 // travels: the GET, the credential, the paging walks, and the errors.
 
-import { isRecord } from "./kernel.ts";
-import { lastPageOf } from "./github-parse.ts";
+import { isRecord } from "../kernel/kernel.ts";
+import { lastPageOf } from "./parse.ts";
 
 // The reviews page: GitHub's per_page maximum. The Link walk reaches the
 // tail page past it (the newest window), never a second page before it.

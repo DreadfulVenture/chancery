@@ -78,9 +78,11 @@ let
     nodejs = nodejs_24;
   };
   # The entry's import closure (the traced set): the plugin entry, its
-  # glue (composer, route client, tools), the kernel family, and the
-  # forgejo wait/parse/mail legs the tools' WAIT_REVIEW_KIND rides. The
-  # daemon-side readers live outside it by design.
+  # glue (composer, route client, tools), the kernel family (contract,
+  # registration and wait arms, stamps) with the block contract the
+  # composer reads, and the forgejo wait/parse/mail/webhook legs the
+  # tools' WAIT_REVIEW_KIND rides. The daemon-side readers live outside
+  # it by design.
   pluginModules = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -88,15 +90,16 @@ let
       ./composer.ts
       ./route-client.ts
       ./tools.ts
-      ./kernel.ts
-      ./kernel-access.ts
-      ./kernel-contract.ts
-      ./kernel-wait.ts
-      ./stamps.ts
-      ./forgejo-wait.ts
-      ./forgejo-parse.ts
-      ./forgejo-mail.ts
-      ./webhook-events.ts
+      ./kernel/kernel.ts
+      ./kernel/access.ts
+      ./kernel/contract.ts
+      ./kernel/wait.ts
+      ./kernel/stamps.ts
+      ./kernel/block.ts
+      ./forgejo/wait.ts
+      ./forgejo/parse.ts
+      ./forgejo/mail.ts
+      ./forgejo/webhook.ts
     ];
   };
   # The director module family (PRJ-582): the same set the daemon

@@ -44,10 +44,10 @@
 const CLEANUP_POLL_WAIT_MS = 2_000;
 
 // The kernel's contract (the types the sources and the composer import)
-// lives in kernel-contract.ts; the durable stamp I/O lives in stamps.ts.
-// The kernel is the only writer of the registry, so every stamp mutation
-// rides the stamps.ts helpers, and every importer keeps its kernel.ts
-// import path.
+// lives in kernel/contract.ts; the durable stamp I/O lives in
+// kernel/stamps.ts. The kernel is the only writer of the registry, so
+// every stamp mutation rides the stamps.ts helpers, and every importer
+// keeps its kernel/kernel.ts import path.
 import {
   isRecord,
   type AdoptedWatch,
@@ -64,7 +64,7 @@ import {
   type WatchLeg,
   type WatchRowSeed,
   type WatchSource,
-} from "./kernel-contract.ts";
+} from "./contract.ts";
 export {
   isRecord,
   type AdoptedWatch,
@@ -98,12 +98,11 @@ import {
   writeStamps,
   type StampRow,
 } from "./stamps.ts";
-// The registration arms: the generic register and the forget (moved
-// whole to kernel-access.ts by PRJ-403's decomposition) and the batched
-// wait arm (kernel-wait.ts). The kernel factory binds all three to its
-// state.
-import { forgetOf, registerOf } from "./kernel-access.ts";
-import { waitReviewsOf } from "./kernel-wait.ts";
+// The registration arms: the generic register and the forget (the
+// registration's access module) and the batched wait arm (wait.ts).
+// The kernel factory binds all three to its state.
+import { forgetOf, registerOf } from "./access.ts";
+import { waitReviewsOf } from "./wait.ts";
 export { patchStamps, readStamps, stampOf, writeStamps };
 export type { StampRow };
 

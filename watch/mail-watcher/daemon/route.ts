@@ -38,13 +38,13 @@
 import type { Server } from "node:http";
 import { createAdaptorServer } from "@hono/node-server";
 import { Hono, type Context } from "hono";
-import { isRecord } from "../kernel.ts";
+import { isRecord } from "../kernel/kernel.ts";
 import type {
   RegisterOutcome,
   StampRow,
   WaitBatchRequest,
   WaitEntryOutcome,
-} from "../kernel.ts";
+} from "../kernel/kernel.ts";
 
 export type RouteDeps = {
   register: (

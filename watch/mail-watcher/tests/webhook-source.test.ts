@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ForgejoSource } from "../forgejo-source.ts";
-import { createIngestQueue } from "../webhook-events.ts";
-import type { AdoptedWatch, WatchCursor, WatchEvent } from "../kernel.ts";
-import type { IngestEntry } from "../webhook-events.ts";
+import { ForgejoSource } from "../forgejo/source.ts";
+import { createIngestQueue } from "../forgejo/webhook.ts";
+import type {
+  AdoptedWatch,
+  WatchCursor,
+  WatchEvent,
+} from "../kernel/kernel.ts";
+import type { IngestEntry } from "../forgejo/webhook.ts";
 
 // The Forgejo source's webhook half (PRJ-542): the drain runs before the
 // API read, the dedupe ids survive run reuse and replay, each family's

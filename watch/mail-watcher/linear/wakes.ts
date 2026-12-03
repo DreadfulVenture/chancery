@@ -4,7 +4,7 @@
 // source module owns the pass and the stamp machinery; this module owns
 // everything the Linear api's own shape answers for.
 
-import { mailEnvelope } from "../../coordinate/director/director.ts";
+import { mailEnvelope } from "../../../coordinate/director/director.ts";
 
 import { z } from "zod";
 

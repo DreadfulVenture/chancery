@@ -16,9 +16,18 @@
 // route-client.ts.
 
 import { routeClient, routeConfig } from "./route-client.ts";
+import { watcherBlockVerdict } from "./kernel/block.ts";
 import { createTools } from "./tools.ts";
 
 export const compose = async (ctx) => {
+  // The block's key set says itself at load: a key outside the family's
+  // (a typo, a renamed key) is said on its named line and the tools
+  // register anyway — a daemon that is down or unconfigured stays a
+  // per-call error, never a failed plugin load.
+  const verdict = watcherBlockVerdict(
+    ctx && typeof ctx === "object" ? (ctx.options?.watcher ?? {}) : {},
+  );
+  if (!verdict.ok) console.error(`[forgejo-watcher] ${verdict.reason}`);
   const route = routeClient(routeConfig(ctx));
   const { registerTool, listTool, forgetTool, waitTool, stateTool } =
     createTools({

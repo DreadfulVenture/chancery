@@ -33,7 +33,7 @@
 // theirs: the credential and config handling (the static readConfig,
 // which answers null — the source off — on any config it cannot serve),
 // the REST client and its page walk, the zod boundary, and the
-// incident-to-wake mapping. The composer (composer.ts) reads the config,
+// incident-to-wake mapping. The composition (daemon/composition.ts) reads the config,
 // builds the instance beside the Forgejo client, and calls poll() from
 // the poll pass; the stamp machinery (patchStamps, readStamps,
 // failedWrites, the stopped flag) is passed in, never forked.
@@ -61,11 +61,23 @@
 // source at init with a named line; the Forgejo source keeps running. The
 // plugin throws at init only for its Forgejo-side config.
 
-import { mailEnvelope } from "../../coordinate/director/director.ts";
+import {
+  incidentMail,
+  parseIncidentPage,
+  type ParsedIncident,
+} from "./parse.ts";
+import {
+  readConfigOf,
+  type Debug,
+  type PagerDutyConfig,
+  type PagerDutyServiceEntry,
+  type PagerDutySourceDeps,
+  type PatchStamps,
+  type ReadStamps,
+  type SourceContext,
+  type StampRow,
+} from "./config.ts";
 
-import { z } from "zod";
-
-const PD_DEFAULT_URL = "https://api.pagerduty.com";
 const PD_KIND = "pagerduty";
 const PD_API_TIMEOUT_MS = 15_000;
 // The incidents read's page: the route's own maximum.
@@ -111,84 +123,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// One watched service's entry, as the config carries it after readConfig
-// validated it.
-export type PagerDutyServiceEntry = {
-  service: string;
-  wake: string;
-  note?: string;
-};
-
-// The source's config as readConfig answers it — null means the source
-// is off, never an instance.
-export type PagerDutyConfig = {
-  token: string;
-  url: string;
-  services: PagerDutyServiceEntry[];
-};
-
-// The stamp row the claims machinery reads and patches: the
-// `chancery.watches` row, host-opaque beyond the fields the machinery
-// names.
-type StampRow = {
-  id?: string;
-  session?: string;
-  kind?: string;
-  ref?: string;
-  note?: string;
-  delivered?: Record<string, boolean>;
-  // The moment each delivered marker was written, as the prune's age.
-  markedAt?: Record<string, string>;
-  [key: string]: unknown;
-};
-
-type Debug = (op: string, attrs?: Record<string, unknown>) => void;
-
-// The context the source touches directly: the wake delivery. Everything
-// else rides through the stamp machinery passed in beside it.
-type SourceContext = {
-  session: {
-    synthetic: (input: { sessionID: string; text: string }) => Promise<unknown>;
-  };
-};
-
-// The stamp machinery's contract, stated where the mail-owed recovery
-// depends on it (review 339's 16308): patchStamps attempts the write
-// for ANY array a patch returns — an unchanged array included — and
-// answers that array or `false` (the write failed). It answers `null`
-// only when the patch itself aborted (a row it found gone), and
-// `undefined` when the session is gone. A settle whose marker persisted
-// under a failed-reported write therefore walks the failedWrites path:
-// the next pass re-attempts with the rows returned unchanged, and the
-// owed mail goes out once that write commits.
-type PatchStamps = (
-  ctx: SourceContext,
-  debug: Debug,
-  sessionID: string,
-  patch: (rows: StampRow[]) => StampRow[] | null,
-) => Promise<StampRow[] | null | false | undefined>;
-
-type ReadStamps = (
-  ctx: SourceContext,
-  debug: Debug,
-  sessionID: string,
-) => Promise<StampRow[] | null | undefined>;
-
-type PagerDutySourceDeps = {
-  config: PagerDutyConfig;
-  ctx: SourceContext;
-  debug: Debug;
-  patchStamps: PatchStamps;
-  readStamps: ReadStamps;
-  isStopped: () => boolean;
-  failedWrites: Set<string>;
-  /**
-   * The leg's pass budget in milliseconds, for tests; the deployment
-   * rides the module constant (composer.ts passes nothing here).
-   */
-  legBudgetMs?: number;
-};
-
 // The REST client: one GET per read against PagerDuty's /incidents, the
 // api key in the header in the scheme the route's docs carry. The client
 // is stateless, and its errors name the route and the status — never the
@@ -231,113 +165,6 @@ function pagerdutyClient(source: { token: string; url: string }) {
   return { get: request };
 }
 
-// The incident row's boundary shape: the fields a wake carries. A row
-// that drifts parses to a dropped row; the answer itself failing to be
-// an incident list parses to null — the pass is skipped, the wake never
-// invented.
-const ZIncidentRow = z.looseObject({
-  id: z.string(),
-  status: z.string(),
-  incident_number: z.number().optional(),
-  title: z.string().nullish(),
-  created_at: z.string().nullish(),
-  html_url: z.string().nullish(),
-  service: z.looseObject({ id: z.string() }).optional(),
-});
-
-// One parsed incident, as the wake carries it.
-type ParsedIncident = {
-  id: string;
-  status: string;
-  number?: number;
-  title?: string;
-  url?: string;
-  createdAt?: string;
-};
-
-/**
- * One incidents page, parsed at the PagerDuty boundary. Null when the
- * answer is not an incident list; a row that fails to name itself is
- * left out of the page. Non-triggered rows (acknowledged, resolved) are
- * dropped here — the wire's statuses[] filter is never leaned on alone.
- * The row's own service reference, when it carries one, must agree with
- * the watched service, so a wrongful answer never wakes the wrong
- * director.
- */
-function parseIncidentPage(
-  answer: unknown,
-  service: string,
-): { rows: ParsedIncident[]; served: number; more: boolean } | null {
-  const list = z
-    .looseObject({
-      incidents: z.array(z.unknown()),
-      more: z.boolean().optional(),
-    })
-    .safeParse(answer);
-  if (!list.success) return null;
-  const rows: ParsedIncident[] = [];
-  for (const raw of list.data.incidents) {
-    if (!isRecord(raw)) continue;
-    const parsed = ZIncidentRow.safeParse(raw);
-    if (!parsed.success) continue;
-    const id = parsed.data.id.trim();
-    const status = parsed.data.status.trim().toLowerCase();
-    if (!id || !status) continue;
-    if (status !== "triggered") continue;
-    const rowService = parsed.data.service?.id;
-    if (typeof rowService === "string" && rowService && rowService !== service)
-      continue;
-    rows.push({
-      id,
-      status,
-      ...(Number.isInteger(parsed.data.incident_number)
-        ? { number: parsed.data.incident_number }
-        : {}),
-      ...(typeof parsed.data.title === "string" && parsed.data.title.trim()
-        ? { title: parsed.data.title.trim() }
-        : {}),
-      ...(typeof parsed.data.html_url === "string" && parsed.data.html_url
-        ? { url: parsed.data.html_url }
-        : {}),
-      ...(typeof parsed.data.created_at === "string" && parsed.data.created_at
-        ? { createdAt: parsed.data.created_at }
-        : {}),
-    });
-  }
-  // The pagerduty answer carries `more` as the walk's end flag; an
-  // answer without it ends the walk. `served` is the raw row count the
-  // answer carried — the walk's offset advances by it, never by what
-  // the read asked.
-  return {
-    rows,
-    served: list.data.incidents.length,
-    more: list.data.more === true,
-  };
-}
-
-// The incident wake: one per new incident id, carried by the incident's
-// own words — its id and number, its title, its url, its trigger time.
-function incidentMail(
-  entry: PagerDutyServiceEntry,
-  rowId: string,
-  incident: ParsedIncident,
-): string {
-  const lines = [
-    "PagerDuty mail — incident",
-    `watch ${rowId} — pagerduty ${entry.service}${
-      entry.note ? ` — ${entry.note}` : ""
-    }`,
-    "",
-    incident.number !== undefined
-      ? `incident ${incident.id} (#${incident.number}) — triggered`
-      : `incident ${incident.id} — triggered`,
-  ];
-  if (incident.title) lines.push(`title ${incident.title}`);
-  if (incident.url) lines.push(`url ${incident.url}`);
-  if (incident.createdAt) lines.push(`triggered at ${incident.createdAt}`);
-  return mailEnvelope(lines);
-}
-
 // The claims row's delivered markers, as the stamp carries them.
 type ClaimsRow = {
   id: string;
@@ -351,90 +178,6 @@ type ClaimsRow = {
 // marked and nothing was delivered.
 type SettleOutcome = "seen" | "retry" | "gone";
 
-// The config's token field: the plugins entry's token, or the host
-// environment's PAGERDUTY_TOKEN. Null (the source off, the case named
-// on its line) when neither carries a usable one.
-function pdTokenOf(block: Record<string, unknown>): string | null {
-  const env = typeof process === "object" ? process.env : {};
-  const rawToken = block.token ?? env.PAGERDUTY_TOKEN;
-  if (
-    typeof rawToken !== "string" ||
-    rawToken.trim() === "" ||
-    rawToken.trim() === "null"
-  ) {
-    console.error(
-      "[forgejo-watcher] the pagerduty source is off: no api token — set options.watcher.pagerduty.token on the watcher's plugins entry, or PAGERDUTY_TOKEN in the host's environment",
-    );
-    return null;
-  }
-  return rawToken.trim();
-}
-
-// The config's url field: the REST api's http(s) base, trailing slashes
-// trimmed. Null (the source off, the case named) when the url is
-// unusable.
-function pdUrlOf(block: Record<string, unknown>): string | null {
-  const env = typeof process === "object" ? process.env : {};
-  const rawUrl = block.url ?? env.PAGERDUTY_API_URL ?? PD_DEFAULT_URL;
-  try {
-    const parsed = new URL(String(rawUrl).trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("not http(s)");
-    }
-    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
-  } catch {
-    console.error(
-      `[forgejo-watcher] the pagerduty source is off: url must be the PagerDuty REST api's http(s) base (got ${JSON.stringify(rawUrl)})`,
-    );
-    return null;
-  }
-}
-
-// The config's services: the watchable entries, dropped individually
-// with their named line; null when nothing watchable survives.
-function pdServicesOf(
-  block: Record<string, unknown>,
-): PagerDutyServiceEntry[] | null {
-  const services: PagerDutyServiceEntry[] = [];
-  const watched = new Set<string>();
-  const rawServices = Array.isArray(block.services) ? block.services : [];
-  for (const raw of rawServices) {
-    const service =
-      isRecord(raw) && typeof raw.service === "string"
-        ? raw.service.trim()
-        : "";
-    const wake =
-      isRecord(raw) && typeof raw.wake === "string" ? raw.wake.trim() : "";
-    const note =
-      isRecord(raw) && typeof raw.note === "string" ? raw.note.trim() : "";
-    if (!service || !wake) {
-      console.error(
-        "[forgejo-watcher] a pagerduty services entry is dropped: its service (the PagerDuty service id) and wake (the director session to wake) must both be non-empty strings",
-      );
-      continue;
-    }
-    if (watched.has(service)) {
-      console.error(
-        `[forgejo-watcher] the pagerduty service ${service} is watched twice; the later entry is dropped`,
-      );
-      continue;
-    }
-    watched.add(service);
-    services.push({
-      service,
-      wake,
-      ...(note ? { note: note.slice(0, 200) } : {}),
-    });
-  }
-  if (services.length === 0) {
-    console.error(
-      "[forgejo-watcher] the pagerduty source is off: no watchable services under options.watcher.pagerduty.services — each entry needs the PagerDuty service id (service) and the session to wake (wake)",
-    );
-    return null;
-  }
-  return services;
-}
-
 export class PagerDutySource {
   /**
    * The PagerDuty side of the watcher config. Null — the source off —
@@ -445,17 +188,7 @@ export class PagerDutySource {
    * source runs on what survives.
    */
   static readConfig(ctx: unknown): PagerDutyConfig | null {
-    const options = isRecord(ctx) && isRecord(ctx.options) ? ctx.options : {};
-    const watcher = isRecord(options.watcher) ? options.watcher : {};
-    const block = isRecord(watcher.pagerduty) ? watcher.pagerduty : null;
-    if (!block) return null;
-    const token = pdTokenOf(block);
-    if (token === null) return null;
-    const url = pdUrlOf(block);
-    if (url === null) return null;
-    const services = pdServicesOf(block);
-    if (services === null) return null;
-    return { token, url, services };
+    return readConfigOf(ctx);
   }
 
   config: PagerDutyConfig;

@@ -11,7 +11,7 @@ import {
   type RegisterRequest,
   type WatchRowSeed,
   type WatchSource,
-} from "./kernel-contract.ts";
+} from "./contract.ts";
 import { patchStamps, readStamps, stampRowOf, writeStamps } from "./stamps.ts";
 
 // One reviewer-owner per claim group: a second register on the same

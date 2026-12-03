@@ -4,8 +4,7 @@
 // poll's shapes build from them (the privacy contract's field kinds).
 
 import { z } from "zod";
-import { isRecord } from "./kernel.ts";
-import { TERMINAL_STATUSES } from "./webhook-events.ts";
+import { TERMINAL_STATUSES } from "./webhook.ts";
 
 // The Actions job row's boundary shape: the verdict's job line and its
 // failing-job log read name these.
@@ -75,33 +74,45 @@ export const parseRunRows = (data) => {
 // parser, which every consumer of the budget shares.
 export const REVIEWS_PER_READ = 50;
 
-// list_pull_reviews, one JSON record per review — the fields a wake
-// carries, read defensively: a shape that drifts parses to null and the
-// pass is skipped, so a poll that cannot read the reviews never invents
-// one. A review without a reviewer or a state is not a review this
-// watcher can name, and is left unparsed with the rest of the page. A
-// PENDING review is an unsubmitted draft: it is dropped here, so the
-// draft never wakes the session and its id is never spent — the verdict
-// that submitting turns it into (same id or a new one) still wakes.
+// The review row's boundary shape: the fields a wake carries, as the
+// api's own answer. The id, the state, and the reviewer are the row's
+// whole reason to exist — a row missing any of them is not a review this
+// watcher can name and fails whole. The url is the one degrading leaf: a
+// url that does not parse drops the leaf and keeps the row, so a
+// review's wake rides without its link rather than dropping the review.
+// A shape that drifts parses to null and the pass is skipped, so a poll
+// that cannot read the reviews never invents one. A PENDING review is an
+// unsubmitted draft: it is dropped here, so the draft never wakes the
+// session and its id is never spent — the verdict that submitting turns
+// it into (same id or a new one) still wakes.
+const ZReviewRow = z.looseObject({
+  id: z.number().int(),
+  state: z
+    .string()
+    .transform((state) => state.trim())
+    .pipe(z.string().min(1)),
+  user: z.looseObject({
+    login: z
+      .string()
+      .transform((login) => login.trim())
+      .pipe(z.string().min(1)),
+  }),
+  html_url: z.string().min(1).optional().catch(undefined),
+});
+
 export const parseReviews = (data) => {
   if (!Array.isArray(data)) return null;
   const reviews = [];
   for (const row of data) {
-    if (!isRecord(row)) continue;
-    const id = row.id;
-    const state = typeof row.state === "string" ? row.state.trim() : "";
-    const reviewer =
-      typeof row.user?.login === "string" ? row.user.login.trim() : "";
-    if (state.toUpperCase() === "PENDING") continue;
-    if (typeof id !== "number" || !Number.isInteger(id) || !state || !reviewer)
-      continue;
+    const answer = ZReviewRow.safeParse(row);
+    if (!answer.success) continue;
+    const review = answer.data;
+    if (review.state.toUpperCase() === "PENDING") continue;
     reviews.push({
-      id,
-      state,
-      reviewer,
-      ...(typeof row.html_url === "string" && row.html_url
-        ? { url: row.html_url }
-        : {}),
+      id: review.id,
+      state: review.state,
+      reviewer: review.user.login,
+      ...(review.html_url !== undefined ? { url: review.html_url } : {}),
     });
   }
   return reviews;
@@ -126,20 +137,30 @@ export const parsePullRecord = (data) => {
 };
 
 // The pull request's own state, read from the record the head
-// resolution already answers: `closed` with `merged` is a merge,
-// `closed` without one ended unmerged, and anything else — open, or a
-// shape this parser does not know — reads open. A watch is never ended
-// by a state that did not parse.
+// resolution already answers: the record's lifecycle fields, loosely
+// shaped, since the read is a mirror of whatever the api answers there.
+const ZLifecycleRecord = z.looseObject({
+  state: z.string().nullish(),
+  merged: z.boolean().optional(),
+  merged_at: z.string().nullish(),
+  closed_at: z.string().nullish(),
+});
+
+// `closed` with `merged` is a merge, `closed` without one ended
+// unmerged, and anything else — open, or a state this classifier does
+// not know — reads open. A watch is never ended by a state that did not
+// parse.
 export const prLifecycle = (pull, debug) => {
-  if (!isRecord(pull)) return null;
-  const state = String(pull.state ?? "").toLowerCase();
+  const record = ZLifecycleRecord.safeParse(pull);
+  if (!record.success) return null;
+  const state = String(record.data.state ?? "").toLowerCase();
   if (state === "open") return null;
   if (state !== "closed") {
     if (state) debug("pull.state.unfamiliar", { state });
     return null;
   }
-  const merged = pull.merged === true;
-  const at = merged ? pull.merged_at : pull.closed_at;
+  const merged = record.data.merged === true;
+  const at = merged ? record.data.merged_at : record.data.closed_at;
   return {
     how: merged ? "merged" : "closed unmerged",
     ...(typeof at === "string" && at ? { at } : {}),
@@ -153,8 +174,14 @@ const NON_TERMINAL_STATUSES = new Set([
   "blocked",
 ]);
 
+// The run row's status, as the api answers it: a string, lowercased for
+// the sets' vocabulary. Anything else degrades to the empty status and
+// reads unfamiliar, the way a missing field would.
+const ZRunStatus = z.string();
+
 export const runIsTerminal = (run, debug) => {
-  const status = String(run?.status ?? "").toLowerCase();
+  const parsed = ZRunStatus.safeParse(run?.status ?? "");
+  const status = (parsed.success ? parsed.data : "").toLowerCase();
   if (TERMINAL_STATUSES.has(status)) return status;
   if (!NON_TERMINAL_STATUSES.has(status)) {
     debug("status.unfamiliar", { status, run: run?.id });

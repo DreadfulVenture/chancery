@@ -42,12 +42,12 @@ import crypto from "node:crypto";
 import type { Server } from "node:http";
 import { createAdaptorServer, type HttpBindings } from "@hono/node-server";
 import { Hono, type Context } from "hono";
-import { isRecord, type Debug } from "../kernel.ts";
+import { isRecord, type Debug } from "../kernel/kernel.ts";
 import {
   normalizeForgejoDelivery,
   type IngestEntry,
   type IngestQueue,
-} from "../webhook-events.ts";
+} from "../forgejo/webhook.ts";
 
 export type { IngestEntry };
 

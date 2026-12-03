@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { patchStamps, readStamps } from "../index.ts";
 import { boot as harnessBoot } from "./watcher-harness.ts";
-import { PagerDutySource } from "../pagerduty.ts";
+import { PagerDutySource } from "../pagerduty/source.ts";
 
 // The PagerDuty source (PRJ-426) as the Forgejo watches' test file hosts
 // its side: setup() reads the operator's config — the Forgejo legs it

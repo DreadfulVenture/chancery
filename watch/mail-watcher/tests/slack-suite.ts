@@ -12,7 +12,7 @@ import {
   slackClient,
   SlackSource,
   tsValue,
-} from "../slack.ts";
+} from "../slack/source.ts";
 
 // The Slack source as the Forgejo watches' test files host its side:
 // setup() reads the operator's config — the Forgejo legs it always

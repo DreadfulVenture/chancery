@@ -67,7 +67,8 @@
 // its: the credential and config handling (the static readConfig, which
 // answers null — the source off — on any config it cannot serve), the
 // GraphQL client, the zod boundary, and the change-to-wake mapping. The
-// composer (composer.ts) reads the config, builds the instance beside the
+// composition (daemon/composition.ts) reads the config, builds the
+// instance beside the
 // other legs, and calls poll() from the poll pass; the stamp machinery
 // (patchStamps, readStamps, failedWrites, the stopped flag) is passed
 // in, never forked.
@@ -108,23 +109,24 @@ import {
   parseIssuePage,
   type ParsedIssue,
   type ParsedWake,
-} from "./linear-wakes.ts";
+} from "./wakes.ts";
 export { classifyWakes };
 
 // The source's wiring (config types, context, stamp machinery contract,
-// dependency bag, and the GraphQL client) lives in linear-config.ts.
+// dependency bag, the GraphQL client, and the config read) lives in
+// linear/config.ts.
 import {
   linearClient,
   type Debug,
   type LinearConfig,
   type LinearSourceDeps,
   type PatchStamps,
+  readConfigOf,
   type ReadStamps,
   type SourceContext,
   type StampRow,
-} from "./linear-config.ts";
+} from "./config.ts";
 
-const LN_DEFAULT_URL = "https://api.linear.app";
 const LN_KIND = "linear";
 // The issues read's page: a conservative `first`, walked by the answer's
 // own endCursor.
@@ -169,119 +171,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// The stamp row the claims machinery reads and patches: the
-// `chancery.watches` row, host-opaque beyond the fields the machinery
-// names.
-type StampRow = {
-  id?: string;
-  session?: string;
-  kind?: string;
-  ref?: string;
-  note?: string;
-  since?: string;
-  delivered?: Record<string, boolean>;
-  markedAt?: Record<string, string>;
-  [key: string]: unknown;
-};
-
 // The issues read, as one GraphQL document. The project filter and the
 // temporal filter ride the wire as variables; the walk orders by
 // updatedAt so a window's pages are stable while it walks.
-
-// The config's token field: the plugins entry's token, or the host
-// environment's LINEAR_TOKEN. Null (the source off, the case named on
-// its line) when neither carries a usable one.
-function linearTokenOf(block: Record<string, unknown>): string | null {
-  const env = typeof process === "object" ? process.env : {};
-  const rawToken = block.token ?? env.LINEAR_TOKEN;
-  if (
-    typeof rawToken !== "string" ||
-    rawToken.trim() === "" ||
-    rawToken.trim() === "null"
-  ) {
-    console.error(
-      "[forgejo-watcher] the linear source is off: no api token — set options.watcher.linear.token on the watcher's plugins entry, or LINEAR_TOKEN in the host's environment",
-    );
-    return null;
-  }
-  return rawToken.trim();
-}
-
-// The config's url field: the api's http(s) base, trimmed of its mount
-// path's trailing slashes. Null (the source off, the case named) when
-// the url is unusable.
-function linearUrlOf(block: Record<string, unknown>): string | null {
-  const env = typeof process === "object" ? process.env : {};
-  const rawUrl = block.url ?? env.LINEAR_API_URL ?? LN_DEFAULT_URL;
-  try {
-    const parsed = new URL(String(rawUrl).trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("not http(s)");
-    }
-    // A query or a fragment is never the api's base: the client posts
-    // to ${base}/graphql, so one riding in would be silently dropped
-    // here — a misconfiguration that reads as configured. The source
-    // is off instead, said on its line — and the url is not echoed,
-    // because its query is exactly the part that must never log.
-    if (parsed.search || parsed.hash) {
-      console.error(
-        `[forgejo-watcher] the linear source is off: url must be the Linear api's http(s) base without a query or a fragment (got ${parsed.origin}${parsed.pathname} plus a query or fragment)`,
-      );
-      return null;
-    }
-    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
-  } catch {
-    console.error(
-      `[forgejo-watcher] the linear source is off: url must be the Linear api's http(s) base (got ${JSON.stringify(rawUrl)})`,
-    );
-    return null;
-  }
-}
-
-// The config's projects: the watchable entries, dropped individually
-// with their named line; null when nothing watchable survives.
-function linearProjectsOf(
-  block: Record<string, unknown>,
-): LinearProjectEntry[] | null {
-  const projects: LinearProjectEntry[] = [];
-  const watched = new Set<string>();
-  const rawProjects = Array.isArray(block.projects) ? block.projects : [];
-  for (const raw of rawProjects) {
-    const project =
-      isRecord(raw) && typeof raw.project === "string"
-        ? raw.project.trim()
-        : "";
-    const wake =
-      isRecord(raw) && typeof raw.wake === "string" ? raw.wake.trim() : "";
-    const note =
-      isRecord(raw) && typeof raw.note === "string" ? raw.note.trim() : "";
-    if (!project || !wake) {
-      console.error(
-        "[forgejo-watcher] a linear projects entry is dropped: its project (the Linear project's id) and wake (the director session to wake) must both be non-empty strings",
-      );
-      continue;
-    }
-    if (watched.has(project)) {
-      console.error(
-        `[forgejo-watcher] the linear project ${project} is watched twice; the later entry is dropped`,
-      );
-      continue;
-    }
-    watched.add(project);
-    projects.push({
-      project,
-      wake,
-      ...(note ? { note: note.slice(0, 200) } : {}),
-    });
-  }
-  if (projects.length === 0) {
-    console.error(
-      "[forgejo-watcher] the linear source is off: no watchable projects under options.watcher.linear.projects — each entry needs the Linear project's id (project) and the session to wake (wake)",
-    );
-    return null;
-  }
-  return projects;
-}
 
 export class LinearSource {
   /**
@@ -293,17 +185,7 @@ export class LinearSource {
    * runs on what survives.
    */
   static readConfig(ctx: unknown): LinearConfig | null {
-    const options = isRecord(ctx) && isRecord(ctx.options) ? ctx.options : {};
-    const watcher = isRecord(options.watcher) ? options.watcher : {};
-    const block = isRecord(watcher.linear) ? watcher.linear : null;
-    if (!block) return null;
-    const token = linearTokenOf(block);
-    if (token === null) return null;
-    const url = linearUrlOf(block);
-    if (url === null) return null;
-    const projects = linearProjectsOf(block);
-    if (projects === null) return null;
-    return { token, url, projects };
+    return readConfigOf(ctx);
   }
 
   config: LinearConfig;

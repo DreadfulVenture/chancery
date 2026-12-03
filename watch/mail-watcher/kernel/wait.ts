@@ -24,7 +24,7 @@ import {
   type WaitBatchRequest,
   type WaitEntryOutcome,
   type WatchRowSeed,
-} from "./kernel-contract.ts";
+} from "./contract.ts";
 import { patchStamps, stampRowOf } from "./stamps.ts";
 
 // The per-entry arm: validate through the source (its own message

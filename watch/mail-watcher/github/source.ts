@@ -1,6 +1,6 @@
 // The GitHub source: the watcher's second source on the kernel contract
-// (kernel.ts), beside the Forgejo
-// source in forgejo-source.ts and composed in composer.ts. Where the
+// (kernel/kernel.ts), beside the Forgejo
+// source in forgejo/source.ts and composed in composer.ts. Where the
 // PagerDuty and Linear sources are
 // config-mapped (the operator maps each watched thing to a director
 // session), the GitHub kinds are tool-registered: a register request
@@ -164,15 +164,15 @@ import {
   type WatchCursor,
   type WatchEvent,
   type WatchRowSeed,
-} from "./kernel.ts";
-import { WatchSource } from "./source.ts";
+} from "../kernel/kernel.ts";
+import { WatchSource } from "../kernel/source.ts";
 
 import {
   GH_LIST_CAP,
   readsOf,
   type GitHubError,
   type GitHubReads,
-} from "./github-reads.ts";
+} from "./reads.ts";
 import {
   ciVerdictOf,
   parseBranchHead,
@@ -183,7 +183,7 @@ import {
   parseReviewRows,
   parseWorkflowRunPage,
   type ParsedRecord,
-} from "./github-parse.ts";
+} from "./parse.ts";
 import {
   changeEventOf,
   ciEventOf,
@@ -196,7 +196,7 @@ import {
   eventValue,
   reviewEventOf,
   reviewMail,
-} from "./github-events.ts";
+} from "./events.ts";
 
 const GH_DEFAULT_URL = "https://api.github.com";
 const GH_KIND_PR = "github-pr";

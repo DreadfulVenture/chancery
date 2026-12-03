@@ -3,110 +3,98 @@
 // watcher_register / watcher_list / watcher_forget, the batched
 // reviewer's wait (watcher_wait_reviews, PRJ-403), and the projection's
 // forgejo_state. Since the split (PRJ-540) the tools hold no kernel and
-// no credential: the schemas and the result strings are today's,
-// byte-identical, and the execute handlers proxy to the watcher
-// daemon's local route with the calling session's id.
+// no credential: the schemas and the result strings are the tool
+// surface's own — the inputs' JSON Schema is emitted from the zod
+// contracts beside them, and the register and wait arguments' runtime
+// errors stay the kernel's (the source's normalize owns them; the
+// schema is the host's read of the same shape). The execute handlers
+// proxy to the watcher daemon's local route with the calling session's
+// id.
 
 // The batched wait's kind: the one the tool arms, served in the Forgejo
 // source's waitKinds and refused by watcher_register.
-import { WAIT_REVIEW_KIND } from "./forgejo-wait.ts";
+import { WAIT_REVIEW_KIND } from "./forgejo/wait.ts";
+import { z } from "zod";
 
-// The register request's JSON schema, as the tool carries it.
-const registerSchema = {
-  type: "object",
-  properties: {
-    kind: {
-      type: "string",
-      enum: [
-        "run",
-        "pr",
-        "branch",
-        "pr-reviews",
-        "slack-channel",
-        "github-pr",
-        "github-issue",
-        "github-branch",
-      ],
-      description:
-        "What is watched: run (one Actions run by id), pr (one PR index, followed to its close), branch (one branch name), pr-reviews (one PR's reviews — one wake per review that arrives after the watch, never the backlog, never an unsubmitted draft), slack-channel (one Slack channel's messages — one wake per message that arrives after the watch, content, sender, and timestamp in the wake; bot messages included, the channel's history at register is the spent backlog), github-pr (one GitHub pull request by number — one wake per new review, comment, or state change, one wake when its head commit's CI reaches a verdict and again for each new head pushed, ending at the PR's close; the verdict reads the base repo's GitHub Actions workflow runs, the check runs other apps post (such as a review bot), and commit statuses, so commit statuses that external CI posts to a fork's repo never count), github-issue (one GitHub issue by number — one wake per new comment or state change), or github-branch (one GitHub branch by name, for a pushed head with no PR yet — one wake when the branch head's CI reaches a verdict, and again for each new head pushed; the same verdict as github-pr, from Actions workflow runs, other apps' check runs, and commit statuses). The slack-channel, github-pr, github-issue, and github-branch kinds are opt-in per watcher — they need their watcher config blocks, and a register of one on a watcher without the block throws. The pr-review-wait kind is the batched wait's: watcher_wait_reviews arms it, not this tool.",
-    },
-    repo: {
-      type: "string",
-      description:
-        'The repository as owner/name, e.g. acme/widgets. For kind slack-channel: the literal "slack".',
-    },
-    ref: {
-      type: "string",
-      description:
-        "For kind run: the Actions run id. For kind pr or pr-reviews: the PR index. For kind branch: the branch name. For kind slack-channel: the channel's id, e.g. C0123456789. For kind github-pr or github-issue: the pull request or issue number. For kind github-branch: the branch name.",
-    },
-    note: {
-      type: "string",
-      description: "Optional free text carried on the watch and in its mail.",
-    },
-  },
-  required: ["kind", "repo", "ref"],
-  additionalProperties: false,
+// The tool inputs' contracts, beside the schemas the host reads.
+const ZRegisterInput = z.strictObject({
+  kind: z
+    .enum([
+      "run",
+      "pr",
+      "branch",
+      "pr-reviews",
+      "slack-channel",
+      "github-pr",
+      "github-issue",
+      "github-branch",
+    ])
+    .describe(
+      "What is watched: run (one Actions run by id), pr (one PR index, followed to its close), branch (one branch name), pr-reviews (one PR's reviews — one wake per review that arrives after the watch, never the backlog, never an unsubmitted draft), slack-channel (one Slack channel's messages — one wake per message that arrives after the watch, content, sender, and timestamp in the wake; bot messages included, the channel's history at register is the spent backlog), github-pr (one GitHub pull request by number — one wake per new review, comment, or state change, one wake when its head commit's CI reaches a verdict and again for each new head pushed, ending at the PR's close; the verdict reads the base repo's GitHub Actions workflow runs, the check runs other apps post (such as a review bot), and commit statuses, so commit statuses that external CI posts to a fork's repo never count), github-issue (one GitHub issue by number — one wake per new comment or state change), or github-branch (one GitHub branch by name, for a pushed head with no PR yet — one wake when the branch head's CI reaches a verdict, and again for each new head pushed; the same verdict as github-pr, from Actions workflow runs, other apps' check runs, and commit statuses). The slack-channel, github-pr, github-issue, and github-branch kinds are opt-in per watcher — they need their watcher config blocks, and a register of one on a watcher without the block throws. The pr-review-wait kind is the batched wait's: watcher_wait_reviews arms it, not this tool.",
+    ),
+  repo: z
+    .string()
+    .describe(
+      'The repository as owner/name, e.g. acme/widgets. For kind slack-channel: the literal "slack".',
+    ),
+  ref: z
+    .string()
+    .describe(
+      "For kind run: the Actions run id. For kind pr or pr-reviews: the PR index. For kind branch: the branch name. For kind slack-channel: the channel's id, e.g. C0123456789. For kind github-pr or github-issue: the pull request or issue number. For kind github-branch: the branch name.",
+    ),
+  note: z
+    .string()
+    .describe("Optional free text carried on the watch and in its mail.")
+    .optional(),
+});
+
+const ZForgetInput = z.strictObject({
+  id: z.string().describe("The watch id from watcher_register."),
+});
+
+const ZListInput = z.strictObject({});
+
+const ZStateInput = z.strictObject({
+  repo: z
+    .string()
+    .describe(
+      "Optional repository as owner/name; omit it for every watched repo's board.",
+    )
+    .optional(),
+});
+
+const ZWaitInput = z.strictObject({
+  prs: z
+    .array(
+      z.strictObject({
+        repo: z
+          .string()
+          .describe("The repository as owner/name, e.g. acme/widgets."),
+        pr: z
+          .union([z.string(), z.number()])
+          .describe("The pull request's index."),
+      }),
+    )
+    .min(1)
+    .max(20)
+    .describe(
+      "The pull requests to wait on, at most 20 per call — each entry is independent and arms, refuses, or answers nothing-pending on its own.",
+    ),
+});
+
+// The JSON Schema the host reads, emitted from a contract. The banner
+// drops off: the tool's schema carries no dialect declaration the
+// others didn't.
+const inputSchemaOf = (contract: z.ZodType) => {
+  const { $schema: _banner, ...schema } = z.toJSONSchema(contract);
+  return schema;
 };
 
-const forgetSchema = {
-  type: "object",
-  properties: {
-    id: { type: "string", description: "The watch id from watcher_register." },
-  },
-  required: ["id"],
-  additionalProperties: false,
-};
-
-const listSchema = {
-  type: "object",
-  properties: {},
-  additionalProperties: false,
-};
-
-const stateSchema = {
-  type: "object",
-  properties: {
-    repo: {
-      type: "string",
-      description:
-        "Optional repository as owner/name; omit it for every watched repo's board.",
-    },
-  },
-  additionalProperties: false,
-};
-
-// The batched wait's schema (PRJ-403): one tool name, one batch of {repo,
-// pr} entries, the cap said in the arms and enforced by minItems/maxItems.
-const waitSchema = {
-  type: "object",
-  properties: {
-    prs: {
-      type: "array",
-      minItems: 1,
-      maxItems: 20,
-      description:
-        "The pull requests to wait on, at most 20 per call — each entry is independent and arms, refuses, or answers nothing-pending on its own.",
-      items: {
-        type: "object",
-        properties: {
-          repo: {
-            type: "string",
-            description: "The repository as owner/name, e.g. acme/widgets.",
-          },
-          pr: {
-            type: ["string", "number"],
-            description: "The pull request's index.",
-          },
-        },
-        required: ["repo", "pr"],
-        additionalProperties: false,
-      },
-    },
-  },
-  required: ["prs"],
-  additionalProperties: false,
-};
+const registerSchema = inputSchemaOf(ZRegisterInput);
+const forgetSchema = inputSchemaOf(ZForgetInput);
+const listSchema = inputSchemaOf(ZListInput);
+const stateSchema = inputSchemaOf(ZStateInput);
+const waitSchema = inputSchemaOf(ZWaitInput);
 
 export const createTools = ({ route }) => ({
   registerTool: registerToolOf(route),

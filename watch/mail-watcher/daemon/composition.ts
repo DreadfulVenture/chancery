@@ -18,15 +18,16 @@ import {
   isRecord,
   patchStamps,
   readStamps,
-} from "../kernel.ts";
-import { forgejoClient } from "../forgejo-client.ts";
-import { debugOf, forgejoReady } from "../config.ts";
-import { ForgejoSource } from "../forgejo-source.ts";
+} from "../kernel/kernel.ts";
+import { forgejoClient } from "../forgejo/client.ts";
+import { debugOf, forgejoReady } from "../forgejo/config.ts";
+import { watcherBlockVerdict } from "../kernel/block.ts";
+import { ForgejoSource } from "../forgejo/source.ts";
 // The webhook deliveries' ingest queue (PRJ-542): the receiver's
 // verified deliveries land here, and the Forgejo source drains it at each
 // pass. A push wakes the kernel — a delivery asks for a pass now, not
 // at the next timer tick.
-import { createIngestQueue } from "../webhook-events.ts";
+import { createIngestQueue } from "../forgejo/webhook.ts";
 // The Slack source: the watcher's third source on the kernel's source
 // contract (the Forgejo source first, github second — the Forgejo source's
 // registration shape, not a legacy leg): a session subscribes to a
@@ -38,17 +39,17 @@ import {
   readConfig as readSlackConfig,
   slackReads,
   SlackSource,
-} from "../slack.ts";
+} from "../slack/source.ts";
 // The GitHub source: the watcher's second source on the kernel contract
 // (github.ts) — tool-registered kinds (github-pr, github-issue,
 // github-branch) whose
 // watches ride the registering session's stamp, the Forgejo source's
 // registration shape.
-import { GitHubSource } from "../github.ts";
-import type { Debug } from "../kernel.ts";
-import { createProjectionSync } from "../projection-sync.ts";
-import { PagerDutySource } from "../pagerduty.ts";
-import { LinearSource } from "../linear.ts";
+import { GitHubSource } from "../github/source.ts";
+import type { Debug } from "../kernel/kernel.ts";
+import { createProjectionSync } from "../forgejo/projection/sync.ts";
+import { PagerDutySource } from "../pagerduty/source.ts";
+import { LinearSource } from "../linear/source.ts";
 
 // The job-log read's byte budget: the client tails the lines it keeps
 // locally besides.
@@ -160,6 +161,11 @@ const watcherConfigOf = (
   >;
 } => {
   const watcherOptions = watcherOptionsOf(ctx);
+  // The block's key set says itself where the daemon serves it: a key
+  // outside the family's is the config mis-shape the exit names (the
+  // daemon's misconfig posture — loud, non-zero, the unit says so).
+  const block = watcherBlockVerdict(watcherOptions);
+  if (!block.ok) throw new Error(block.reason);
   const ready = forgejoReady(watcherOptions);
   if (!ready.ok) throw new Error(ready.reason);
   return { watcherOptions, config: ready.config };

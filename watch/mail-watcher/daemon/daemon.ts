@@ -45,7 +45,7 @@ import {
   startHookDiagnosis,
   startWebhookReceiver,
 } from "./webhook-receiver.ts";
-import { readStamps } from "../kernel.ts";
+import { readStamps } from "../kernel/kernel.ts";
 
 const ROUTE_PORT_DEFAULT = 8473;
 const WEBHOOK_PORT_DEFAULT = 8474;
@@ -59,10 +59,51 @@ const argOf = (argv: string[], flag: string): string | undefined => {
   return inline ? inline.slice(prefix.length) : undefined;
 };
 
+// The boot's legs after the composition: the receiver, the hook
+// diagnosis, and the route, each torn down when a later leg fails — a
+// leg left running would hold its host open the way a leaked
+// composition does.
+const startBootLegs = async (
+  composition: Awaited<ReturnType<typeof composeWatcher>>,
+  ctx: { session: unknown; event: unknown },
+  watcherBlock: Record<string, unknown>,
+  legs: {
+    port: number;
+    webhookPort: number;
+    webhookBind: string;
+    webhookSecret: string;
+  },
+) => {
+  const receiver = await startReceiver(composition, {
+    bind: legs.webhookBind,
+    port: legs.webhookPort,
+    secret: legs.webhookSecret,
+  });
+  const statedHookUrl = statedWebhookUrl(watcherBlock);
+  const hookDiagnosis = startHookDiagnosis({
+    watches: () => composition.kernel.watches(),
+    hooksOf: composition.hooksOf,
+    expectedUrl: () => statedHookUrl ?? receiver.url,
+    debug: composition.debug,
+  });
+  try {
+    const route = await startDaemonRoute(composition, ctx, legs.port);
+    return { route, receiver, hookDiagnosis };
+  } catch (error) {
+    hookDiagnosis.stop();
+    await receiver.close();
+    throw error;
+  }
+};
+
 // The daemon's assembly, without the process plumbing: the host leg,
 // the composition, and the route, wired together. Throws named on a
 // host endpoint the daemon cannot resolve and on a config the watcher
-// cannot serve. Returns everything a test (or main's signal handling)
+// cannot serve. A boot that fails after the composition started tears
+// the composition down before rethrowing: the poll timer and the event
+// subscriptions hold the process alive, so a leaked half-boot would
+// keep its host (a test runner, a systemd restart) hanging instead of
+// failing fast. Returns everything a test (or main's signal handling)
 // needs to stop it.
 export const startDaemon = async ({
   watcherBlock = {},
@@ -86,30 +127,28 @@ export const startDaemon = async ({
     event: host.event,
   };
   const composition = await composeWatcher({ ctx });
-  const receiver = await startReceiver(composition, {
-    bind: webhookBind,
-    port: webhookPort,
-    secret: webhookSecret,
-  });
-  const statedHookUrl = statedWebhookUrl(watcherBlock);
-  const hookDiagnosis = startHookDiagnosis({
-    watches: () => composition.kernel.watches(),
-    hooksOf: composition.hooksOf,
-    expectedUrl: () => statedHookUrl ?? receiver.url,
-    debug: composition.debug,
-  });
-  const route = await startDaemonRoute(composition, ctx, port);
-  return {
-    route,
-    receiver,
-    composition,
-    stop: async () => {
-      await receiver.close();
-      hookDiagnosis.stop();
-      await route.close();
-      await composition.cleanup();
-    },
-  };
+  try {
+    const { route, receiver, hookDiagnosis } = await startBootLegs(
+      composition,
+      ctx,
+      watcherBlock,
+      { port, webhookPort, webhookBind, webhookSecret },
+    );
+    return {
+      route,
+      receiver,
+      composition,
+      stop: async () => {
+        await receiver.close();
+        hookDiagnosis.stop();
+        await route.close();
+        await composition.cleanup();
+      },
+    };
+  } catch (error) {
+    await composition.cleanup();
+    throw error;
+  }
 };
 
 // The webhook receiver (PRJ-542): the daemon's second server, the

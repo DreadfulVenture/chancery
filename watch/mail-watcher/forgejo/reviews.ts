@@ -1,0 +1,188 @@
+// The pr-reviews watch's poll pass: one reviews read per registered
+// watch per pass, the queue's deliveries answered ahead of the REST
+// rows (PRJ-542), and the page's fresh reviews as the kernel's events.
+// The register-time baseline read rides beside them.
+
+import type {
+  AdoptedWatch,
+  Debug,
+  PassContext,
+  WatchCursor,
+  WatchEvent,
+  WatchRowSeed,
+} from "../kernel/kernel.ts";
+import { parseReviews } from "./parse.ts";
+import { REVIEWS_PER_READ } from "./parse.ts";
+import { reviewDedupeId, type IngestEntry } from "./webhook.ts";
+import { reviewEventOf } from "./mail.ts";
+import {
+  takeIngest,
+  drainedReviews,
+  drainedOrNothing,
+  ownSpent,
+} from "./drain.ts";
+import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
+
+// The poll's host: the composition's reads, the queue, and the family's
+// debug surface (register.baseline.unread included).
+export type ReviewsPollHost = {
+  debug: Debug;
+  reads: ForgejoReads;
+  ingest: ForgejoIngest | null;
+};
+
+// The register-time baseline read (review 213's note on the backlog):
+// the reviews the pull request already carries are the backlog, spent
+// at creation — the watch wakes on reviews that arrive after it, never
+// on the page it registered against. The baseline read is one read,
+// through the same client a pass reads with; when Forgejo cannot
+// answer it (an outage, an answer that does not parse), the kernel
+// stamps the watch baseline-pending, and the first poll pass spends its
+// page instead — the backlog never wakes, whatever the timing. (The
+// kind guard and the unread-to-pending mapping are the base class's
+// baseline template.)
+export const readBaselineOf = async (
+  reads: ForgejoReads,
+  seed: WatchRowSeed,
+): Promise<Record<string, boolean> | null> => {
+  const [owner, repo] = seed.repo.split("/");
+  const data = await reads.reviewsOf(
+    owner,
+    repo,
+    Number(seed.ref),
+    REVIEWS_PER_READ,
+  );
+  const reviews = parseReviews(data);
+  if (!reviews) return null;
+  return Object.fromEntries(reviews.map((review) => [review.id, true]));
+};
+
+// The reviews read, shared with the projection's sync through the
+// per-pass memo — a pass that already read this PR's reviews for the
+// projection (or for another wake) reads them no second time, and a
+// read that already failed this pass fails the wake without a retry
+// (its error is the answer when nothing queued survived the drain).
+const reviewsPage = async (
+  reads: ForgejoReads,
+  watch: AdoptedWatch,
+  pass: PassContext,
+  memoKey: string,
+  owner: string,
+  repo: string,
+  fresh = false,
+): Promise<{ data: unknown | null; failed?: true; error?: unknown }> => {
+  // A fresh read skips the memo: the wait arm's close path ranks
+  // against Forgejo's state at the close read, not a stale page.
+  let data = fresh ? undefined : pass.memo.get(memoKey);
+  if (data === undefined) {
+    try {
+      data = await reads.reviewsOf(
+        owner,
+        repo,
+        Number(watch.ref),
+        REVIEWS_PER_READ,
+      );
+      pass.memo.set(memoKey, data);
+    } catch (error) {
+      pass.memo.set(memoKey, null);
+      // The drain ran before the read: its entries are answered even
+      // when the read failed — a verified delivery is never lost
+      // behind a failing read. Nothing queued: the read's failure is
+      // the answer, said and left to the next pass.
+      return { data: null, failed: true, error };
+    }
+  }
+  return { data };
+};
+
+const baselineReviews = (
+  reviews: Array<NonNullable<ReturnType<typeof parseReviews>>[number]>,
+): WatchEvent[] =>
+  reviews.map((review) => ({
+    ...reviewEventOf(review),
+    baseline: true,
+  }));
+
+// The page the parser refused: said on the watch's own line, and the
+// pass's drain answers whatever the queue still holds.
+const unparsedReviews = (
+  debug: Debug,
+  cursor: WatchCursor,
+  queued: WatchEvent[],
+  watch: AdoptedWatch,
+): WatchEvent[] => {
+  debug("reviews.list.unparsed", { id: watch.id, pr: watch.ref });
+  return drainedOrNothing(cursor, queued);
+};
+
+// The REST page's fresh reviews: a review either family's marker
+// already spent is skipped, and so is a review id this pass's drain
+// took — the queue entry answers, the REST row does not repeat it
+// (one pass, one wake per review).
+const freshReviewEvents = (
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  queued: IngestEntry[],
+  reviews: Array<NonNullable<ReturnType<typeof parseReviews>>[number]>,
+): WatchEvent[] => {
+  const takenReviewIds = new Set(
+    queued.map((entry) => entry.reviewId).filter((id) => id !== undefined),
+  );
+  const reviewSpent = (review: { id: number }) =>
+    ownSpent(cursor, review.id) ||
+    takenReviewIds.has(review.id) ||
+    ownSpent(cursor, reviewDedupeId(watch.repo, Number(watch.ref), review.id));
+  return reviews
+    .filter((review) => !reviewSpent(review))
+    .map((review) => reviewEventOf(review));
+};
+
+// The pr-reviews watch's poll read, the class's pollReviews body: the
+// poll budget is one reviews read per registered watch per pass; the
+// read takes the tool's largest page, and whatever it brings that the
+// stamp has not spent wakes once, whoever wrote it.
+export const reviewsPollOf = async (
+  host: ReviewsPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  pass: PassContext,
+  owner: string,
+  repo: string,
+  fresh = false,
+): Promise<WatchEvent[] | null> => {
+  const queued = takeIngest(
+    host.ingest,
+    watch,
+    cursor,
+    (entry) =>
+      entry.family === "pr-review" && String(entry.index) === watch.ref,
+  );
+  const memoKey = `reviews ${watch.repo} ${Number(watch.ref)}`;
+  const read = await reviewsPage(
+    host.reads,
+    watch,
+    pass,
+    memoKey,
+    owner,
+    repo,
+    fresh,
+  );
+  if (read.failed) {
+    const fromQueue = drainedReviews(cursor, queued);
+    if (fromQueue.length > 0) return fromQueue;
+    throw read.error;
+  }
+  if (read.data === null) {
+    // A read that already failed this pass: the drain's entries are
+    // answered even so — a verified delivery is never lost behind a
+    // failing read.
+    return drainedOrNothing(cursor, queued);
+  }
+  const reviews = parseReviews(read.data);
+  if (!reviews) return unparsedReviews(host.debug, cursor, queued, watch);
+  if (cursor.baselinePending) return baselineReviews(reviews);
+  return [
+    ...drainedReviews(cursor, queued),
+    ...freshReviewEvents(watch, cursor, queued, reviews),
+  ];
+};

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { patchStamps, readStamps } from "../index.ts";
 import { boot as harnessBoot } from "./watcher-harness.ts";
-import { LinearSource, classifyWakes } from "../linear.ts";
+import { LinearSource, classifyWakes } from "../linear/source.ts";
 
 // The Linear source (PRJ-475) as the Forgejo watches' test files host its
 // side: setup() reads the operator's config — the Forgejo legs it already

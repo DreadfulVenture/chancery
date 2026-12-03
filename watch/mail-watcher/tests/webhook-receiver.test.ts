@@ -7,7 +7,7 @@ import {
   startWebhookReceiver,
   verifySignature,
 } from "../daemon/webhook-receiver.ts";
-import type { IngestEntry } from "../webhook-events.ts";
+import type { IngestEntry } from "../forgejo/webhook.ts";
 
 // The webhook receiver (PRJ-542): the signature verification over the
 // raw body, the named statuses, the fail-closed secret, and the

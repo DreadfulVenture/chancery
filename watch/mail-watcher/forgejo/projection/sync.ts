@@ -17,11 +17,7 @@
 
 import { openProjectionDb } from "./projection.ts";
 import { parsePullList } from "./pr-state.ts";
-import {
-  parsePullRecord,
-  prLifecycle,
-  REVIEWS_PER_READ,
-} from "./forgejo-source.ts";
+import { parsePullRecord, prLifecycle, REVIEWS_PER_READ } from "../parse.ts";
 
 // The open-PR list walk's page: the size the walk asks for. The page
 // that comes back may be smaller — Forgejo's own page size governs —

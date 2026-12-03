@@ -4,7 +4,7 @@
 // mails. The log unwrapping (the runner's timestamp and ANSI output
 // prefixes) rides beside them.
 
-import { mailEnvelope } from "../../coordinate/director/director.ts";
+import { mailEnvelope } from "../../../coordinate/director/director.ts";
 
 export const jobsLine = (jobs) =>
   Array.isArray(jobs) && jobs.length

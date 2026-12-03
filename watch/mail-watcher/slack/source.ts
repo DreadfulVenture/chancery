@@ -68,7 +68,7 @@
 // said on its named line and the other sources carry on. The token
 // never reaches an error message or a log line.
 
-import { mailEnvelope } from "../../coordinate/director/director.ts";
+import { mailEnvelope } from "../../../coordinate/director/director.ts";
 
 import { z } from "zod";
 
@@ -82,8 +82,8 @@ import type {
   WatchCursor,
   WatchEvent,
   WatchRowSeed,
-} from "./kernel.ts";
-import { WatchSource } from "./source.ts";
+} from "../kernel/kernel.ts";
+import { WatchSource } from "../kernel/source.ts";
 
 const SLACK_KIND = "slack-channel";
 const SLACK_DEFAULT_URL = "https://slack.com/api";

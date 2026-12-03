@@ -3,14 +3,14 @@
 // free-text field; the event id is the delivered marker's key), and the
 // mail builders the verdicts render.
 
-import { mailEnvelope } from "../../coordinate/director/director.ts";
-import type { AdoptedWatch, WatchEvent } from "./kernel.ts";
+import { mailEnvelope } from "../../../coordinate/director/director.ts";
+import type { AdoptedWatch, WatchEvent } from "../kernel/kernel.ts";
 import type {
   CiVerdict,
   ParsedComment,
   ParsedRecord,
   ParsedReview,
-} from "./github-parse.ts";
+} from "./parse.ts";
 
 // The events the source's poll answers: the poll's reads, laid onto the
 // kernel's privacy contract — id, ref, url, status, measure, and no

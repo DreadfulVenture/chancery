@@ -1,0 +1,337 @@
+// The run, pr, and branch watches' poll pass: the head resolves fresh
+// each pass, so a later push presents new runs of the same watch; the
+// close rides first; the queue's deliveries answer ahead of the REST
+// reads (PRJ-542) and even keep the pass alive across a failing read.
+
+import type {
+  AdoptedWatch,
+  Debug,
+  WatchCursor,
+  WatchEvent,
+} from "../kernel/kernel.ts";
+import {
+  parsePullRecord,
+  parseRunRows,
+  prLifecycle,
+  runIsTerminal,
+  runRowOf,
+} from "./parse.ts";
+import { lifecycleEventOf, LIFECYCLE, runEventOf } from "./mail.ts";
+import {
+  webhookPrMarkerKey,
+  webhookRunSpent,
+  type IngestEntry,
+} from "./webhook.ts";
+import { takeIngest, drainedRuns, ingestEvents, ownSpent } from "./drain.ts";
+import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
+
+// The poll's host: the composition's reads, the queue, and the debug
+// surface (the polls' head/record/list debug ops included).
+export type HeadPollHost = {
+  debug: Debug;
+  reads: ForgejoReads;
+  ingest: ForgejoIngest | null;
+};
+
+const RUNS_PER_HEAD = 20;
+const BRANCH_PAGES = 10;
+const BRANCH_PAGE_SIZE = 100;
+
+// A branch watch follows the listing: the current sha is resolved fresh
+// each pass, so a later push presents new runs of the same watch. An
+// unresolved head (a deleted branch) skips the pass and leaves the
+// watch in place — nothing expires silently.
+const branchSha = async (
+  debug: Debug,
+  reads: ForgejoReads,
+  watch: AdoptedWatch,
+): Promise<string | null> => {
+  const [owner, repo] = watch.repo.split("/");
+  // The listing is walked page by page until the branch answers. A page
+  // that comes back short ends the walk, so a deleted branch resolves
+  // to a clean, unexpired nothing. This is a search, not a sweep: a
+  // page Forgejo clamped shorter than asked costs a missed branch
+  // only in the head's next resolution, never a deleted row.
+  for (let page = 1; page <= BRANCH_PAGES; page += 1) {
+    const data = await reads.branchesOf(owner, repo, page, BRANCH_PAGE_SIZE);
+    const rows = Array.isArray(data) ? data : [];
+    const row = rows.find((candidate) => candidate?.name === watch.ref);
+    if (row) {
+      const sha = row.commit?.id;
+      if (typeof sha === "string" && sha) return sha;
+      debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+      return null;
+    }
+    if (rows.length < BRANCH_PAGE_SIZE) break;
+  }
+  debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+  return null;
+};
+
+// The run watch's poll read: the queue's deliveries for this run id,
+// ahead of the record read. The REST side absorbs a run a webhook
+// delivered (the dedupe id's prefix, the row's own id) and skips the
+// non-terminal rows as before; the ids this pass's drain took answer
+// once, from the queue.
+export const pollRun = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  owner: string,
+  repo: string,
+): Promise<WatchEvent[] | null> => {
+  const queued = takeIngest(
+    host.ingest,
+    watch,
+    cursor,
+    (entry) =>
+      entry.family === "run" &&
+      entry.runId !== undefined &&
+      String(entry.runId) === watch.ref,
+  );
+  const takenRunIds = new Set(
+    queued.map((entry) => entry.runId).filter((id) => id !== undefined),
+  );
+  const drained = drainedRuns(cursor, queued);
+  let run;
+  try {
+    run = runRowOf(await host.reads.runRecord(owner, repo, Number(watch.ref)));
+  } catch (error) {
+    // The drain ran before the read; its entries answer even when the
+    // read failed — a verified delivery is never lost behind a failing
+    // read. Nothing queued: the read's failure is the answer, said and
+    // left to the next pass.
+    host.debug("run.record.unread", {
+      id: watch.id,
+      run: watch.ref,
+      error: String(error),
+    });
+    if (drained.length > 0) return drained;
+    throw error;
+  }
+  if (!run) {
+    host.debug("run.record.unparsed", { id: watch.id, run: watch.ref });
+    return drained;
+  }
+  return [...drained, ...restRunEvent(host, watch, cursor, takenRunIds, run)];
+};
+
+// The REST side of a run watch: the run's own event, unless it is
+// non-terminal, already spent in either marker form, or one of the ids
+// this pass's drain took (the queue entry answered it).
+const restRunEvent = (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  takenRunIds: Set<number>,
+  run: NonNullable<ReturnType<typeof runRowOf>>,
+): WatchEvent[] => {
+  return !runIsTerminal(run, host.debug) ||
+    ownSpent(cursor, run.id) ||
+    takenRunIds.has(run.id) ||
+    webhookRunSpent(cursor.delivered, watch.repo, run.id)
+    ? []
+    : [runEventOf(run)];
+};
+
+// The pr watch's head read: the pull-request read decides two things
+// every pass — the watch's lifecycle (a closed pull request ends it,
+// before any run is read) and, on an open one, the head the run reads
+// follow. `events` answers when the pass ends here: the close's
+// events, a failure's queue-only answer (or its rethrow), or null for
+// an unresolved head.
+const prHead = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  closed: IngestEntry[],
+  owner: string,
+  repo: string,
+): Promise<
+  | { events: WatchEvent[] | null; sha?: undefined }
+  | { events?: undefined; sha: string }
+> => {
+  const drainedCloses = ingestEvents(cursor, closed, () =>
+    ownSpent(cursor, LIFECYCLE),
+  );
+  let pull;
+  try {
+    pull = parsePullRecord(
+      await host.reads.prRecord(owner, repo, Number(watch.ref)),
+    );
+  } catch (error) {
+    host.debug("pr.record.unread", {
+      id: watch.id,
+      pr: watch.ref,
+      error: String(error),
+    });
+    if (drainedCloses.length > 0) return { events: drainedCloses };
+    throw error;
+  }
+  if (pull === null) {
+    host.debug("pr.record.unparsed", { id: watch.id, pr: watch.ref });
+    return { events: drainedCloses };
+  }
+  const life = prLifecycle(pull, host.debug);
+  if (life) return { events: closeEvents(watch, cursor, drainedCloses, life) };
+  const sha = pull?.head?.sha;
+  if (typeof sha !== "string" || !sha) {
+    host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+    return { events: null };
+  }
+  return { sha };
+};
+
+// The close, twice named (the queue's delivery and the read's word):
+// the first settles, the second finds no row to mark — the
+// one-terminal-mail rule, unchanged. The drain's entry goes first, the
+// read's word behind it. A close a webhook delivered earlier carries
+// its dedupe id on the row; the read's word answers under that marker's
+// own key, so the heal pass's settle reads it spent — the mail already
+// went — and rides the dissolve, never a second close mail.
+const closeEvents = (
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  drainedCloses: WatchEvent[],
+  life: NonNullable<ReturnType<typeof prLifecycle>>,
+): WatchEvent[] => {
+  const markerKey = webhookPrMarkerKey(
+    cursor.delivered,
+    watch.repo,
+    Number(watch.ref),
+  );
+  const restClose = lifecycleEventOf(life);
+  return [
+    ...drainedCloses,
+    markerKey ? { ...restClose, id: markerKey } : restClose,
+  ];
+};
+
+// The head's runs read: the listing per head, each terminal entry's
+// verdict built from the run's full record — the listing entry stands
+// in when that read cannot keep up (the listing held a fine record
+// too). The answer shapes: the pass's events, the queue-only answer for
+// a walk that cannot serve (null when nothing queued), and the failed
+// read whose queue was empty (the caller rethrows).
+const headRunEvents = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  headRuns: IngestEntry[],
+  owner: string,
+  repo: string,
+  sha: string,
+): Promise<
+  | { kind: "events"; events: WatchEvent[] }
+  | { kind: "queue"; events: WatchEvent[] | null }
+  | { kind: "failed"; error: unknown }
+> => {
+  const takenRunIds = new Set(
+    headRuns.map((entry) => entry.runId).filter((id) => id !== undefined),
+  );
+  const drained = drainedRuns(cursor, headRuns);
+  let listed;
+  try {
+    listed = parseRunRows(
+      await host.reads.runsOfHead(owner, repo, sha, RUNS_PER_HEAD),
+    );
+  } catch (error) {
+    host.debug("runs.list.unread", {
+      id: watch.id,
+      error: String(error),
+    });
+    if (drained.length > 0) return { kind: "queue", events: drained };
+    return { kind: "failed", error };
+  }
+  if (!listed) {
+    host.debug("runs.list.unparsed", { id: watch.id });
+    return { kind: "queue", events: drained.length ? drained : null };
+  }
+  const events: WatchEvent[] = [];
+  for (const entry of listed) {
+    if (
+      !runIsTerminal(entry, host.debug) ||
+      ownSpent(cursor, entry.id) ||
+      takenRunIds.has(entry.id) ||
+      webhookRunSpent(cursor.delivered, watch.repo, entry.id)
+    ) {
+      continue;
+    }
+    events.push(runEventOf(await freshRun(host, watch, entry)));
+  }
+  return { kind: "events", events: [...drained, ...events] };
+};
+
+// The verdict's run record, read fresh per terminal listing entry; a
+// read failure is said and the listing entry stands in.
+const freshRun = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  entry: ReturnType<typeof runRowOf> & object,
+): Promise<ReturnType<typeof runRowOf> & object> => {
+  const [owner, repo] = watch.repo.split("/");
+  try {
+    const record = runRowOf(await host.reads.runRecord(owner, repo, entry.id));
+    if (record) return record;
+    host.debug("run.record.unparsed", { id: watch.id, run: entry.id });
+  } catch (error) {
+    host.debug("run.record.unread", {
+      id: watch.id,
+      run: entry.id,
+      error: String(error),
+    });
+  }
+  return entry;
+};
+
+// The pr and branch watches' poll read, the class's pollHead body. The
+// pr watch's close rides first — a queue entry for it (the delivery's
+// own dedupe id) ahead of the lifecycle read's word.
+export const pollHead = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  owner: string,
+  repo: string,
+): Promise<WatchEvent[] | null> => {
+  const closed =
+    watch.kind === "pr"
+      ? takeIngest(
+          host.ingest,
+          watch,
+          cursor,
+          (entry) =>
+            entry.family === "pr-close" && String(entry.index) === watch.ref,
+        )
+      : [];
+  let sha;
+  if (watch.kind === "pr") {
+    const head = await prHead(host, watch, cursor, closed, owner, repo);
+    if (head.events !== undefined) return head.events;
+    sha = head.sha;
+  } else {
+    sha = await branchSha(host.debug, host.reads, watch);
+  }
+  if (typeof sha !== "string" || !sha) return null;
+  // The head's run deliveries: taken after the sha resolves — the
+  // payload's head sha is the match — and before the runs read, so the
+  // queue's entries answer first and the REST page absorbs what they
+  // spent (the prefix read, own keys only).
+  const headRuns = takeIngest(
+    host.ingest,
+    watch,
+    cursor,
+    (entry) => entry.family === "run" && entry.headSha === sha,
+  );
+  const read = await headRunEvents(
+    host,
+    watch,
+    cursor,
+    headRuns,
+    owner,
+    repo,
+    sha,
+  );
+  if (read.kind === "failed") throw read.error;
+  return read.events;
+};

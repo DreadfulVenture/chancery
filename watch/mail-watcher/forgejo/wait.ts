@@ -23,8 +23,8 @@ import {
   parsePullRecord,
   parseReviews,
   prLifecycle,
-} from "./forgejo-parse.ts";
-import { LIFECYCLE, eventValue, lifecycleEventOf } from "./forgejo-mail.ts";
+} from "./parse.ts";
+import { LIFECYCLE, eventValue, lifecycleEventOf } from "./mail.ts";
 import type {
   AdoptedWatch,
   Debug,
@@ -34,7 +34,7 @@ import type {
   WatchCursor,
   WatchEvent,
   WatchRowSeed,
-} from "./kernel-contract.ts";
+} from "../kernel/contract.ts";
 
 // The one kind the batch tool arms; the class serves it in kinds() so
 // adoption carries its rows, and watcher_register refuses it (the

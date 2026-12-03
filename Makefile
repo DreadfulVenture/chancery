@@ -23,7 +23,7 @@ test-plugin: ## Run the OpenCode memory client tests
 test-watcher: ## Run the mail-watcher tests
 	@npm ci --prefix watch/mail-watcher --no-audit --prefer-offline
 	# The watcher's webhook tests reach the director entry across
-	# packages: forgejo-mail.ts imports mailEnvelope from
+	# packages: forgejo/mail.ts imports mailEnvelope from
 	# coordinate/director/director.ts, whose module family pulls zod —
 	# install the director package's dependencies so the cross-package
 	# import resolves.

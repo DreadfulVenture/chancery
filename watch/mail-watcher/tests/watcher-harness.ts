@@ -1,8 +1,8 @@
 import plugin from "../index.ts";
 import { composeWatcher } from "../daemon/composition.ts";
 import { startRoute } from "../daemon/route.ts";
-import { readStamps } from "../kernel.ts";
-import { debugOf } from "../config.ts";
+import { readStamps } from "../kernel/kernel.ts";
+import { debugOf } from "../forgejo/config.ts";
 
 // The test harness (PRJ-540): the split's whole shape, with fakes only
 // at the boundaries. The suites drive the watcher through the real

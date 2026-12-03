@@ -11,8 +11,8 @@ import {
   webhookPrMarkerKey,
   webhookRunSpent,
   type IngestEntry,
-} from "../webhook-events.ts";
-import type { WatchEvent } from "../kernel.ts";
+} from "../forgejo/webhook.ts";
+import type { WatchEvent } from "../kernel/kernel.ts";
 
 // The webhook deliveries' event side (PRJ-542): the payload→event
 // normalization per family, the content-derived dedupe ids, and the
