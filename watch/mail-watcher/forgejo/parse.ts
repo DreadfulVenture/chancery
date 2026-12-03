@@ -132,6 +132,7 @@ const ZPullRecord = z.looseObject({
   merged_at: z.string().nullish(),
   closed_at: z.string().nullish(),
   head: z.looseObject({ sha: z.string() }).optional(),
+  base: z.looseObject({ sha: z.string().optional() }).optional(),
 });
 
 export const parsePullRecord = (data) => {

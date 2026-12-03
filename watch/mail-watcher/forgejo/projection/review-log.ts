@@ -1,8 +1,10 @@
 // The review_log entity (PRJ-406): one row per review Forgejo answered
-// for an open pull request on a watched repo. The class owns the table's
-// drizzle definition, its DDL, its Forgejo-boundary zod schema, and its
-// read and write; the composer (projection.js) hands it the shared
-// drizzle handle and owns the per-repo transaction around it.
+// for an open pull request on a watched repo. The class owns the row's
+// Forgejo-boundary zod schema and its read and write; the table's
+// drizzle definition rides the schema module (schema.ts, the source the
+// migration chain generates from), and the composer (projection.js)
+// hands it the shared drizzle handle and owns the per-repo transaction
+// around it.
 //
 // Invariants: a pure mirror — a PENDING review is an unsubmitted draft
 // that never wakes anyone, and the mirror still maps it, state string and
@@ -15,52 +17,15 @@
 // the PR closed or is gone. Every row stamps syncedAt with the sync
 // moment.
 //
-// The DDL and the drizzle mirror below must move together in one edit —
-// the pairing the zenigata status db keeps (review/zenigata/src/
-// status-db.ts). The drizzle-orm 1.0.0-rc.5 pin is deliberate: no 1.0.0
-// final exists on the registry (the latest stable tag is 0.45.4 as of
-// 2026-11-18), and the rc is the version the repo's other drizzle
-// consumers carry. The schema evolves by pointing the watcher's dbPath
-// at a fresh file, never by migration: the next pass repopulates it
-// wholesale.
+// The schema changes through the migration chain: a new column is
+// generated into migrations/ (drizzle-kit, dev-time only) and applies
+// at the daemon's open; the projection file grows additively — a new
+// column is nullable or carries a default.
 
 import { and, eq, notInArray } from "drizzle-orm/sql";
-import {
-  integer,
-  primaryKey,
-  sqliteTable,
-  text,
-} from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-const reviewLog = sqliteTable(
-  "review_log",
-  {
-    repo: text("repo").notNull(),
-    pr: integer("pr").notNull(),
-    reviewId: integer("review_id").notNull(),
-    reviewer: text("reviewer").notNull(),
-    state: text("state").notNull(),
-    body: text("body"),
-    submittedAt: text("submitted_at").notNull(),
-    syncedAt: text("synced_at").notNull(),
-  },
-  (t) => [primaryKey({ columns: [t.repo, t.pr, t.reviewId] })],
-);
-
-export const DDL = `
-CREATE TABLE IF NOT EXISTS review_log (
-  repo         TEXT NOT NULL,
-  pr           INTEGER NOT NULL,
-  review_id    INTEGER NOT NULL,
-  reviewer     TEXT NOT NULL,
-  state        TEXT NOT NULL,
-  body         TEXT,
-  submitted_at TEXT NOT NULL,
-  synced_at    TEXT NOT NULL,
-  PRIMARY KEY (repo, pr, review_id)
-);
-`;
+import { reviewLog } from "./schema.ts";
 
 // The wire shape, validated at the Forgejo boundary before it touches the
 // entity — the same page the wake's parseReviews reads, kept whole here.

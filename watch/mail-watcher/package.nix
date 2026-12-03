@@ -56,12 +56,18 @@ let
     nodejs = nodejs_24;
   };
   # The runtime modules: every .ts/.js file of the package, never the
-  # tests (they carry their own fixture fakes) or the packaging files.
+  # tests (they carry their own fixture fakes) or the packaging files,
+  # plus the migration chain the projection runs at open (projection.ts
+  # resolves migrations/ from its own module url). The drizzle config is
+  # dev-time only: it generates the chain, the runtime never reads it.
   watcherRuntime = lib.fileset.toSource {
     root = ./.;
-    fileset = lib.fileset.difference (lib.fileset.fileFilter (
-      file: file.hasExt "ts" || file.hasExt "js"
-    ) ./.) ./tests;
+    fileset = lib.fileset.unions [
+      (lib.fileset.difference (lib.fileset.difference (lib.fileset.fileFilter (
+        file: file.hasExt "ts" || file.hasExt "js"
+      ) ./.) ./tests) (lib.fileset.maybeMissing ./drizzle.config.ts))
+      ./forgejo/projection/migrations
+    ];
   };
   # The director module family (PRJ-582): the entry imports its sibling
   # modules beside it, so the whole set rides where the single module

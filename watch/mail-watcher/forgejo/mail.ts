@@ -89,6 +89,29 @@ export function lifecycleMail(watch, how, at) {
   return mailEnvelope(lines);
 }
 
+// The pr watch's base-move wake (DV-665): one per base sha the watch
+// has not already carried as a spent marker — the base moved under the
+// PR, and the merge may conflict. The marker key rides the event id:
+// every base sha the watch has baselined is a delivered marker, so a
+// new sha is the move and an unchanged one spends nothing.
+export const BASE_TYPE = "base";
+export const baseMarkerOf = (sha) => `base-${sha}`;
+export const baseEventOf = (sha) => ({
+  id: baseMarkerOf(sha),
+  type: BASE_TYPE,
+  fields: [{ kind: "ref", name: "base", value: sha }],
+});
+
+export function baseMail(watch, sha) {
+  const lines = [
+    "Forgejo mail — watch base move",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    `the base moved under the PR: now ${sha} — the merge may conflict`,
+  ];
+  return mailEnvelope(lines);
+}
+
 // The pr-reviews wake: one per new review id, carried by reviewer, review
 // state, review id, and the repo#pr it landed on. A wake is a prompt, not
 // a re-run — the mail names the review; the woken session reads it.

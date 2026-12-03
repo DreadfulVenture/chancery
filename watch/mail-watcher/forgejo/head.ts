@@ -16,7 +16,12 @@ import {
   runIsTerminal,
   runRowOf,
 } from "./parse.ts";
-import { lifecycleEventOf, LIFECYCLE, runEventOf } from "./mail.ts";
+import {
+  lifecycleEventOf,
+  LIFECYCLE,
+  runEventOf,
+  baseEventOf,
+} from "./mail.ts";
 import {
   webhookPrMarkerKey,
   webhookRunSpent,
@@ -134,12 +139,36 @@ const restRunEvent = (
     : [runEventOf(run)];
 };
 
-// The pr watch's head read: the pull-request read decides two things
+// The pr watch's base move (DV-665): the record's base sha against the
+// watch's delivered base markers. Each base sha the watch has carried
+// is one spent marker (the event id encodes it, and the register-time
+// baseline stamps the first): a sha with no marker is the base moving
+// under the PR, woken — the merge may conflict. On the baseline pass
+// (a register whose own read could not run) the current sha spends
+// silently instead. A watch stamped before the feature carried no
+// marker: its first pass wakes on the base it already carries, and
+// that wake is its baseline — the watcher cannot know a prior it
+// never saw.
+const baseEventsOf = (
+  cursor: WatchCursor,
+  pull: ReturnType<typeof parsePullRecord>,
+): WatchEvent[] => {
+  const sha = pull?.base?.sha;
+  if (typeof sha !== "string" || !sha) return [];
+  const event = baseEventOf(sha);
+  if (cursor.baselinePending) return [{ ...event, baseline: true }];
+  if (cursor.delivered[event.id] === true) return [];
+  return [event];
+};
+
+// The pr watch's head read: the pull-request read decides three things
 // every pass — the watch's lifecycle (a closed pull request ends it,
-// before any run is read) and, on an open one, the head the run reads
-// follow. `events` answers when the pass ends here: the close's
-// events, a failure's queue-only answer (or its rethrow), or null for
-// an unresolved head.
+// before any run is read), the base move (a wake that ends the pass —
+// the runs' reads answer on the next one, the head sha unchanged), and
+// on an open one, the head the run reads follow. `events` answers when
+// the pass ends here: the close's events, the base move's wake, a
+// failure's queue-only answer (or its rethrow), or null for an
+// unresolved head.
 const prHead = async (
   host: HeadPollHost,
   watch: AdoptedWatch,
@@ -148,8 +177,8 @@ const prHead = async (
   owner: string,
   repo: string,
 ): Promise<
-  | { events: WatchEvent[] | null; sha?: undefined }
-  | { events?: undefined; sha: string }
+  | { events: WatchEvent[] | null; sha?: undefined; baseline?: undefined }
+  | { events?: undefined; sha: string; baseline?: WatchEvent[] }
 > => {
   const drainedCloses = ingestEvents(cursor, closed, () =>
     ownSpent(cursor, LIFECYCLE),
@@ -174,12 +203,17 @@ const prHead = async (
   }
   const life = prLifecycle(pull, host.debug);
   if (life) return { events: closeEvents(watch, cursor, drainedCloses, life) };
+  const wake = baseEventsOf(cursor, pull);
+  if (wake.length > 0 && wake[0].baseline !== true) return { events: wake };
+  const baseline = wake.filter((event) => event.baseline === true);
   const sha = pull?.head?.sha;
   if (typeof sha !== "string" || !sha) {
     host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+    if (drainedCloses.length > 0) return { events: drainedCloses };
+    if (baseline.length > 0) return { events: baseline };
     return { events: null };
   }
-  return { sha };
+  return { sha, baseline: baseline.length > 0 ? baseline : undefined };
 };
 
 // The close, twice named (the queue's delivery and the read's word):
@@ -287,6 +321,24 @@ const freshRun = async (
 // The pr and branch watches' poll read, the class's pollHead body. The
 // pr watch's close rides first — a queue entry for it (the delivery's
 // own dedupe id) ahead of the lifecycle read's word.
+// The pr watch's queue-first close (the delivery's own dedupe id rides
+// ahead of the lifecycle read's word): the kinds' queue takes, named
+// once.
+const closedOf = (
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  ingest: ForgejoIngest | null,
+): IngestEntry[] =>
+  watch.kind === "pr"
+    ? takeIngest(
+        ingest,
+        watch,
+        cursor,
+        (entry) =>
+          entry.family === "pr-close" && String(entry.index) === watch.ref,
+      )
+    : [];
+
 export const pollHead = async (
   host: HeadPollHost,
   watch: AdoptedWatch,
@@ -294,25 +346,20 @@ export const pollHead = async (
   owner: string,
   repo: string,
 ): Promise<WatchEvent[] | null> => {
-  const closed =
-    watch.kind === "pr"
-      ? takeIngest(
-          host.ingest,
-          watch,
-          cursor,
-          (entry) =>
-            entry.family === "pr-close" && String(entry.index) === watch.ref,
-        )
-      : [];
+  const closed = closedOf(watch, cursor, host.ingest);
   let sha;
+  let extra: WatchEvent[] = [];
   if (watch.kind === "pr") {
     const head = await prHead(host, watch, cursor, closed, owner, repo);
     if (head.events !== undefined) return head.events;
     sha = head.sha;
+    extra = head.baseline ?? [];
   } else {
     sha = await branchSha(host.debug, host.reads, watch);
   }
-  if (typeof sha !== "string" || !sha) return null;
+  if (typeof sha !== "string" || !sha) {
+    return extra.length > 0 ? extra : null;
+  }
   // The head's run deliveries: taken after the sha resolves — the
   // payload's head sha is the match — and before the runs read, so the
   // queue's entries answer first and the REST page absorbs what they
@@ -333,5 +380,5 @@ export const pollHead = async (
     sha,
   );
   if (read.kind === "failed") throw read.error;
-  return read.events;
+  return [...extra, ...read.events];
 };

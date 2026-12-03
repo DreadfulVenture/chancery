@@ -1,9 +1,10 @@
 // The ci_log entity (PRJ-406): one row per commit status Forgejo
 // answered for an open pull request's head sha on a watched repo. The
-// class owns the table's drizzle definition, its DDL, its Forgejo-boundary
-// zod schema, and its read and write; the composer (projection.js) hands
-// it the shared drizzle handle and owns the per-repo transaction around
-// it.
+// class owns the row's Forgejo-boundary zod schema and its read and
+// write; the table's drizzle definition rides the schema module
+// (schema.ts, the source the migration chain generates from), and the
+// composer (projection.js) hands it the shared drizzle handle and owns
+// the per-repo transaction around it.
 //
 // Invariants: a pure mirror — no derived judgments, no aggregate verdict
 // of the statuses, one row per (repo, sha, context) exactly as the read
@@ -21,52 +22,15 @@
 // insert stamps it, the upsert keeps it. Every row stamps syncedAt with
 // the sync moment.
 //
-// The DDL and the drizzle mirror below must move together in one edit —
-// the pairing the zenigata status db keeps (review/zenigata/src/
-// status-db.ts). The drizzle-orm 1.0.0-rc.5 pin is deliberate: no 1.0.0
-// final exists on the registry (the latest stable tag is 0.45.4 as of
-// 2026-11-18), and the rc is the version the repo's other drizzle
-// consumers carry. The schema evolves by pointing the watcher's dbPath
-// at a fresh file, never by migration: the next pass repopulates it
-// wholesale.
+// The schema changes through the migration chain: a new column is
+// generated into migrations/ (drizzle-kit, dev-time only) and applies
+// at the daemon's open; the projection file grows additively — a new
+// column is nullable or carries a default.
 
 import { and, eq, notInArray } from "drizzle-orm/sql";
-import {
-  integer,
-  primaryKey,
-  sqliteTable,
-  text,
-} from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-const ciLog = sqliteTable(
-  "ci_log",
-  {
-    repo: text("repo").notNull(),
-    pr: integer("pr").notNull(),
-    sha: text("sha").notNull(),
-    context: text("context").notNull(),
-    state: text("state").notNull(),
-    description: text("description"),
-    loggedAt: text("logged_at").notNull(),
-    syncedAt: text("synced_at").notNull(),
-  },
-  (t) => [primaryKey({ columns: [t.repo, t.sha, t.context] })],
-);
-
-export const DDL = `
-CREATE TABLE IF NOT EXISTS ci_log (
-  repo        TEXT NOT NULL,
-  pr          INTEGER NOT NULL,
-  sha         TEXT NOT NULL,
-  context     TEXT NOT NULL,
-  state       TEXT NOT NULL,
-  description TEXT,
-  logged_at   TEXT NOT NULL,
-  synced_at   TEXT NOT NULL,
-  PRIMARY KEY (repo, sha, context)
-);
-`;
+import { ciLog } from "./schema.ts";
 
 // The wire shape, validated at the Forgejo boundary before it touches the
 // entity. The leaf's state is `status` on the gitea-shaped record and

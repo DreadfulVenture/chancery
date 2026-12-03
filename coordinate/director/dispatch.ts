@@ -584,11 +584,15 @@ async function dispatchWatchLeg(
     context,
     debug,
   );
-  if (watch.registered)
+  if (watch.registered) {
     steps.push(
-      `${io.sessionID} watched: ${watch.kind} ${watch.repo}@${watch.branch} (watch ${watch.id}${watch.claimed ? `, claimed by ${watch.claimedBy}` : watch.existing ? ", self-owned" : ""})`,
+      `${io.sessionID} watched: ${watch.kind} ${watch.repo}@${watch.branch} (watch ${watch.id}${watch.claimed ? `, claimed by ${watch.claimedBy}` : watch.existing ? ", self-owned" : ""})${watch.prReviews.registered ? `, reviews watch ${watch.prReviews.id} on pr ${watch.prReviews.pr}${watch.prReviews.base ? ` (base ${watch.prReviews.base})` : ""}` : ""}`,
     );
-  else
+    if (!watch.prReviews.registered)
+      console.error(
+        `[director] dispatch auto-watch pr-reviews degraded for ${io.sessionID}: ${watch.prReviews.reason}`,
+      );
+  } else
     console.error(
       `[director] dispatch auto-watch degraded for ${io.sessionID}: ${watch.reason}`,
     );

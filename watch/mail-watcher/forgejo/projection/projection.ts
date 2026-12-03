@@ -3,34 +3,78 @@
 // the file cannot be opened — a projection failure costs the sync,
 // never the watches. The three entities (pr-state, review-log, ci-log)
 // share the drizzle handle; the per-repo transaction wraps their
-// applies.
+// applies. The file's schema is the migration chain's (migrations/,
+// generated from schema.ts): the chain runs on every open, so a fresh
+// file is full-shape before its first write and a file born under the
+// hand-rolled DDL is brought forward — the chain's initial migration
+// is IF NOT EXISTS against its tables, and the repair leg adds the
+// columns its flavor may lack.
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/node-sqlite";
-import { CiLog, DDL as ciLogDdl } from "./ci-log.ts";
-import { PrState, DDL as prStateDdl } from "./pr-state.ts";
-import { ReviewLog, DDL as reviewLogDdl } from "./review-log.ts";
+import { migrate } from "drizzle-orm/node-sqlite/migrator";
+import { CiLog } from "./ci-log.ts";
+import { PrState } from "./pr-state.ts";
+import { ReviewLog } from "./review-log.ts";
+
+// The migrations folder, shipped beside this module in the built
+// package: resolved from the module's own url, never the process's cwd.
+const migrationsFolder = fileURLToPath(
+  new URL("./migrations/", import.meta.url),
+);
 
 /**
  * Opens the projection's SQLite file (created when missing, parent
- * directory included) and returns its sync, stale, board and close.
- * Throws to the caller when the file cannot be opened — the watcher
- * treats that as a per-pass failure and retries, and the forgejo_state
- * tool says the projection is unavailable.
+ * directory included), runs the migration chain and the repair leg,
+ * and returns its sync, stale, board and close. Throws to the caller
+ * when the file cannot be opened — the watcher treats that as a
+ * per-pass failure and retries, and the forgejo_state tool says the
+ * projection is unavailable.
  */
 export function openProjectionDb(path) {
   mkdirSync(dirname(path), { recursive: true });
   let file = new DatabaseSync(path);
-  file.exec([prStateDdl, reviewLogDdl, ciLogDdl].join("\n"));
   const db = drizzle({ client: file });
+  migrate(db, { migrationsFolder });
+  repairOf(file);
   return projectionOf(file, {
     prState: new PrState({ db }),
     reviewLog: new ReviewLog({ db }),
     ciLog: new CiLog({ db }),
   });
 }
+
+// The repair leg: belt-and-braces for a projection file born under the
+// hand-rolled DDL, before the chain existed. No deployment relies on
+// this path — fresh-DB migrations are the requirement, and the old
+// deployments' partial state dies with their next deploy — but the leg
+// costs a pragma read per column and keeps the runner safe against any
+// stray old file: the initial migration's IF NOT EXISTS no-ops against
+// an existing table, so the columns born after its shape go missing
+// again unless something adds them. Pragma-guarded and additive only,
+// exactly the columns such a file may lack. The list is closed: a
+// future column rides its own migration, which every file carrying the
+// chain's journal applies through the normal path.
+const PRE_MIGRATOR_COLUMNS = [
+  { table: "pr_state", name: "merged_at", fragment: "TEXT" },
+  { table: "pr_state", name: "closed_at", fragment: "TEXT" },
+  { table: "pr_state", name: "head_ref", fragment: "TEXT" },
+];
+
+const repairOf = (file) => {
+  for (const { table, name, fragment } of PRE_MIGRATOR_COLUMNS) {
+    const have = file
+      .prepare(`pragma table_info(${table})`)
+      .all()
+      .some((row) => row.name === name);
+    if (!have) {
+      file.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${fragment}`);
+    }
+  }
+};
 
 // The projection over an open file: the per-repo sync transaction, the
 // sweep's candidates, the board, and the close.

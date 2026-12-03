@@ -278,6 +278,9 @@ test("the daemon polls Forgejo, delivers mail through the session API, and keeps
         dbPath: join(stateHome, "pr-state.db"),
       },
       port: 0,
+      // Scratch port for the webhook receiver: its default 8474 is the
+      // live daemon's on a deployment host, and a receiver bind failure
+      // wedges the composition's loops — the test child never exits.
       webhookPort: 0,
     });
     const client = routeClient(

@@ -192,6 +192,9 @@ type ForgejoState = {
   jobs: Map<number, JobSpec[]>;
   logs: Map<number, string>;
   prHeads: Map<string, string>;
+  // The PR record's base sha, served when named: the base-move wake's
+  // lever (the test moves it to wake the pr watch).
+  prBases: Map<string, string>;
   prStates: Map<string, PullState>;
   branches: Array<{ name: string; sha: string }>;
   reviews: Map<string, ReviewSpec[]>;
@@ -215,6 +218,7 @@ export function forgejoState(): ForgejoState {
     jobs: new Map(),
     logs: new Map(),
     prHeads: new Map(),
+    prBases: new Map(),
     prStates: new Map(),
     branches: [],
     reviews: new Map(),
@@ -317,6 +321,14 @@ export async function startForgejo(state: ForgejoState) {
           merged_at: own.merged_at ?? null,
           closed_at: own.closed_at ?? null,
           head: { ref: `refs/pull/${index}/head`, sha: head },
+          ...(state.prBases.has(index)
+            ? {
+                base: {
+                  ref: "main",
+                  sha: state.prBases.get(index),
+                },
+              }
+            : {}),
         });
         return;
       }

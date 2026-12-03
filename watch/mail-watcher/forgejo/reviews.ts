@@ -11,10 +11,9 @@ import type {
   WatchEvent,
   WatchRowSeed,
 } from "../kernel/kernel.ts";
-import { parseReviews } from "./parse.ts";
-import { REVIEWS_PER_READ } from "./parse.ts";
+import { parseReviews, parsePullRecord, REVIEWS_PER_READ } from "./parse.ts";
 import { reviewDedupeId, type IngestEntry } from "./webhook.ts";
-import { reviewEventOf } from "./mail.ts";
+import { reviewEventOf, baseMarkerOf } from "./mail.ts";
 import {
   takeIngest,
   drainedReviews,
@@ -46,6 +45,19 @@ export const readBaselineOf = async (
   reads: ForgejoReads,
   seed: WatchRowSeed,
 ): Promise<Record<string, boolean> | null> => {
+  // The pr watch's register baseline: the base sha the watch starts
+  // on, one spent marker (DV-665) — the poll treats it as seen, and a
+  // later sha with no marker is the base move.
+  if (seed.kind === "pr") {
+    const [owner, repo] = seed.repo.split("/");
+    const pull = parsePullRecord(
+      await reads.prRecord(owner, repo, Number(seed.ref)),
+    );
+    if (!pull) return null;
+    const sha = pull.base?.sha;
+    if (typeof sha !== "string" || !sha) return null;
+    return { [baseMarkerOf(sha)]: true };
+  }
   const [owner, repo] = seed.repo.split("/");
   const data = await reads.reviewsOf(
     owner,

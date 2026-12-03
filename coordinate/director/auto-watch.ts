@@ -27,7 +27,33 @@ import type { DebugLog } from "./debug.ts";
 
 type WatchKind = "branch" | "github-branch";
 
-export type WatchReply =
+// The pr-reviews leg's reply: the branch's open pull request resolved
+// from the watcher's projection and its review watch registered, or
+// the named reason it was not — a gap that never fails the dispatch.
+// The registered replies carry the base sha the board named for the PR
+// when it named one: the field the base-move wake (DV-665) watches,
+// read at registration so the dispatch names the base the PR sits on.
+export type PrReviewsWatch =
+  | {
+      registered: true;
+      id: string;
+      pr: number;
+      base?: string;
+      claimed: true;
+      claimedBy: string;
+    }
+  | {
+      registered: true;
+      id: string;
+      pr: number;
+      base?: string;
+      claimed: false;
+      existing: boolean;
+    }
+  | { registered: false; reason: string };
+
+// The branch watch's own reply: what the register call shaped.
+type WatchCore =
   | {
       registered: true;
       id: string;
@@ -48,11 +74,27 @@ export type WatchReply =
     }
   | { registered: false; reason: string };
 
+// The leg's full reply: a registered branch watch carries its
+// pr-reviews leg's outcome beside it; a degraded one is the core.
+export type WatchReply =
+  | (Extract<WatchCore, { registered: true }> & {
+      prReviews: PrReviewsWatch;
+    })
+  | Extract<WatchCore, { registered: false }>;
+
+// A thrown error's own text, the shape every leg's degrade carries.
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 // The registry spelling of the watcher family's register tool: the
 // mail-watcher registers it under its plain name, and a namespaced
 // spelling (an MCP server key prefix) survives the suffix match, the way
 // the ticket gate's Linear lookup matches.
 const WATCHER_REGISTER = /(^|_)watcher_register$/i;
+
+// The projection's tool: the branch's open pull request resolves from
+// its board, the same suffix-match rule.
+const WATCHER_STATE = /(^|_)forgejo_state$/i;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -187,7 +229,7 @@ export async function autoWatchBranch(
     if ("reason" in branch) return branch;
     const repo = await watchRepoOf(directory, forgejoHostsOf(ctx));
     if ("reason" in repo) return repo;
-    return await registerWatch(
+    const watch = await registerWatch(
       read.tool,
       sessionID,
       branch.branch,
@@ -195,10 +237,26 @@ export async function autoWatchBranch(
       context,
       debug,
     );
+    if (!watch.registered) return watch;
+    // The branch watch landed: the pr-reviews leg resolves the branch's
+    // open pull request from the projection and watches its reviews —
+    // a review on it wakes this session as mail, not just the head's CI
+    // verdicts. A gap here degrades named inside the reply.
+    const prReviews = await registerPrReviews(
+      ctx,
+      read.tool,
+      sessionID,
+      repo.repo,
+      branch.branch,
+      watch.kind,
+      context,
+      debug,
+    );
+    return { ...watch, prReviews };
   } catch (error) {
     return {
       registered: false,
-      reason: `the auto-watch leg failed: ${error instanceof Error ? error.message : String(error)}`,
+      reason: `the auto-watch leg failed: ${errorText(error)}`,
     };
   }
 }
@@ -207,7 +265,7 @@ export async function autoWatchBranch(
 // is, never as a deployment choice.
 function unresolvedWatch(
   read: Exclude<RegistryRead, { state: "resolved" }>,
-): WatchReply {
+): Extract<WatchCore, { registered: false }> {
   switch (read.state) {
     case "absent":
       return {
@@ -248,7 +306,7 @@ async function watchBranchOf(
   } catch (error) {
     return {
       registered: false,
-      reason: `the worktree's branch is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      reason: `the worktree's branch is unreadable: ${errorText(error)}`,
     };
   }
   const branch = ref === "HEAD" ? null : ref;
@@ -276,7 +334,7 @@ async function watchRepoOf(
   } catch (error) {
     return {
       registered: false,
-      reason: `the worktree's origin remote is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      reason: `the worktree's origin remote is unreadable: ${errorText(error)}`,
     };
   }
   if (!remote)
@@ -311,7 +369,7 @@ async function registerWatch(
   target: { repo: string; kind: WatchKind },
   context: ToolContext | undefined,
   debug: DebugLog,
-): Promise<WatchReply> {
+): Promise<WatchCore> {
   const { repo, kind } = target;
   let result: { output?: unknown; content?: unknown };
   try {
@@ -327,56 +385,314 @@ async function registerWatch(
   } catch (error) {
     return {
       registered: false,
-      reason: `watcher_register failed: ${error instanceof Error ? error.message : String(error)}`,
+      reason: `watcher_register failed: ${errorText(error)}`,
     };
   }
   return watchReplyOf(result, { sessionID, repo, branch, kind }, debug);
 }
 
-// The register reply's shape: a watch id from the structured half, then
-// a claimed watch (another session owns it — its verdict rides mail to
-// the claimer) or a self-owned one (fresh or re-registered), kept apart
-// the way the watcher family's own register replies do.
-function watchReplyOf(
-  result: { output?: unknown; content?: unknown } | undefined | null,
-  keyed: { sessionID: string; repo: string; branch: string; kind: WatchKind },
+// The pr-reviews leg (DV-659): the branch's open pull request, resolved
+// from the watcher's projection (the forgejo_state tool's board — the
+// credential-free mirror, never a session-side forge read), then a
+// pr-reviews watch registered on it, so a review landing on the
+// branch's pull request wakes this session as mail, not just the head's
+// CI verdicts. Every gap degrades named — no open pull request yet is
+// the common and honest one (the branch watch exists for exactly that
+// stretch, before the pull request exists) — and the leg never fails
+// the dispatch.
+async function registerPrReviews(
+  ctx: HostContext,
+  registerTool: ToolDefinition,
+  sessionID: string,
+  repo: string,
+  branch: string,
+  kind: WatchKind,
+  context: ToolContext | undefined,
   debug: DebugLog,
-): WatchReply {
+): Promise<PrReviewsWatch> {
+  if (kind === "github-branch") {
+    return {
+      registered: false,
+      reason:
+        "the branch's open pull request is not resolved for a github-branch watch — the forgejo_state projection serves Forgejo repos only",
+    };
+  }
+  const stateRead = await watcherToolOf(ctx, WATCHER_STATE);
+  if (stateRead.state !== "resolved") {
+    return {
+      registered: false,
+      reason: `the branch's open pull request is not resolved: ${
+        stateRead.state === "absent"
+          ? "no forgejo_state tool on this host (looked for a tool named *forgejo_state)"
+          : unresolvedWatch(stateRead).reason
+      }`,
+    };
+  }
+  const resolved = await openPrOf(stateRead.tool, repo, branch, context);
+  if ("reason" in resolved) return resolved;
+  return registerPrWatch(
+    registerTool,
+    sessionID,
+    repo,
+    resolved.pr,
+    resolved.base,
+    context,
+    debug,
+  );
+}
+
+// The branch's open pull request, from the projection's board: the open
+// rows matched on the head ref the mirror carries — the PR's head
+// branch name — the field the projection's head_ref column serves.
+// Every gap names itself: an unavailable board, a board with no open
+// row for the branch (the not-yet-pulled case — a pull request born
+// later is the next dispatch's re-resolution), an ambiguous one, and a
+// stale one (below).
+
+// The matched row's staleness bound: three poll cadences of the
+// watcher's default 30s poll. A row older than that is a mirror the
+// pass has stopped refreshing — the pull request may have closed since
+// it was stamped, and a pr-reviews watch registered against it would
+// watch a surface that cannot wake. The degrade names the bound; the
+// next dispatch re-resolves.
+const ROW_STALE_MS = 90_000;
+
+// The board the projection tool answers: the fetch and its two
+// refusals (a call that failed, a board that is not one or says the
+// projection is unavailable), each named.
+async function boardOf(
+  stateTool: ToolDefinition,
+  repo: string,
+  context: ToolContext | undefined,
+): Promise<
+  { board: Record<string, unknown> } | { registered: false; reason: string }
+> {
+  let board: Record<string, unknown> | undefined;
+  try {
+    board = replyObjectOf(await stateTool.execute({ repo }, context));
+  } catch (error) {
+    return {
+      registered: false,
+      reason: `the branch's open pull request is not resolved: forgejo_state failed: ${errorText(error)}`,
+    };
+  }
+  if (!board) {
+    return {
+      registered: false,
+      reason:
+        "the branch's open pull request is not resolved: forgejo_state answered no board",
+    };
+  }
+  if (board.ok === false) {
+    return {
+      registered: false,
+      reason: `the branch's open pull request is not resolved: ${
+        typeof board.error === "string"
+          ? board.error
+          : "the projection is unavailable"
+      }`,
+    };
+  }
+  return { board };
+}
+
+// The matched row's staleness verdict: the row's syncedAt against the
+// bound, the reason line named when it is past it (a row the pass has
+// stopped refreshing may name a pull request that has closed since — a
+// watch registered against it cannot wake).
+function staleRowReasonOf(
+  row: Record<string, unknown>,
+  repo: string,
+): string | undefined {
+  const stamped =
+    typeof row.syncedAt === "string" ? Date.parse(row.syncedAt) : NaN;
+  if (Number.isFinite(stamped) && Date.now() - stamped <= ROW_STALE_MS) {
+    return undefined;
+  }
+  return `the board's row for pr ${row.pr} on ${repo} is stale (last synced ${
+    Number.isFinite(stamped) ? new Date(stamped).toISOString() : "never"
+  }, bound ${ROW_STALE_MS / 1000}s); the next dispatch on this branch re-resolves`;
+}
+
+async function openPrOf(
+  stateTool: ToolDefinition,
+  repo: string,
+  branch: string,
+  context: ToolContext | undefined,
+): Promise<
+  { pr: number; base?: string } | { registered: false; reason: string }
+> {
+  const fetched = await boardOf(stateTool, repo, context);
+  if ("registered" in fetched) return fetched;
+  const open = (
+    Array.isArray(fetched.board.prs) ? fetched.board.prs.filter(isRecord) : []
+  ).filter((row) => row.state === "open" && typeof row.pr === "number");
+  const matches = open.filter((row) => row.headRef === branch);
+  if (matches.length === 0) {
+    return {
+      registered: false,
+      reason: `no open pull request for branch ${branch} on ${repo} in the projection's board (${open.length} open ${open.length === 1 ? "row" : "rows"}${open.length === 0 ? " — the repo may not have synced yet" : ""}); a pull request born later is the next dispatch's re-resolution`,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      registered: false,
+      reason: `branch ${branch} on ${repo} matches ${matches.length} open pull requests in the projection's board (${matches.map((row) => row.pr).join(", ")}) — ambiguous, no pr-reviews watch`,
+    };
+  }
+  const matched = matches[0];
+  const stale = staleRowReasonOf(matched, repo);
+  if (stale) return { registered: false, reason: stale };
+  return {
+    pr: matched.pr as number,
+    base: typeof matched.baseSha === "string" ? matched.baseSha : undefined,
+  };
+}
+
+// The pr-reviews watch registered on the resolved pull request, the
+// register reply shaped like the branch watch's own (a claimed watch —
+// another session owns it — stays apart from a self-owned one). The
+// board's base sha rides the reply when the row named one.
+async function registerPrWatch(
+  registerTool: ToolDefinition,
+  sessionID: string,
+  repo: string,
+  pr: number,
+  base: string | undefined,
+  context: ToolContext | undefined,
+  debug: DebugLog,
+): Promise<PrReviewsWatch> {
+  let result: { output?: unknown; content?: unknown };
+  try {
+    result = await registerTool.execute(
+      {
+        kind: "pr-reviews",
+        repo,
+        ref: String(pr),
+        note: `auto: dispatch ${sessionID}`.slice(0, 200),
+      },
+      context,
+    );
+  } catch (error) {
+    return {
+      registered: false,
+      reason: `watcher_register failed for the pr-reviews watch on pr ${pr}: ${errorText(error)}`,
+    };
+  }
+  const reply = prWatchReplyOf(result, { sessionID, repo, pr }, debug);
+  if (reply.registered && base !== undefined) return { ...reply, base };
+  return reply;
+}
+
+// One shaper for both watches' register replies (the branch watch's
+// and the pr-reviews watch's — they cannot drift): a watch id from the
+// structured half, then a claimed watch (another session owns it — its
+// verdict rides mail to the claimer) or a self-owned one (fresh or
+// re-registered), kept apart the way the watcher family's own register
+// replies render them — the claimed reply carries who it went to and
+// never an existing stamp the family's claimed reply does not state;
+// the self-owned one carries the stamp. The caller spreads its own
+// identity fields (the branch watch's kind and branch, the pr-reviews
+// watch's pr) and labels its own no-id message.
+type RegisterVerdict =
+  | { id: string; claimed: true; claimedBy: string }
+  | { id: string; claimed: false; existing: boolean }
+  | { reason: string };
+
+function registerVerdictOf(
+  result: { output?: unknown; content?: unknown } | undefined | null,
+  debugAttrs: (id: string) => Record<string, unknown>,
+  debug: DebugLog,
+  label = "",
+): RegisterVerdict {
   const reply = replyObjectOf(result);
   const id = typeof reply?.id === "string" ? reply.id : undefined;
   if (!id)
     return {
-      registered: false,
-      reason: `watcher_register returned no watch id: ${JSON.stringify(result ?? null).slice(0, 200)}`,
+      reason: `watcher_register returned no watch id${label ? ` ${label}` : ""}: ${JSON.stringify(result ?? null).slice(0, 200)}`,
     };
-  debug("watch.registered", {
-    session: keyed.sessionID,
-    watch: id,
-    kind: keyed.kind,
-    repo: keyed.repo,
-    branch: keyed.branch,
-  });
+  debug("watch.registered", debugAttrs(id));
   const claimedBy =
     typeof reply?.claimedBy === "string" && reply.claimedBy
       ? reply.claimedBy
       : undefined;
-  if (claimedBy)
+  if (claimedBy) return { id, claimed: true, claimedBy };
+  return { id, claimed: false, existing: reply?.existing === true };
+}
+
+// The pr-reviews watch's reply: the shared register verdict, the
+// pr-reviews identity spread on.
+function prWatchReplyOf(
+  result: { output?: unknown; content?: unknown } | undefined | null,
+  keyed: { sessionID: string; repo: string; pr: number },
+  debug: DebugLog,
+): PrReviewsWatch {
+  const verdict = registerVerdictOf(
+    result,
+    (id) => ({
+      session: keyed.sessionID,
+      watch: id,
+      kind: "pr-reviews",
+      repo: keyed.repo,
+      pr: keyed.pr,
+    }),
+    debug,
+    `for the pr-reviews watch on pr ${keyed.pr}`,
+  );
+  if ("reason" in verdict) return { registered: false, reason: verdict.reason };
+  if (verdict.claimed)
     return {
       registered: true,
-      id,
+      id: verdict.id,
+      pr: keyed.pr,
+      claimed: true,
+      claimedBy: verdict.claimedBy,
+    };
+  return {
+    registered: true,
+    id: verdict.id,
+    pr: keyed.pr,
+    claimed: false,
+    existing: verdict.existing,
+  };
+}
+
+// The branch watch's reply: the shared register verdict, the branch
+// identity spread on.
+function watchReplyOf(
+  result: { output?: unknown; content?: unknown } | undefined | null,
+  keyed: { sessionID: string; repo: string; branch: string; kind: WatchKind },
+  debug: DebugLog,
+): WatchCore {
+  const verdict = registerVerdictOf(
+    result,
+    (id) => ({
+      session: keyed.sessionID,
+      watch: id,
+      kind: keyed.kind,
+      repo: keyed.repo,
+      branch: keyed.branch,
+    }),
+    debug,
+  );
+  if ("reason" in verdict) return { registered: false, reason: verdict.reason };
+  if (verdict.claimed)
+    return {
+      registered: true,
+      id: verdict.id,
       kind: keyed.kind,
       repo: keyed.repo,
       branch: keyed.branch,
       claimed: true,
-      claimedBy,
+      claimedBy: verdict.claimedBy,
     };
   return {
     registered: true,
-    id,
+    id: verdict.id,
     kind: keyed.kind,
     repo: keyed.repo,
     branch: keyed.branch,
     claimed: false,
-    existing: reply?.existing === true,
+    existing: verdict.existing,
   };
 }

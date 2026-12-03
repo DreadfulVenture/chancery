@@ -48,6 +48,9 @@ type PrSpec = {
   state: string;
   draft?: boolean;
   headSha: string;
+  // The PR's head ref as Forgejo serves it: the source branch's name.
+  // A branch-like default; a fixture row can name the exact branch.
+  headRef?: string;
   baseRef: string;
   reviews: ReviewSpec[];
   statuses: StatusSpec[];
@@ -223,7 +226,10 @@ export async function startForgejo(state: FakeState) {
           title: pr.title,
           state: pr.state,
           draft: pr.draft === true,
-          head: { ref: `refs/pull/${pr.index}/head`, sha: pr.headSha },
+          head: {
+            ref: pr.headRef ?? `pr-${pr.index}`,
+            sha: pr.headSha,
+          },
           base: { ref: pr.baseRef, sha: "0".repeat(40) },
           merged: false,
           merged_at: null,

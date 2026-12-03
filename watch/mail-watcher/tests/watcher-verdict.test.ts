@@ -324,3 +324,60 @@ test("a pr watch follows its head across pushes; every run of the head delivers 
     await forgejo.close();
   }
 });
+
+test("a pr watch wakes when the base moves under the PR and never on an unchanged base", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const BASE_ONE = "49583ae5f3f234e83f61027992b56271acbf1ffa";
+    const BASE_TWO = "879fe5e67e4dbcdb277b5372abd39c7c5ceae1de";
+    const BASE_THREE = "c7e5f4a3b2d1e0f987654321fedcba9876543210";
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", BASE_ONE);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // The register baseline spends the base whole: no mail, and an
+        // unchanged base never wakes — the marker carries the base the
+        // watch already saw.
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The base moves under the PR: one wake, naming the new base.
+        state.prBases.set("43", BASE_TWO);
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("watch base move"));
+        assert.ok(
+          fixture.mails[0].text.includes("the base moved under the PR"),
+        );
+        assert.ok(fixture.mails[0].text.includes(BASE_TWO));
+        assert.ok(!fixture.mails[0].text.includes(BASE_ONE));
+
+        // Delivered once, ever: the same base's further passes wake
+        // nothing.
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+
+        // A second move wakes again, once.
+        state.prBases.set("43", BASE_THREE);
+        await waitFor(() => fixture.mails.length === 2);
+        assert.ok(fixture.mails[1].text.includes(BASE_THREE));
+        await settle(60);
+        assert.equal(fixture.mails.length, 2);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});

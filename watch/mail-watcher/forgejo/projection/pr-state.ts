@@ -1,8 +1,10 @@
 // The pr_state entity (PRJ-406): one row per open pull request on a
-// watched repo — the board the forgejo_state tool serves. The class owns
-// the table's drizzle definition, its DDL, its Forgejo-boundary zod schema,
-// and its read and write; the composer (projection.js) hands it the
-// shared drizzle handle and owns the per-repo transaction around it.
+// watched repo — the board the forgejo_state tool serves. The class
+// owns the row's Forgejo-boundary zod schema and its read and write;
+// the table's drizzle definition rides the schema module (schema.ts,
+// the source the migration chain generates from), and the composer
+// (projection.js) hands it the shared drizzle handle and owns the
+// per-repo transaction around it.
 //
 // Invariants: a pure mirror — no derived judgments, no logic beyond
 // mapping, no own-state beyond the rows Forgejo returned. The open set
@@ -14,56 +16,15 @@
 // are Forgejo's own verified word, and the sweep never re-sweeps it.
 // Every write stamps syncedAt with the sync moment.
 //
-// The DDL and the drizzle mirror below must move together in one edit —
-// the pairing the zenigata status db keeps (review/zenigata/src/
-// status-db.ts). The drizzle-orm 1.0.0-rc.5 pin is deliberate: no 1.0.0
-// final exists on the registry (the latest stable tag is 0.45.4 as of
-// 2026-11-18), and the rc is the version the repo's other drizzle
-// consumers carry. The schema evolves by pointing the watcher's dbPath
-// at a fresh file, never by migration: the next pass repopulates it
-// wholesale.
+// The schema changes through the migration chain: a new column is
+// generated into migrations/ (drizzle-kit, dev-time only) and applies
+// at the daemon's open; the projection file grows additively — a new
+// column is nullable or carries a default.
 
 import { and, eq, lt } from "drizzle-orm/sql";
-import {
-  integer,
-  primaryKey,
-  sqliteTable,
-  text,
-} from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-const prState = sqliteTable(
-  "pr_state",
-  {
-    repo: text("repo").notNull(),
-    pr: integer("pr").notNull(),
-    headSha: text("head_sha").notNull(),
-    baseRef: text("base_ref").notNull(),
-    title: text("title").notNull(),
-    state: text("state").notNull(),
-    draft: integer("draft", { mode: "boolean" }).notNull().default(false),
-    mergedAt: text("merged_at"),
-    closedAt: text("closed_at"),
-    syncedAt: text("synced_at").notNull(),
-  },
-  (t) => [primaryKey({ columns: [t.repo, t.pr] })],
-);
-
-export const DDL = `
-CREATE TABLE IF NOT EXISTS pr_state (
-  repo      TEXT NOT NULL,
-  pr        INTEGER NOT NULL,
-  head_sha  TEXT NOT NULL,
-  base_ref  TEXT NOT NULL,
-  title     TEXT NOT NULL,
-  state     TEXT NOT NULL,
-  draft     INTEGER NOT NULL DEFAULT 0,
-  merged_at TEXT,
-  closed_at TEXT,
-  synced_at TEXT NOT NULL,
-  PRIMARY KEY (repo, pr)
-);
-`;
+import { prState } from "./schema.ts";
 
 // The wire shape, validated at the Forgejo boundary before it touches the
 // entity. Loose (z.looseObject), so a future Forgejo field still loads; the
@@ -76,8 +37,8 @@ const ZPullRequest = z.looseObject({
   title: z.string(),
   state: z.string(),
   draft: z.boolean().optional(),
-  head: z.looseObject({ sha: z.string() }),
-  base: z.looseObject({ ref: z.string() }),
+  head: z.looseObject({ sha: z.string(), ref: z.string().optional() }),
+  base: z.looseObject({ ref: z.string(), sha: z.string().optional() }),
 });
 
 const identityOf = (row) => {
@@ -93,6 +54,11 @@ const identityOf = (row) => {
  * left out, and every nameable row's identity — open PRs and closed
  * ones — for the walk's page-advance check.
  */
+// An optional string field the mirror stores as nullable: a surface
+// that names it carries it; anything else reads null.
+const optionalSha = (value: unknown): string | null =>
+  typeof value === "string" && value !== "" ? value : null;
+
 export function parsePullList(data) {
   if (!Array.isArray(data)) return null;
   let dropped = 0;
@@ -115,7 +81,18 @@ export function parsePullList(data) {
     open.push({
       pr,
       headSha: row.data.head.sha,
+      // The head's branch name, when Forgejo named one — the field the
+      // dispatch's pr-reviews leg keys on to resolve the branch's open
+      // pull request. Not an identity field: a surface that carries
+      // only the sha still mirrors.
+      headRef: optionalSha(row.data.head.ref),
       baseRef: row.data.base.ref,
+      // The base sha the PR targets: the field the pr watch's base-move
+      // wake rides (the poll compares the record's base against the
+      // watch's own markers) and the field the board serves so the
+      // dispatch leg sees what the PR sits on. Not an identity field:
+      // a surface that carries only the ref still mirrors.
+      baseSha: optionalSha(row.data.base.sha),
       title: row.data.title,
       // The stored spelling is normalized lowercase, so the sweep's
       // stale-state match is exact whatever the surface answered.
@@ -163,7 +140,9 @@ export class PrState {
         repo,
         pr: row.pr,
         headSha: row.headSha,
+        headRef: row.headRef,
         baseRef: row.baseRef,
+        baseSha: row.baseSha,
         title: row.title,
         state: row.state,
         draft: row.draft,
@@ -175,7 +154,9 @@ export class PrState {
         target: [prState.repo, prState.pr],
         set: {
           headSha: row.headSha,
+          headRef: row.headRef,
           baseRef: row.baseRef,
+          baseSha: row.baseSha,
           title: row.title,
           state: row.state,
           draft: row.draft,
@@ -199,6 +180,7 @@ export class PrState {
           pr: verdict.pr,
           headSha: verdict.sha,
           baseRef: "",
+          baseSha: null,
           title: "",
           state: "closed",
           draft: false,

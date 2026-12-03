@@ -58,6 +58,27 @@ type SyncDeps = {
   noteSync: (repo: string, reasons: string[]) => void;
 };
 
+// The projection warmed at composition, before the route serves: the
+// migration chain runs at boot, so a fresh file is full-shape and a
+// file born under the hand-rolled DDL is brought forward before
+// anything reads it. A boot that cannot open the file is said and
+// stays with the lazy retry — a projection failure costs the sync,
+// never the watches.
+const warmProjection = (
+  dbPath: string,
+  projectionDb: () => ReturnType<typeof openProjectionDb>,
+) => {
+  try {
+    projectionDb();
+  } catch (error) {
+    console.error(
+      `[forgejo-watcher] the projection's boot warmup failed for ${dbPath}: ${
+        error instanceof Error ? error.message : error
+      }; the passes retry the open`,
+    );
+  }
+};
+
 export const createProjectionSync = ({
   reads: { prListPage, prRecord, reviewsOf, commitStatuses },
   debug,
@@ -74,6 +95,10 @@ export const createProjectionSync = ({
     if (projection !== null && !projection.usable) projection = null;
     return (projection ??= openProjectionDb(dbPath));
   };
+
+  // The boot warmup runs the chain at composition, before the route
+  // serves (warmProjection's own comment).
+  warmProjection(dbPath, projectionDb);
 
   // One reason line per repo, logged when it changes and cleared when
   // the repo syncs clean (the read failures' own memo pattern).

@@ -50,6 +50,7 @@ import {
   runViewOf,
   verdictMail,
   lifecycleMail,
+  baseMail,
 } from "./mail.ts";
 import { reviewsPollOf, readBaselineOf } from "./reviews.ts";
 import { pollRun, pollHead } from "./head.ts";
@@ -151,10 +152,12 @@ export class ForgejoSource extends WatchSource {
     return { kind, repo, ref, note };
   }
 
-  // The pr-reviews baseline: the kinds whose register reads one, and
-  // the read itself — reviews.ts's baseline read.
+  // The register baselines: the pr-reviews watch spends the reviews the
+  // PR already carries, and the pr watch stamps the base sha it starts
+  // on — the base-move wake's first sighting, spent silently (DV-665).
+  // The kinds whose register reads one, and the read itself.
   protected baselineKinds(): readonly string[] {
-    return ["pr-reviews"];
+    return ["pr-reviews", "pr"];
   }
 
   protected async readBaseline(
@@ -243,6 +246,9 @@ export class ForgejoSource extends WatchSource {
         url: eventValue(event, "review-url"),
       });
     }
+    if (event.type === "base") {
+      return baseMail(watch, eventValue(event, "base"));
+    }
     return lifecycleMail(
       watch,
       eventValue(event, "how"),
@@ -267,11 +273,18 @@ export class ForgejoSource extends WatchSource {
         attrs: { id: watch.id, how: eventValue(event, "how") },
       };
     }
-    const stem = event.type === "run" ? "verdict" : "review";
+    const stem =
+      event.type === "run"
+        ? "verdict"
+        : event.type === "base"
+          ? "base"
+          : "review";
     const attrs =
       event.type === "run"
         ? { id: watch.id, run: event.id }
-        : { id: watch.id, review: event.id };
+        : event.type === "base"
+          ? { id: watch.id, base: eventValue(event, "base") }
+          : { id: watch.id, review: event.id };
     return { op: `${stem}.${checkpoint}`, attrs };
   }
 }
