@@ -61,46 +61,66 @@ jobs:
 
   test:
     needs: changes
-    if: needs.changes.outputs.run_test == 'true'
     runs-on: ubuntu-latest
     env:
       UV_PYTHON_PREFERENCE: only-managed
     steps:
+      # The job always runs so the required check reports success on
+      # docs-only PRs; without this the merge gate reads "Has been
+      # skipped" forever and scheduled auto-merge never clears.
+      - name: "Skipped: no matching paths"
+        if: needs.changes.outputs.run_test != 'true'
+        run: 'echo "skipped: no matching paths"'
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.changes.outputs.run_test == 'true'
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: needs.changes.outputs.run_test == 'true'
         with:
           enable-cache: true
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: needs.changes.outputs.run_test == 'true'
         with:
           node-version: 26
 
       - name: Install Python
+        if: needs.changes.outputs.run_test == 'true'
         run: uv python install 3.12
 
       - name: Run tests
+        if: needs.changes.outputs.run_test == 'true'
         run: make test
 
   zenigata:
     needs: changes
-    if: needs.changes.outputs.run_zenigata == 'true'
     runs-on: ubuntu-latest
     steps:
+      # Same required-check shape as the test job above.
+      - name: "Skipped: no matching paths"
+        if: needs.changes.outputs.run_zenigata != 'true'
+        run: 'echo "skipped: no matching paths"'
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.changes.outputs.run_zenigata == 'true'
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: needs.changes.outputs.run_zenigata == 'true'
         with:
           node-version: 26
 
       - name: Install dependencies
+        if: needs.changes.outputs.run_zenigata == 'true'
         working-directory: review/zenigata
         run: npm ci
 
       - name: Run vitest
+        if: needs.changes.outputs.run_zenigata == 'true'
         working-directory: review/zenigata
         run: npm test
 
       - name: Typecheck
+        if: needs.changes.outputs.run_zenigata == 'true'
         working-directory: review/zenigata
         run: npm run typecheck
