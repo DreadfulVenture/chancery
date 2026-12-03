@@ -125,8 +125,11 @@ class ListInput(BaseModel):
 
     kind: str = Field(
         default="",
-        description="Filter by kind; empty lists both.",
-        json_schema_extra={"enum": ["persona", "situational", ""]},
+        description=(
+            "Filter by grader stance: behavior lists the agent's own discipline "
+            "rules, prediction lists the predictions about the user; empty lists both."
+        ),
+        json_schema_extra={"enum": ["behavior", "prediction", ""]},
     )
 
 

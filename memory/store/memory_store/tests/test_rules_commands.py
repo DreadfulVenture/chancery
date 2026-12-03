@@ -11,6 +11,7 @@ from unittest import mock
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
 import harness
 from memory_store.mcp_commands.command import ToolError
+from memory_store.mcp_commands.rules import ListInput
 from memory_store.store import Store
 
 
@@ -41,6 +42,33 @@ class SituationalTests(unittest.TestCase):
         rows = {r["id"]: r for r in self.h.call("rule_list")["rules"]}
         self.assertEqual(rows[behavior["rule_id"]]["grader"], "agent")
         self.assertEqual(rows[prediction["rule_id"]]["grader"], "user")
+
+    def test_rule_list_kind_enum_advertises_the_filter_vocabulary(self):
+        # DV-633: the published schema once advertised persona|situational,
+        # values the handler never matched — a client passing either got
+        # both kinds instead of the promised filter.
+        schema = ListInput.model_json_schema()
+        self.assertEqual(schema["properties"]["kind"]["enum"], ["behavior", "prediction", ""])
+
+    def test_rule_list_filters_by_each_advertised_kind(self):
+        behavior = self.h.call(
+            "rule_codify",
+            situation="about to push",
+            statement="recheck the gates first",
+            grader="agent",
+            stance="prescriptive",
+        )
+        prediction = self.h.call(
+            "rule_codify",
+            situation="reviewing a large diff",
+            statement="expect review fatigue past 600 lines",
+            grader="user",
+            stance="descriptive",
+        )
+        behavior_rows = self.h.call("rule_list", kind="behavior")["rules"]
+        self.assertEqual([r["id"] for r in behavior_rows], [behavior["rule_id"]])
+        prediction_rows = self.h.call("rule_list", kind="prediction")["rules"]
+        self.assertEqual([r["id"] for r in prediction_rows], [prediction["rule_id"]])
 
     def test_codify_enforces_configured_length_cap(self):
         with mock.patch.dict("os.environ", {"MEMORY_RULE_LENGTH_MAX": "5"}):
