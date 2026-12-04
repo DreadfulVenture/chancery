@@ -231,6 +231,10 @@ export interface AgentDomain {
       update: (id: string, fn: (agent: AgentRow) => void) => void;
     }) => unknown,
   ): Promise<unknown>;
+  // DV-347: the served agent list the dispatch agent check reads
+  // (AgentApi's agent.list, /api/agent at v2.4.1). Optional: a host
+  // without it (or the tests' fake) degrades the check named.
+  list?(input?: Record<string, unknown>): Promise<unknown>;
 }
 
 export interface SkillDomain {

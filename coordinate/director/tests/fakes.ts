@@ -158,6 +158,9 @@ export function fakeContext(
     directory?: string;
     pluginOptions?: Record<string, unknown>;
     registry?: ToolDef[];
+    // DV-347: the served agents the host's agent domain lists. Absent:
+    // no list surface at all (the check degrades named).
+    servedAgents?: Array<Record<string, any>>;
   } = {},
 ) {
   const host = options.host ?? fakeHost();
@@ -357,6 +360,15 @@ export function fakeContext(
         applyAgentTransform(fn);
         return undefined;
       },
+      // The served agent list the dispatch agent check reads (DV-347),
+      // present only when the fixture seeds one.
+      ...(options.servedAgents
+        ? {
+            list: async () => ({
+              data: structuredClone(options.servedAgents),
+            }),
+          }
+        : {}),
     },
     skill: {
       transform: async (

@@ -38,6 +38,7 @@ import {
   ticketGateStep,
   type CheckedTicket,
 } from "./ticket-gate.ts";
+import { verifyDispatchAgent } from "./agent-check.ts";
 
 // The host's session.list is paged; director_sessions walks it. The cap
 // keeps a host that keeps serving cursors from spinning the walk forever.
@@ -367,7 +368,7 @@ function dispatchFailure(
 function makeDispatchTool(ctx: HostContext, debug: DebugLog): ToolDefinition {
   return {
     name: "director_dispatch",
-    description: `Dispatch a worker session: create a new session in \`directory\` running \`agent\` (default "build"), stamp this session as its coordinator, deliver \`brief\` as a waking prompt, pinning \`model\` ("provider/model") to the session first when given, and return immediately with the session id. The worker also gets an unattended permission policy at creation (every action allowed for that session) so its tool calls never wait on a permission ask no headless session could answer; config-level deny rules are overridden for the worker too. Never spawns a subprocess and never streams stdout; each turn end files a report for this session and wakes it with a fixed notice naming the worker session and the unread count — call report_read to read the bodies. Worker text never rides the notice; a long body is cut to its head — to its tail when the text carries no STATUS line — with its last STATUS line, any BLOCKED paragraph, and a pointer to the full text kept. One stored report and at most one notice per turn end (none if the send fails): overlapping plugin activations that see the same turn end are deduped by its event id — in-process by the delivery claim, across restarts by the stored report row, so a replayed terminal event delivers nothing new. A subagent's turns are part of its parent's and never report on their own. A turn interrupted with no recorded reason (a host shutdown) files an interrupted report and wakes you the same way: the host may resume that turn after a restart, and if resumed it reports when it ends. A turn whose final step ended with no text and no tool call — a provider cut mid-execution — files as a truncated report with the same wake. A worker that stays busy across a restart may never report, so check its session (director_worker_status) before re-dispatching or steering it. When \`base\` is given, the target worktree is validated before anything is created: a directory that is not a readable git worktree, a detached HEAD, or a HEAD not exactly at that commit refuses the dispatch at the call with the mismatch named, and the result carries the worktree it validated (path, branch, head, base). The worktree's checked-out branch is also gated: the deployment's ticket resolver (\`ticket_resolve\`) reads the branch name and rules on the binding under the deployment's own ticket convention before anything is created — a name bound to an id the resolver reports as not-found refuses the dispatch named, because the branch name is what links the PR to the ticket — and the result carries the checked ticket (\`ticket\`) with the title the resolver returned, with the title the resolver returned, and no \`ticket\` field when no resolver is wired or the lookup could not rule on the branch — that consult degrades to the gate's named log. The dispatch also registers the mail-watcher's branch watch for the worktree's branch when the watcher family is reachable in this host's registry: every CI run of that branch's head then mails this session unasked, and the reply's \`watch\` field carries the registration (watch id, kind, repo, branch — forget it with watcher_forget when the slice closes; a watch another session already owns carries \`claimed: true, claimedBy\` — its verdict rides mail to that session, not here — and a self-owned re-register carries \`existing: true\`) or, where the watcher family is absent or the registration fails, a named \`{registered: false, reason}\` degrade that never fails the dispatch.`,
+    description: `Dispatch a worker session: create a new session in \`directory\` running \`agent\` (default "build"), stamp this session as its coordinator, deliver \`brief\` as a waking prompt, pinning \`model\` ("provider/model") to the session first when given, and return immediately with the session id. The worker also gets an unattended permission policy at creation (every action allowed for that session) so its tool calls never wait on a permission ask no headless session could answer; config-level deny rules are overridden for the worker too. Never spawns a subprocess and never streams stdout; each turn end files a report for this session and wakes it with a fixed notice naming the worker session and the unread count — call report_read to read the bodies. Worker text never rides the notice; a long body is cut to its head — to its tail when the text carries no STATUS line — with its last STATUS line, any BLOCKED paragraph, and a pointer to the full text kept. One stored report and at most one notice per turn end (none if the send fails): overlapping plugin activations that see the same turn end are deduped by its event id — in-process by the delivery claim, across restarts by the stored report row, so a replayed terminal event delivers nothing new. A subagent's turns are part of its parent's and never report on their own. A turn interrupted with no recorded reason (a host shutdown) files an interrupted report and wakes you the same way: the host may resume that turn after a restart, and if resumed it reports when it ends. A turn whose final step ended with no text and no tool call — a provider cut mid-execution — files as a truncated report with the same wake. A worker that stays busy across a restart may never report, so check its session (director_worker_status) before re-dispatching or steering it. When \`base\` is given, the target worktree is validated before anything is created: a directory that is not a readable git worktree, a detached HEAD, or a HEAD not exactly at that commit refuses the dispatch at the call with the mismatch named, and the result carries the worktree it validated (path, branch, head, base). The worktree's checked-out branch is also gated: the deployment's ticket resolver (\`ticket_resolve\`) reads the branch name and rules on the binding under the deployment's own ticket convention before anything is created — a name bound to an id the resolver reports as not-found refuses the dispatch named, because the branch name is what links the PR to the ticket — and the result carries the checked ticket (\`ticket\`) with the title the resolver returned, with the title the resolver returned, and no \`ticket\` field when no resolver is wired or the lookup could not rule on the branch — that consult degrades to the gate's named log. The dispatch also registers the mail-watcher's branch watch for the worktree's branch when the watcher family is reachable in this host's registry: every CI run of that branch's head then mails this session unasked, and the reply's \`watch\` field carries the registration (watch id, kind, repo, branch — forget it with watcher_forget when the slice closes; a watch another session already owns carries \`claimed: true, claimedBy\` — its verdict rides mail to that session, not here — and a self-owned re-register carries \`existing: true\`) or, where the watcher family is absent or the registration fails, a named \`{registered: false, reason}\` degrade that never fails the dispatch. The named agent itself is verified before anything is created: the running instance's served agent list is compared against the definitions deployed on this host, a served definition that differs from the deployed file refuses the dispatch named ("the running opencode serves a stale <agent> definition — restart opencode"), and a shipped definition the instance does not serve refuses the same way — with no readable surface the check degrades to a named log and the dispatch proceeds.`,
     input: dispatchSchema,
     output: { type: "object", additionalProperties: true },
     execute: (raw, context) => executeDispatch(ctx, debug, raw, context),
@@ -439,6 +440,28 @@ async function dispatchBranchGate(
   return gate.ticket;
 }
 
+// The agent pre-flight (DV-347): the named agent's served definition is
+// compared against the deployed one before anything is created, so a
+// stale or missing agent refuses the dispatch named instead of
+// stranding a worker whose first turn fails with AgentNotFoundError —
+// or, on a host the reload has not reached, silently runs the old
+// definition. A can't-verify degrade keeps the error line, never a
+// silent pass.
+async function dispatchAgentPreflight(
+  ctx: HostContext,
+  agent: string,
+  steps: string[],
+): Promise<void> {
+  const agentCheck = await verifyDispatchAgent(ctx, agent);
+  if (agentCheck.status === "refused")
+    throw new Error(`director_dispatch: ${agentCheck.reason}`);
+  if (agentCheck.status === "degraded")
+    console.error(
+      `[director] dispatch agent check degraded for "${agent}": ${agentCheck.reason}`,
+    );
+  else steps.push(agentCheck.note);
+}
+
 async function executeDispatch(
   ctx: HostContext,
   debug: DebugLog,
@@ -455,6 +478,7 @@ async function executeDispatch(
   // any stranded session.
   const steps: string[] = [];
   const progress: { sessionID?: string; pinResolved?: boolean } = {};
+  await dispatchAgentPreflight(ctx, agent, steps);
   const ticket = await dispatchBranchGate(ctx, director, directory, steps);
   const validated = await validatedBase(directory, base, steps);
   try {
