@@ -3,9 +3,10 @@
 #
 # Design: zero managed hook repos, per the operator ruling on PRJ-586. Every
 # hook is either a prek builtin implemented in Rust (repo: builtin) or a local
-# hook whose binary ships in nixpkgs or in the flake's exported hook packages
-# (nix/pre-commit-hooks.nix). System entries resolve through PATH, which the
-# dev shell provides, so the gates run offline on nix-pinned binaries:
+# hook whose binary ships in nixpkgs (system entries resolve through PATH,
+# which the dev shell provides) or lives as a repo script beside the hooks
+# skill (writs/skills/hooks/scripts/, which the entry names by repo-relative
+# path), so the gates run offline on nix-pinned binaries and shipped scripts:
 # `nix develop -c prek run --all-files`.
 
 default_stages: [pre-commit]
@@ -45,22 +46,22 @@ repos:
       - id: forbid-binary
         name: forbid-binary
         language: system
-        entry: forbid-binary
+        entry: writs/skills/hooks/scripts/forbid-binary
         types: [binary]
         exclude: ^assets/
 
       - id: script-must-have-extension
         name: script-must-have-extension
         language: system
-        entry: script-must-have-extension
-        types: [shell]
+        entry: writs/skills/hooks/scripts/script-must-have-extension
+        types: [text]
         exclude_types: [executable]
         exclude: \.envrc
 
       - id: script-must-not-have-extension
         name: script-must-not-have-extension
         language: system
-        entry: script-must-not-have-extension
+        entry: writs/skills/hooks/scripts/script-must-not-have-extension
         types: [shell, executable]
 
       # The rule, the ban message, and the rule-scoped tests exemption live

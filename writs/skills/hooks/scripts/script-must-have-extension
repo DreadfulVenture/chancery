@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+status=0
+for file in "$@"; do
+  first_line=$(head -n 1 -- "$file" 2>/dev/null) || continue
+  case "$first_line" in
+    "#!"*)
+      read -r interp next _ <<EOF
+${first_line#\#!}
+EOF
+      interp=${interp##*/}
+      [ "$interp" = env ] && interp=${next##*/}
+      case "$interp" in
+        sh|bash|zsh|ksh|dash|ash|bats)
+          case "$file" in
+            *.sh|*.bash|*.zsh|*.ksh|*.bats) ;;
+            *)
+              echo "Non-executable shell script must carry .sh/.bash/.zsh/.ksh/.bats: $file" >&2
+              status=1
+              ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
+done
+exit "$status"

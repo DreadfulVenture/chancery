@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+status=0
+for file in "$@"; do
+  echo "Binary file detected: $file" >&2
+  status=1
+done
+exit "$status"

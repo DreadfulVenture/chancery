@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+status=0
+for file in "$@"; do
+  case "$file" in
+    *.sh|*.bash|*.zsh|*.ksh|*.bats)
+      echo "Executable shell script should not have an extension: $file" >&2
+      status=1
+      ;;
+  esac
+done
+exit "$status"

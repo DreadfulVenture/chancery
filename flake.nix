@@ -211,16 +211,6 @@
             discovery-reminder = pkgs.callPackage ./writs/discovery-reminder/package.nix { };
             oc-wake = pkgs.callPackage ./wake/oc-wake/package.nix { };
             agenix-secrets-helper = pkgs.callPackage ./tool/agenix-secrets/package.nix { };
-
-            # The custom hook checks (PRJ-583): the checked-in
-            # .pre-commit-config.yaml's local entries name these packages'
-            # bins, which the dev shell puts on PATH, so the definitions
-            # live once in nix/pre-commit-hooks.nix and export here.
-            inherit (pkgs.callPackages ./nix/pre-commit-hooks.nix { })
-              forbid-binary
-              script-must-have-extension
-              script-must-not-have-extension
-              ;
           };
 
           # The status UI runs as its own app, separate from the bot: it
@@ -716,8 +706,9 @@
               # The prek runner and every binary the checked-in
               # .pre-commit-config.yaml's system entries name: the entries
               # resolve through PATH, so this shell is what makes the
-              # gates runnable on a host and in CI. The three hook
-              # packages are the flake's PRJ-583 exports.
+              # gates runnable on a host and in CI. The custom checks'
+              # scripts name their own repo-relative paths and need
+              # nothing here.
               pkgs.prek
               pkgs.nixfmt
               pkgs.prettier
@@ -727,9 +718,6 @@
               pkgs.shellcheck
               pkgs.yamllint
               pkgs.oxlint
-              config.packages.forbid-binary
-              config.packages.script-must-have-extension
-              config.packages.script-must-not-have-extension
             ];
             # The uv-managed interpreter is an upstream standalone build, not
             # nix-patched, and wheels like numpy/onnxruntime need libz and
