@@ -17,6 +17,83 @@ import {
   withEnv,
 } from "./watcher-suite.ts";
 import { boot as harnessBoot } from "./watcher-harness.ts";
+
+test("watcher_list renders a pending row's baseline state, the held row's missing time included", async () => {
+  const forgejo = await startForgejo(forgejoState());
+  try {
+    const fixture = fakeContext(
+      [
+        {
+          id: "ses-1",
+          metadata: {
+            chancery: {
+              watches: [
+                {
+                  id: "w-pend1",
+                  session: "ses-1",
+                  kind: "pr-reviews",
+                  repo: "acme/widgets",
+                  ref: "83",
+                  baseline: "pending",
+                  baselineAt: 1_700_000_000_000,
+                  delivered: {},
+                },
+                {
+                  id: "w-held1",
+                  session: "ses-1",
+                  kind: "pr-reviews",
+                  repo: "acme/widgets",
+                  ref: "84",
+                  baseline: "pending",
+                  delivered: {},
+                },
+              ],
+            },
+          },
+        },
+      ],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        const list = JSON.parse(
+          (
+            await tool(fixture, "watcher_list").execute(
+              {},
+              { sessionID: "ses-1" },
+            )
+          ).content,
+        );
+        const byId = new Map(list.watches.map((row) => [row.id, row]));
+        assert.deepEqual(byId.get("w-pend1"), {
+          id: "w-pend1",
+          kind: "pr-reviews",
+          repo: "acme/widgets",
+          ref: "83",
+          note: null,
+          delivered: [],
+          baseline: "pending",
+          baselineAt: 1_700_000_000_000,
+        });
+        assert.deepEqual(byId.get("w-held1"), {
+          id: "w-held1",
+          kind: "pr-reviews",
+          repo: "acme/widgets",
+          ref: "84",
+          note: null,
+          delivered: [],
+          baseline: "pending",
+          baselineAt: null,
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
 test("setup validates the watcher options; the Forgejo config rides options or the adapter's environment", async () => {
   await withEnv({}, async () => {
     // No base url, no token: each disables the watcher at setup.
@@ -145,7 +222,12 @@ test("register stamps the requesting session and watcher_list reads it back", as
             )
           ).content,
         );
-        assert.deepEqual(list.watches, [
+        // The fake serves no record for pr 43 (no head seeded), so the
+        // register's baseline read could not run and the row is
+        // baseline-pending — the list renders that state, the register
+        // time's presence checked apart from its value.
+        assert.deepEqual(
+          { ...list.watches[0], baselineAt: 0 },
           {
             id: reply.id,
             kind: "pr",
@@ -153,8 +235,11 @@ test("register stamps the requesting session and watcher_list reads it back", as
             ref: "43",
             note: "waiting on the review",
             delivered: [],
+            baseline: "pending",
+            baselineAt: 0,
           },
-        ]);
+        );
+        assert.ok(Number.isFinite(list.watches[0].baselineAt));
         const other = JSON.parse(
           (
             await tool(fixture, "watcher_list").execute(

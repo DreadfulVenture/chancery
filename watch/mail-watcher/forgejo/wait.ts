@@ -146,8 +146,18 @@ export const waitProbeOf = async (
     );
   } catch (error) {
     debug("wait.probe.unread", { pr: seed.ref, error: String(error) });
+    // A 404 is the forge host answering for itself: the pull request is
+    // not there. Name the two honest readings — a typo'd or foreign
+    // repo, the batched wait being pointed at a GitHub pull request it
+    // cannot serve (it reads the forge host this watcher serves, never
+    // GitHub) — instead of letting the bare 404 stand alone.
+    const absent = (error as { status?: number } | null)?.status === 404;
     throw new Error(
-      `watcher_wait_reviews: the reviews read for ${seed.repo}#${seed.ref} failed: ${(error as Error)?.message ?? error}`,
+      `watcher_wait_reviews: the reviews read for ${seed.repo}#${seed.ref} failed: ${(error as Error)?.message ?? error}${
+        absent
+          ? " — the pull request is absent on the forge host this watcher serves: the repo is not on that host, or this is a GitHub pull request, which the batched wait cannot arm (it reads the forge host only) — register a github-pr watch instead"
+          : ""
+      }`,
     );
   }
   const reviews = parseReviews(data);

@@ -402,9 +402,14 @@ test("a review submitted while the register's baseline read was failing wakes on
     await forgejo.close();
   }
 });
-test("a pr-reviews pending row stamped without a register time spends its first page whole", async () => {
+test("a pr-reviews pending row stamped without a register time holds: nothing spends, nothing wakes, the remedy is said once", async () => {
   const state = forgejoState();
   const forgejo = await startForgejo(state);
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
   try {
     state.reviews.set("83", [
       { id: 163, reviewer: "zenigata", state: "REQUEST_CHANGES" },
@@ -441,20 +446,38 @@ test("a pr-reviews pending row stamped without a register time spends its first 
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
-        await waitFor(
-          () => stampedWatches(fixture, "ses-1").at(0)?.baseline === undefined,
+        await waitFor(() =>
+          logged.some(
+            (line) =>
+              line.includes("w-legacy1") &&
+              line.includes("neither spends nor wakes"),
+          ),
         );
-        await settle(40);
-        assert.equal(fixture.mails.length, 0, "the whole page is backlog");
-        assert.deepEqual(stampedWatches(fixture, "ses-1").at(0)!.delivered, {
-          163: true,
-          171: true,
-        });
+        await settle(60);
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(row.baseline, "pending", "the hold keeps the flag");
+        assert.deepEqual(row.delivered, {}, "the hold spends nothing");
+        assert.equal(fixture.mails.length, 0, "the hold wakes nobody");
+        assert.equal(
+          logged.filter(
+            (line) =>
+              line.includes("w-legacy1") &&
+              line.includes("neither spends nor wakes"),
+          ).length,
+          1,
+          "the remedy is said once, not once per pass",
+        );
+        assert.equal(
+          state.calls.filter((call) => call.path.includes("/pulls/83")).length,
+          0,
+          "a held watch makes no reads on its pull request",
+        );
       } finally {
         await cleanup?.();
       }
     });
   } finally {
+    console.error = original;
     await forgejo.close();
   }
 });

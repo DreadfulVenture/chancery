@@ -541,7 +541,44 @@ test("a record bump no item accounts for, made while the register's baseline rea
   });
 });
 
-test("a github pending row stamped without a register time spends its first pages whole", async () => {
+test("a github register whose record read answers 404 refuses named and stamps no row", async () => {
+  const state = ghState();
+  // The fake answers 404 on the pulls record while the row is null —
+  // the api's own answer for a record the credential cannot see.
+  state.pull = null;
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await assert.rejects(
+          register(fixture, "ses-1", {
+            kind: "github-pr",
+            repo: REPO,
+            ref: "12",
+          }),
+          /the record read answered HTTP 404.*absent for this credential.*SAML SSO/s,
+        );
+        await settle(20);
+        assert.equal(
+          ghRow(fixture, "ses-1", "github-pr"),
+          undefined,
+          "no watch was registered",
+        );
+        assert.equal(fixture.mails.length, 0);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+});
+test("a github pending row stamped without a register time holds: nothing spends, nothing wakes, the remedy is said once", async () => {
   const later = new Date(Date.now() + 60_000).toISOString();
   const state = ghState();
   state.pull = mkPull({ updated_at: later });
@@ -549,6 +586,11 @@ test("a github pending row stamped without a register time spends its first page
   state.comments = [mkComment(202, { created_at: later })];
   const gh = await startGithub(state);
   const forgejo = await startForgejoFake();
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
   try {
     const fixture = fakeContext([
       {
@@ -574,22 +616,39 @@ test("a github pending row stamped without a register time spends its first page
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
-        await waitFor(
-          () => ghRow(fixture, "ses-1", "github-pr")?.baseline === undefined,
+        await waitFor(() =>
+          logged.some(
+            (line) =>
+              line.includes("w-legacy1") &&
+              line.includes("neither spends nor wakes"),
+          ),
         );
-        await settle(40);
-        assert.equal(fixture.mails.length, 0, "the whole page is backlog");
-        assert.deepEqual(ghRow(fixture, "ses-1", "github-pr")!.delivered, {
-          r101: true,
-          r102: true,
-          c202: true,
-          [`chg@${later}`]: true,
-        });
+        await settle(60);
+        const row = ghRow(fixture, "ses-1", "github-pr")!;
+        assert.equal(row.baseline, "pending", "the hold keeps the flag");
+        assert.equal(row.baselineAt, undefined, "the hold stamps no time");
+        assert.deepEqual(row.delivered, {}, "the hold spends nothing");
+        assert.equal(fixture.mails.length, 0, "the hold wakes nobody");
+        assert.equal(
+          logged.filter(
+            (line) =>
+              line.includes("w-legacy1") &&
+              line.includes("neither spends nor wakes"),
+          ).length,
+          1,
+          "the remedy is said once, not once per pass",
+        );
+        assert.equal(
+          state.calls.length,
+          0,
+          "a held watch makes no reads at all",
+        );
       } finally {
         await cleanup?.();
       }
     });
   } finally {
+    console.error = original;
     await gh.close();
     await forgejo.close();
   }

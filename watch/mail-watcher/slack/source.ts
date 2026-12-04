@@ -22,7 +22,8 @@
 // poll pass that reads splits its page at that time: messages at or
 // before it are spent, later ones wake), so a watch wakes on messages
 // that arrive after it, never the history it registered against. A
-// pending row carrying no register time spends its first page whole.
+// pending row carrying no register time is never polled: the kernel
+// holds it, said once, until the watch is re-registered.
 // The split compares Slack's ts against the host's clock, so a message
 // posted within the clock skew of the register can land on either side.
 //
@@ -670,8 +671,10 @@ export class SlackSource extends WatchSource {
 
   // The register-time baseline's spend: messages at or before the
   // register time are the backlog, spent and waking nobody; later ones
-  // arrived after the watch and wake. A row with no register time has no
-  // honest split point, so its whole page is spent.
+  // arrived after the watch and wake. A row with no register time never
+  // reaches this split: the kernel holds such a row before polling (no
+  // honest split point means it neither spends nor wakes, until the
+  // watch is re-registered).
   private async baselineSplit(
     rows: ParsedMessage[],
     baselineAt: number | null,

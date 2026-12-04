@@ -60,53 +60,31 @@
 //   title stops at the parser — the event and the mail carry ids, the
 //   pull request's ref, and the subject's url.
 //
-// The CI verdict, on github-pr and github-branch alike, reads three
-// surfaces on the head sha — the GitHub Actions workflow runs, the check
+// The CI verdict, on github-pr and github-branch alike, reads the head
+// sha's three surfaces — the GitHub Actions workflow runs, the check
 // runs, and the combined commit status — and wakes once per head sha,
-// under the `ci@<sha>` marker, when every workflow run and check run has
-// completed and the combined status is no longer pending: success when
-// nothing failed, failure when any run, check, or status did. A head
-// with no workflow run, no third-party check run, and no status has no
-// CI yet and waits. The check runs carry what apps other than Actions
-// report (a review bot, a security scanner); the check-run list also
-// carries every Actions job, and those rows drop out of the judgment
-// because the workflow runs already judge Actions, by workflow rather
-// than by job name, which two workflows can share. GitHub refuses the
-// check-run route to a fine-grained personal access token, and that
-// refusal fails the CI read like any other error: a verdict that
-// silently skipped the checks would report success over a failing one.
-// A workflow run concluded action_required is a fork pull request's run
-// waiting for a maintainer's approval, and it holds the verdict until
-// approval re-runs it. A cancelled run stops counting once a later run
-// of the same workflow and event exists, so a run a concurrency group
-// cancelled and then replaced never fails the head; every other run
-// counts, so one workflow's run never hides another's. A cancelled check
-// run stops counting the same way once a later run of the same app and
-// check name exists. The failure mail names the failing workflows,
-// checks, and status contexts. The three reads each page up to one
-// shared cap, and a short read holds the verdict; its head.ci.incomplete
-// note says whether the api's total passed the cap, the walk returned
-// fewer rows than the total, or a row failed to parse. The Forgejo
-// source wakes once per Actions run; a GitHub head commonly carries
-// several workflow runs and checks, so the verdict is the head's
-// instead. A pushed new head is a new sha, so it arms a fresh verdict,
-// and the old head's verdict never wakes once the watch has moved on.
-// The trade: a workflow run or check run created after the head's others
-// all completed is outside the verdict already delivered for that sha,
-// and a third-party check that never completes holds the verdict for
-// good. Like the Forgejo source's run
-// wakes, the verdict takes no register-time baseline: a watch registered
-// on a head whose CI already finished reports that verdict once. A
-// github-pr watch whose CI read fails loses only that pass's CI wake;
-// its other wakes still go.
+// under the `ci@<sha>` marker, when all of them are finished: success
+// when nothing failed, failure when anything did. The verdict rule
+// itself — what passes, what fails, which runs drop out, what holds the
+// verdict — is told once at ciVerdictOf (github/parse.ts). GitHub
+// refuses the check-run route to a fine-grained personal access token,
+// and that refusal fails the CI read like any other error: a verdict
+// that silently skipped the checks would report success over a failing
+// one. The three reads each page up to one shared cap, and a short read
+// holds the verdict, said through the head.ci.incomplete note (the
+// reasons are that note's own). Like the Forgejo source's run wakes,
+// the verdict takes no register-time baseline: a watch registered on a
+// head whose CI already finished reports that verdict once. A github-pr
+// watch whose CI read fails loses only that pass's CI wake; its other
+// wakes still go.
 //
-// Every read asks the watched repo about the head sha, so CI that reports
-// anywhere else never reaches the verdict. A commit status that external
-// CI posts to a fork's repo is invisible, because a status belongs to the
-// repo it was posted in. So is a check or status posted to the pull
-// request's test merge commit instead of its head. Actions runs for a
-// pull_request event report on the head sha in the base repo, fork pull
-// requests included, so they are read.
+// Every read asks the watched repo about the head sha, so CI that
+// reports anywhere else never reaches the verdict: a commit status that
+// external CI posts to a fork's repo is invisible, because a status
+// belongs to the repo it was posted in; so is anything posted to the
+// pull request's test merge commit instead of its head. Actions runs
+// for a pull_request event report on the head sha in the base repo,
+// fork pull requests included, so they are read.
 //
 // The cursor is the kernel's stamp-carried delivered map — the brief's
 // "last seen item id/timestamp" lives in it, not beside it. The event id
@@ -114,30 +92,28 @@
 // collide inside one row (`r<id>` for reviews, `c<id>` for comments,
 // `chg@<updated_at>` for the record's change, `ci@<sha>` for a head's CI
 // verdict, the fixed `closed` for the terminal — a GitHub review id and
-// comment id come from two independent sequences). The register-time baseline spends the backlog
-// the watch already carries — the reviews and comments on the pages the
-// read serves, plus the record's change marker — and never the terminal:
-// a watch registered after a fast pipeline reports the finished result
-// never spends a close, so a close is never spent silently.
+// comment id come from two independent sequences). The register-time
+// baseline spends the backlog the watch already carries — the pages'
+// reviews and comments, plus the record's change marker — and never the
+// terminal: a watch registered after a fast pipeline reports the
+// finished result never spends a close.
 // When the register-time read cannot run, the row stamps baseline-pending
 // with the register time, and the first poll pass that reads splits its
 // pages at that time: the reviews, comments, and record bump at or
 // before it are spent, and later ones wake. A pending row carrying no
-// register time spends its first pages whole. The pending pass reads no
-// close, so a pull request closed by then reports its close on the next
-// pass — a narrow, named trade.
+// register time is never polled — the kernel holds it, said once, until
+// the watch is re-registered. The pending pass reads no close, so a
+// pull request closed by then reports its close on the next pass — a
+// narrow, named trade.
 //
 // The change wake's account rule, stateless across passes: the record's
 // updated_at bump is accounted for when a parsed review or comment
-// carries the bump's own timestamp (its arrival was the bump — the item
-// wake is the bump's one wake), when a fresh item rides the same pass
-// (the item wakes carry it), or when a spent chg@ marker already
-// timestamps at or past the bump. Only a bump no item accounts for — a
-// title edit, a state move — wakes as the change, carrying the state the
-// record names now; the woken session fetches the rest on demand. A
+// carries the bump's own timestamp, when a fresh item rides the same
+// pass, or when a spent chg@ marker already timestamps at or past the
+// bump. Only a bump no item accounts for — a title edit, a state move —
+// wakes as the change; the woken session fetches the rest on demand. A
 // comment and an edit landing in the same window fold into the item's
-// wake (the linear window-fallback's own trade), and a straddling edit
-// wakes on its own pass.
+// wake, and a straddling edit wakes on its own pass.
 //
 // The reviews read diverges from the Forgejo source's page-1-only shape on
 // purpose: GitHub's review list is ordered ascending, so page 1 holds
@@ -162,9 +138,10 @@
 // mail. The event is pointer data and machine status; the woken session
 // fetches content on demand. The CI verdict names its failing checks by
 // the workflow names, check names, and status contexts CI reports, never
-// their output. (Linear's change mail carries the ticket title, but linear rides the legacy leg outside the kernel boundary;
-// an event carrying a title here would be refused at the kernel's
-// boundary — the contract has nowhere to put one.)
+// their output. (Linear's change mail carries the ticket title, but
+// linear rides the legacy leg outside the kernel boundary — an event
+// carrying a title here would be refused, the contract has nowhere to
+// put one.)
 //
 // The credential is a deploy-time concern: the token rides the watcher's
 // plugins entry (options.watcher.github.token, or GITHUB_TOKEN in the
@@ -173,12 +150,12 @@
 // The api base defaults to the public endpoint and rides
 // options.watcher.github.url or GITHUB_API_URL for a proxy or a test.
 // The source is opt-in: the composer builds nothing without the github
-// block (the absence is silent), and a block it cannot serve — no token,
-// an unusable url — says so once on its named line while the other
-// sources carry on.
+// block, and a block it cannot serve — no token, an unusable url — says
+// so once on its named line while the other sources carry on.
 
 import {
   isRecord,
+  RegisterRefusalError,
   type AdoptedWatch,
   type Debug,
   type DeliverCheckpoint,
@@ -301,6 +278,32 @@ const readConfigOf = (
   }
   const url = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
   return { token: rawToken.trim(), url };
+};
+
+// The register's record read: a 404 is not an unread page — the record
+// is absent for this credential, and no pending row could ever read it.
+// The register refuses named — the two causes a GitHub 404 can honestly
+// name, since GitHub answers 404, not 403, for an unauthorized private
+// repo — instead of stamping a pending row.
+const registerRecordOf = async (
+  reads: GitHubReads,
+  seed: WatchRowSeed,
+  pr: boolean,
+): Promise<ReturnType<typeof parseRecord>> => {
+  const [owner, repo] = seed.repo.split("/");
+  const number = Number(seed.ref);
+  try {
+    return parseRecord(await reads.record(owner, repo, number, pr), pr);
+  } catch (error) {
+    if ((error as GitHubError)?.status === 404) {
+      throw new RegisterRefusalError(
+        `watcher_register: ${seed.kind} ${seed.repo}#${seed.ref} — the record read answered HTTP 404: the ${
+          pr ? "pull request" : "issue"
+        } is absent for this credential — it does not exist, or the token cannot see it (GitHub answers 404 for an unauthorized private repo; an org with SAML SSO enforcement needs the token's SSO authorization for the org). No watch was registered.`,
+      );
+    }
+    throw error;
+  }
 };
 
 // The api's timestamps carry their offset, so they parse as absolute
@@ -489,12 +492,11 @@ export class GitHubSource extends WatchSource {
   // The register-time baseline: the items the pages already carry and
   // the record's change marker are the spent backlog — the watch wakes
   // on what arrives after it, never on the page it registered against,
-  // and never on a close: a register-time baseline never spends a
-  // terminal. When the api
-  // cannot answer, the kernel stamps the watch baseline-pending and the
-  // first poll pass that reads spends what predates the register
-  // instead. The kind guard and the
-  // unread-to-pending mapping are the base's template.
+  // and never on a close. When the api cannot answer, the kernel stamps
+  // the watch baseline-pending and the first poll pass that reads spends
+  // what predates the register instead — except a 404 on the record
+  // read, which refuses the register named (registerRecordOf). The kind
+  // guard and the unread-to-pending mapping are the base's template.
   protected baselineKinds(): readonly string[] {
     return [GH_KIND_PR, GH_KIND_ISSUE, GH_KIND_NOTIFICATIONS];
   }
@@ -523,10 +525,7 @@ export class GitHubSource extends WatchSource {
     const [owner, repo] = seed.repo.split("/");
     const number = Number(seed.ref);
     const pr = seed.kind === GH_KIND_PR;
-    const record = parseRecord(
-      await this.githubReads.record(owner, repo, number, pr),
-      pr,
-    );
+    const record = await registerRecordOf(this.githubReads, seed, pr);
     if (!record) return null;
     const spent: Record<string, boolean> = {};
     if (pr) {
@@ -699,8 +698,9 @@ export class GitHubSource extends WatchSource {
   // the watch and wakes; the rest is the backlog, spent and waking
   // nobody. A post-register bump takes the open pass's change rule over
   // the post-register items, so an item that accounts for it is its one
-  // wake. An item without a time that parses, or a row with no register
-  // time, has no honest split point and is spent.
+  // wake. An item without a time that parses has no honest split point
+  // and is spent; a row with no register time never reaches this split —
+  // the kernel holds it before polling.
   private baselineSplit(
     cursor: WatchCursor,
     record: ParsedRecord,

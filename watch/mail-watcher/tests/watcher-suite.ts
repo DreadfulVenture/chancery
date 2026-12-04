@@ -208,6 +208,9 @@ type ForgejoState = {
   // outage gate holds — the per-read failure the batch arm's isolation
   // rides.
   fail: Set<string>;
+  // Routes that answer 404 on their own name (a path fragment) — the
+  // absent-record refusal the wait arm's 404 text rides.
+  notFound: Set<string>;
   // A route's answer waits on its gate (matched by a path fragment).
   gates: Map<string, Promise<void>>;
   held: string[];
@@ -229,6 +232,7 @@ export function forgejoState(): ForgejoState {
     auth: [],
     outage: false,
     fail: new Set(),
+    notFound: new Set(),
     gates: new Map(),
     held: [],
     echo: "",
@@ -260,6 +264,10 @@ export async function startForgejo(state: ForgejoState) {
     });
     if ([...state.fail].some((fragment) => path.includes(fragment))) {
       reject(500, "Forgejo read refused");
+      return;
+    }
+    if ([...state.notFound].some((fragment) => path.includes(fragment))) {
+      reject(404, "the pull request is not there");
       return;
     }
     const gateKey = state.gates.size

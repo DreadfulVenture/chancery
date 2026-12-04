@@ -71,7 +71,9 @@ const ZWaitInput = z.strictObject({
       z.strictObject({
         repo: z
           .string()
-          .describe("The repository as owner/name, e.g. acme/widgets."),
+          .describe(
+            "The repository as owner/name on the forge host this watcher serves, e.g. acme/widgets — the batched wait reads that host only, so a GitHub pull request is not servable here (register a github-pr watch instead).",
+          ),
         pr: z
           .union([z.string(), z.number()])
           .describe("The pull request's index."),
@@ -108,7 +110,7 @@ export const createTools = ({ route }) => ({
 
 const registerToolOf = (route) => ({
   name: "watcher_register",
-  description: `Watch a Forgejo run, PR, branch, or a PR's reviews and report into this session as chat mail. Watches ride this session's metadata, survive plugin reloads and host restarts, and live until watcher_forget — no expiry. A pr watch ends itself at the pull request's close: one terminal mail (merged, or closed unmerged) and the watch dissolves, no forget needed. A pr-reviews watch delivers one wake per new review on the pull request — every reviewer's, this session's own included; the reviews the PR already carries at register are the spent backlog, and an unsubmitted draft never wakes. A slack-channel watch delivers one wake per new message on the Slack channel — the message's content, sender, and timestamp in the wake; bot messages included, the subscriber filters, and the channel's history at register is the spent backlog. A pagerduty watch follows one PagerDuty service: one wake per triggered incident — an incident already triggered at register wakes with the first pass, whatever its age, and later passes never re-wake an incident id; the register confirms the service exists at the configured api. A github-pr or github-issue watch follows one GitHub pull request or issue: one wake per new review, comment, or state change — the reviews and comments it already carries at register are the spent backlog — and a github-pr watch ends itself at the PR's close with one terminal mail (merged, or closed unmerged). A github-notifications watch reads the GitHub token user's own notifications feed and wakes once per review request aimed at that user — a first request or a re-request; a mention or any other reason never wakes, the feed's review requests at register are the spent backlog, the read includes read threads so a request the user reads in their own GitHub ui still wakes, and the watcher never marks a thread read — the user's unread state stays theirs. A github-pr or github-branch watch also wakes once when its head commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that apps other than Actions post (such as a review bot), and the combined commit status: success when nothing failed, failure when any workflow run, check run, or status did; a new head pushed arms a fresh verdict. The verdict waits while any of those checks is unfinished, and the GitHub token has to be able to read check runs (a fine-grained personal access token cannot), or no verdict arrives. The verdict also waits while a GitHub Actions workflow on the head is still queued or awaiting a maintainer's approval (a fork's pull request), even when every other check has finished. The verdict reads the watched repo's view of the head commit only: Actions runs for a fork's pull request count, but commit statuses that external CI posts to the fork's repo do not, and neither does anything posted to the pull request's test merge commit instead of its head. Re-registering the same pr or branch returns the existing claimed watch instead of a second owner; github-pr, github-branch, and github-notifications watches claim the same way, a github-issue or pagerduty watch does not.`,
+  description: `Watch a Forgejo run, PR, branch, or a PR's reviews and report into this session as chat mail. Watches ride this session's metadata, survive plugin reloads and host restarts, and live until watcher_forget — no expiry. A pr watch ends itself at the pull request's close: one terminal mail (merged, or closed unmerged) and the watch dissolves, no forget needed. A pr-reviews watch delivers one wake per new review on the pull request — every reviewer's, this session's own included; the reviews the PR already carries at register are the spent backlog, and an unsubmitted draft never wakes. A slack-channel watch delivers one wake per new message on the Slack channel — the message's content, sender, and timestamp in the wake; bot messages included, the subscriber filters, and the channel's history at register is the spent backlog. A pagerduty watch follows one PagerDuty service: one wake per triggered incident — an incident already triggered at register wakes with the first pass, whatever its age, and later passes never re-wake an incident id; the register confirms the service exists at the configured api. A github-pr or github-issue watch follows one GitHub pull request or issue: one wake per new review, comment, or state change — the reviews and comments it already carries at register are the spent backlog — and a github-pr watch ends itself at the PR's close with one terminal mail (merged, or closed unmerged). The register reads the record once and refuses named when it answers 404: the pull request or issue is absent for this credential — it does not exist, or the token cannot see it (GitHub answers 404 for an unauthorized private repo; an org with SAML SSO enforcement needs the token's SSO authorization for the org) — and no watch is registered. A github-notifications watch reads the GitHub token user's own notifications feed and wakes once per review request aimed at that user — a first request or a re-request; a mention or any other reason never wakes, the feed's review requests at register are the spent backlog, the read includes read threads so a request the user reads in their own GitHub ui still wakes, and the watcher never marks a thread read — the user's unread state stays theirs. A github-pr or github-branch watch also wakes once when its head commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that apps other than Actions post (such as a review bot), and the combined commit status: success when nothing failed, failure when any workflow run, check run, or status did; a new head pushed arms a fresh verdict. The verdict waits while any of those checks is unfinished, and the GitHub token has to be able to read check runs (a fine-grained personal access token cannot), or no verdict arrives. The verdict also waits while a GitHub Actions workflow on the head is still queued or awaiting a maintainer's approval (a fork's pull request), even when every other check has finished. The verdict reads the watched repo's view of the head commit only: Actions runs for a fork's pull request count, but commit statuses that external CI posts to the fork's repo do not, and neither does anything posted to the pull request's test merge commit instead of its head. Re-registering the same pr or branch returns the existing claimed watch instead of a second owner; github-pr, github-branch, and github-notifications watches claim the same way, a github-issue or pagerduty watch does not.`,
   input: registerSchema,
   execute: async (raw, context) => {
     const input = raw || {};
@@ -151,7 +153,7 @@ const registerToolOf = (route) => ({
 const listToolOf = (route) => ({
   name: "watcher_list",
   description:
-    "List this session's Forgejo watches, with their delivered verdicts.",
+    'List this session\'s Forgejo watches, with their delivered verdicts. A watch stamped baseline-pending carries baseline: "pending" — with baselineAt null when it has no register time, which means it is held: it neither spends nor wakes until it is forgotten and registered again.',
   input: listSchema,
   execute: async (_raw, context) => {
     const caller = context?.sessionID;
@@ -169,6 +171,13 @@ const listToolOf = (route) => ({
           ref: row?.ref,
           note: row?.note ?? null,
           delivered: Object.keys(row?.delivered ?? {}),
+          ...(row?.baseline === "pending"
+            ? {
+                baseline: "pending",
+                baselineAt:
+                  typeof row?.baselineAt === "number" ? row.baselineAt : null,
+              }
+            : {}),
         })),
       }),
     };

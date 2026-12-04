@@ -111,9 +111,12 @@ const reviewsPage = async (
 // The baseline-pending pass's split: a review submitted after the
 // register time arrived after the watch and wakes; the rest is the
 // backlog, spent and waking nobody. A review without a submit time that
-// parses, or a row with no register time, has no honest split point and
-// is spent. The submit time is Forgejo's clock and the register time the
-// host's, so a review within the clock skew can land on either side.
+// parses has no honest split point and is spent. A row with no register
+// time never reaches this split: the kernel holds such a row before
+// polling — no honest split point means it neither spends nor wakes,
+// until the watch is re-registered. The submit time is Forgejo's clock
+// and the register time the host's, so a review within the clock skew
+// can land on either side.
 const baselineReviews = (
   reviews: Array<NonNullable<ReturnType<typeof parseReviews>>[number]>,
   baselineAt: number | null,

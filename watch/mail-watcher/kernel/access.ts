@@ -5,6 +5,7 @@
 // claim groups, the owner checks, the baseline spend, the stamp write —
 // the route stays transport only, and these are the rules it calls.
 import {
+  RegisterRefusalError,
   type AdoptedWatch,
   type KernelState,
   type RegisterOutcome,
@@ -54,7 +55,11 @@ const baselineOf = async (
       const spent = await source.baseline(seed);
       if (spent === null) pending = true;
       else spentMap = spent;
-    } catch {
+    } catch (error) {
+      // A terminal answer at register — the watched thing is absent for
+      // this credential — refuses the register named; only a read that
+      // could not RUN stamps the pending row.
+      if (error instanceof RegisterRefusalError) throw error;
       pending = true;
     }
   }

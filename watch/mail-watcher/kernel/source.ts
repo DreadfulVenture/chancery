@@ -32,6 +32,7 @@ import type {
   WatchEvent,
   WatchRowSeed,
 } from "./kernel.ts";
+import { RegisterRefusalError } from "./kernel.ts";
 // The kernel's contract, aliased: the kernel keeps typing against its own
 // interface; this class implements it.
 import type { WatchSource as WatchSourceContract } from "./kernel.ts";
@@ -139,6 +140,10 @@ export abstract class WatchSource implements WatchSourceContract {
     try {
       return await this.readBaseline(seed);
     } catch (error) {
+      // A refusal (the watched thing absent for this credential) is not
+      // an unread page: it rides to the register path, which refuses
+      // named instead of stamping a row that can never read.
+      if (error instanceof RegisterRefusalError) throw error;
       this.noteBaselineUnread(seed, error);
       return null;
     }

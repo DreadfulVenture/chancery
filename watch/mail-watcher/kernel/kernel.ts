@@ -16,6 +16,9 @@
 //   and the register time on the stamp — the first successful pass
 //   spends the events its source marks baseline and wakes nobody for
 //   them; the rest of that page delivers once the spend commits. A
+//   pending row with no register time is held instead — with no split
+//   point it neither spends nor wakes, said once, until the watch is
+//   re-registered. A
 //   watch whose first event is terminal must DELIVER on that first pass
 //   (a watch created after a fast pipeline reports the finished result),
 //   so "first pass" alone can never mean "spend silently".
@@ -54,6 +57,7 @@ const CLEANUP_POLL_WAIT_MS = 2_000;
 // keeps its kernel/kernel.ts import path.
 import {
   isRecord,
+  RegisterRefusalError,
   type AdoptedWatch,
   type Debug,
   type DeliverCheckpoint,
@@ -71,6 +75,7 @@ import {
 } from "./contract.ts";
 export {
   isRecord,
+  RegisterRefusalError,
   type AdoptedWatch,
   type Debug,
   type DeliverCheckpoint,
@@ -211,7 +216,10 @@ function sourceKindMap(sources: WatchSource[]): Map<string, WatchSource> {
 // to the first poll pass; the marker and the register time ride the
 // stamp so a reload does not turn the backlog into a wake, nor a
 // post-register message into backlog. A pending row without a time gets
-// none guessed for it.
+// none guessed for it — the poll pass holds such a row (the
+// hold's own line below), because with no register time there is no
+// honest split point and spending the page would eat real post-register
+// events.
 const pendingOf = (
   row: StampRow,
 ): Pick<AdoptedWatch, "baseline" | "baselineAt"> => {
@@ -298,6 +306,24 @@ function startReloadAdoption(state: KernelState): void {
     }
   })();
 }
+
+// The baseline-pending row whose register time is missing: a row stamped
+// by a build before the time rode the stamp. Without the time there is
+// no honest split point — spending the page would eat real post-register
+// events (the silent spend a wake pipeline must not do: this exact
+// mechanism ate a pair of review wakes in the field, 2026-12-03), and
+// waking the page would flood the backlog the baseline exists to spend.
+// The row holds: it neither spends nor wakes, said once per watch, until
+// the watch is forgotten and registered again.
+const holdBaselineless = (state: KernelState, watch: AdoptedWatch): void => {
+  if (!state.baselineHolds.has(watch.id)) {
+    state.baselineHolds.add(watch.id);
+    console.error(
+      `[forgejo-watcher] watch ${watch.id} (${watch.kind} ${watch.repo}#${watch.ref}) is baseline-pending with no register time, so its backlog cannot be split from what arrived after the register: it neither spends nor wakes. Forget the watch and register it again to restore wakes.`,
+    );
+  }
+  state.debug("watch.baseline.held", { id: watch.id });
+};
 
 const opsOf = (
   state: KernelState,
@@ -664,6 +690,13 @@ const pollWatch = async (
         ? watch.baselineAt
         : null,
   };
+  // No register time, no honest split point: the row holds, said once
+  // (holdBaselineless), and neither spends nor wakes — it never even
+  // polls, since no read can act on a page it cannot split.
+  if (cursor.baselinePending && cursor.baselineAt === null) {
+    holdBaselineless(state, watch);
+    return;
+  }
   const events = await source.poll(watch, cursor, { memo });
   if (events === null) return;
   if (cursor.baselinePending) {
@@ -820,6 +853,7 @@ export function createWatcherKernel(options: KernelOptions): WatcherKernel {
     legs,
     registry: new Map(),
     failedWrites: new Set(),
+    baselineHolds: new Set(),
     sourceOfKind: sourceKindMap(sources),
     polling: false,
     stopped: false,

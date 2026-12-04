@@ -10,6 +10,12 @@ export type Debug = (op: string, attrs?: Record<string, unknown>) => void;
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
+// A register-time refusal: the source's baseline read answered a
+// terminal "not servable" — a 404, the watched thing absent for the
+// credential — not a transient failure. The register refuses named
+// instead of stamping a baseline-pending row that can never read.
+export class RegisterRefusalError extends Error {}
+
 // The host surface the kernel touches directly: the session reads and
 // writes the stamps ride, the synthetic mail leg, and the event bus the
 // adoption walk subscribes to.
@@ -58,7 +64,10 @@ export type WatchEvent = {
 // flag, not a first-pass inference — see the header comment.
 // `baselineAt` is the register time (epoch ms) a pending row carries, so
 // a source can tell the backlog from what arrived after the register;
-// null on a row that is not pending or that carries no time.
+// null on a row that is not pending or that carries no time. A pending
+// row with no time is never polled: the kernel holds it — there is no
+// honest split point, and spending its page would eat real post-register
+// events (the kernel's hold).
 export type WatchCursor = {
   delivered: Record<string, boolean>;
   baselinePending: boolean;
@@ -160,6 +169,11 @@ export type KernelState = {
   // write may still have been applied, so a marker found next pass is
   // this instance's, and its mail is still owed.
   failedWrites: Set<string>;
+  // The watch ids already complained about for holding: a baseline-
+  // pending row with no register time neither spends nor wakes, and its
+  // named line — the remedy is re-registering — is said once per watch,
+  // not once per pass.
+  baselineHolds: Set<string>;
   polling: boolean;
   stopped: boolean;
   pass: Promise<unknown>;
@@ -217,7 +231,9 @@ export interface WatchSource {
    * answers a successful read. On a baseline-pending row the kernel
    * spends the array's baseline events, empty or not, and clears the
    * flag; once that spend commits, any event not marked baseline is
-   * delivered the normal way. Never writes stamps, never delivers.
+   * delivered the normal way. A pending row with no register time never
+   * reaches the source — the kernel holds it (see WatchCursor). Never
+   * writes stamps, never delivers.
    */
   poll(
     watch: AdoptedWatch,

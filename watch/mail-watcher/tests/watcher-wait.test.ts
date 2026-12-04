@@ -548,6 +548,53 @@ test("a Forgejo outage at the arm refuses the entry named and arms nothing; its 
   }
 });
 
+test("a 404 on the reviews read names the forge host and the github-pr pointer", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    // The repo is not on the forge host: the reviews read answers 404,
+    // the way the reported lane hit when a GitHub pull request was
+    // given to the batched wait.
+    state.notFound.add("pulls/99/reviews");
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        const reply = JSON.parse(
+          (
+            await tool(fixture, "watcher_wait_reviews").execute(
+              { prs: [{ repo: "acme/widgets", pr: "99" }] },
+              { sessionID: "ses-1" },
+            )
+          ).content,
+        );
+        assert.equal(reply.prs[0].ok, false);
+        assert.match(
+          reply.prs[0].error,
+          /the reviews read for acme\/widgets#99 failed: GET .* → HTTP 404/,
+        );
+        assert.match(
+          reply.prs[0].error,
+          /absent on the forge host this watcher serves/,
+        );
+        assert.match(reply.prs[0].error, /register a github-pr watch instead/);
+        assert.equal(
+          stampedWatches(fixture, "ses-1").length,
+          0,
+          "an unread arm creates no row of any shape",
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
 test("a pull request closed while its row waits mails the lifecycle word and dissolves; a same-pass verdict outranks the close", async () => {
   const state = forgejoState();
   const forgejo = await startForgejo(state);

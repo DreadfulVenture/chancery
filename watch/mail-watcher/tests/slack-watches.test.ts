@@ -271,7 +271,7 @@ test("a message posted while the register's baseline read was failing wakes once
     await forgejo.close();
   }
 });
-test("a pending row stamped without a register time spends its first page whole", async () => {
+test("a pending row stamped without a register time holds: nothing spends, nothing wakes, the remedy is said once", async () => {
   const state = slackState();
   state.messages = [
     { ts: tsAt(1), text: "older backlog" },
@@ -279,6 +279,11 @@ test("a pending row stamped without a register time spends its first page whole"
   ];
   const slack = await startSlack(state);
   const forgejo = await startForgejoFake();
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
   try {
     const fixture = fakeContext([
       {
@@ -307,18 +312,33 @@ test("a pending row stamped without a register time spends its first page whole"
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
-        await waitFor(() => slackRow(fixture, "ses-1")?.baseline === undefined);
-        await settle(40);
-        assert.equal(fixture.mails.length, 0, "the whole page is backlog");
-        assert.deepEqual(slackRow(fixture, "ses-1")!.delivered, {
-          [tsAt(1)]: true,
-          [tsAt(3600 + 30)]: true,
-        });
+        await waitFor(() =>
+          logged.some(
+            (line) =>
+              line.includes("w-legacy1") &&
+              line.includes("neither spends nor wakes"),
+          ),
+        );
+        await settle(60);
+        const row = slackRow(fixture, "ses-1")!;
+        assert.equal(row.baseline, "pending", "the hold keeps the flag");
+        assert.deepEqual(row.delivered, {}, "the hold spends nothing");
+        assert.equal(fixture.mails.length, 0, "the hold wakes nobody");
+        assert.equal(
+          logged.filter(
+            (line) =>
+              line.includes("w-legacy1") &&
+              line.includes("neither spends nor wakes"),
+          ).length,
+          1,
+          "the remedy is said once, not once per pass",
+        );
       } finally {
         await cleanup?.();
       }
     });
   } finally {
+    console.error = original;
     await slack.close();
     await forgejo.close();
   }
