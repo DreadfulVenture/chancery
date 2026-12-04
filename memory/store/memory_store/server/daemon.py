@@ -461,12 +461,27 @@ def _write_cursor_tool_hooks(cursor_hooks_path: str, hook_command: str, matchers
 # client could put in the payload would be a claim rather than a fact. The
 # daemon reads it off the MCP connection and injects it here, and it is
 # absent from the schemas below so no client can offer one.
-TOOLS_WITH_APP = frozenset({"memory_remember"})
+TOOLS_WITH_APP = frozenset(
+    {
+        "memory_remember",
+        "entity_save",
+        "entity_merge",
+        "entity_observe",
+        "entity_forget",
+    }
+)
 
 # The write surface for lineage-gated access (PRD
 # 20261114-lineage-gated-writes): every tool that changes stored state or
 # steers future behavior. Reading is open; these gate on the calling
-# conversation's lineage.
+# conversation's lineage. entity_observe stays out on purpose: it is the
+# entity directory's observation write (PRD 20261023), and an observation
+# is dated, stamped with the session that wrote it, and never folds into
+# a project's knowledge base — the same observational value the
+# memory_remember grant keeps for an unanchored caller. The directory's
+# structural writes (save, merge, forget) gate like every steering tool:
+# which entries exist and what an alias resolves to decide attribution
+# for every later lookup.
 WRITE_TOOLS = frozenset(
     {
         "memory_remember",
@@ -483,8 +498,20 @@ WRITE_TOOLS = frozenset(
         "tool_rule_remove",
         "tool_rule_promote",
         "tool_rule_copy",
+        "entity_save",
+        "entity_merge",
+        "entity_forget",
     }
 )
+
+# The entity directory's writes (PRD 20261023). The three structural
+# ones sit in WRITE_TOOLS above; entity_observe rides the observation
+# grant. All four take the daemon-decided initiator, so the session
+# their rows record registers with the class the gate resolved — a
+# human conversation whose first store touch is an entity write must
+# not register with an empty initiator, which resolves agent and
+# demotes the conversation for good.
+ENTITY_WRITE_TOOLS = frozenset({"entity_save", "entity_merge", "entity_observe", "entity_forget"})
 
 # memory_remember labels an unanchored caller may use: checkable claims
 # about the world. The steering labels (rule, preference, convention,
@@ -756,11 +783,23 @@ class MCPEndpoint:
 # Tools whose handlers receive the calling session link: the authoring
 # verbs (the plugin layer injects conversation_id, overwriting whatever
 # the model put in the arguments — a value the model supplies is a forged
-# pointer, not provenance; PRD 20261114-lineage-gated-writes) and
+# pointer, not provenance; PRD 20261114-lineage-gated-writes),
 # knowledge_read, which needs it to hand a conversation back its deferred
-# session-start facts. Every other tool strips it.
+# session-start facts, and the entity directory's writes, whose rows
+# record the session that wrote them as the session resolution triple.
+# Every other tool strips it.
 SESSION_KEEPERS = frozenset(
-    {"memory_remember", "knowledge_read", "tool_rule_add", "tool_rule_promote", "tool_rule_copy"}
+    {
+        "memory_remember",
+        "knowledge_read",
+        "tool_rule_add",
+        "tool_rule_promote",
+        "tool_rule_copy",
+        "entity_save",
+        "entity_merge",
+        "entity_observe",
+        "entity_forget",
+    }
 )
 
 
@@ -1316,6 +1355,17 @@ class DaemonState:
             raise ToolError(
                 UNREGISTERED_CONVERSATION_MESSAGE if cls == "absent" else UNANCHORED_WRITE_MESSAGE
             )
+        elif name in ENTITY_WRITE_TOOLS:
+            # The stamp the memory write gets, for the session the
+            # entity row records. Only entity_observe reaches the
+            # unanchored branch here — its three siblings were refused
+            # above — and its session resolves agent. A driven
+            # conversation takes no stamp: its row is already
+            # registered with the initiator the connection declared.
+            if cls == "human":
+                arguments["initiator"] = "human"
+            elif cls in ("unanchored", "absent"):
+                arguments["initiator"] = "agent"
         return cls
 
     def call_tool(
@@ -1356,7 +1406,7 @@ class DaemonState:
                 arguments["app"] = app
             if name not in SESSION_KEEPERS:
                 arguments.pop("conversation_id", None)
-            if name != "memory_remember":
+            if not (name == "memory_remember" or name in ENTITY_WRITE_TOOLS):
                 arguments.pop("initiator", None)
             try:
                 parsed = command.model.model_validate(arguments)

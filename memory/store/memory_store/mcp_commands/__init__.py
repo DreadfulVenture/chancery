@@ -9,6 +9,7 @@ commands(...). This file is barrel exports only.
 from memory_store.mcp_commands import (
     compliance,
     dedup,
+    entity,
     kb,
     memory,
     persona,
@@ -31,6 +32,7 @@ ALL_COMMANDS = (
     *persona.COMMANDS,
     *rules.COMMANDS,
     *compliance.COMMANDS,
+    *entity.COMMANDS,
 )
 
 __all__ = [
@@ -41,6 +43,7 @@ __all__ = [
     "ToolError",
     "compliance",
     "dedup",
+    "entity",
     "kb",
     "memory",
     "persona",

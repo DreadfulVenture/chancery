@@ -311,14 +311,21 @@ export const TOOLS_WITH_CWD = new Set([
   "memory_tool_rule_lookup",
   "memory_tool_rule_copy",
   "memory_rule_codify",
+  "memory_entity_save",
+  "memory_entity_merge",
+  "memory_entity_observe",
+  "memory_entity_forget",
 ]);
 
 // The tools whose session link the plugin injects, overwriting whatever
 // landed in input: every lineage-gated write (the daemon's gate resolves
-// the conversation), knowledge_read (the deferred-facts pointer), and the
-// reads whose provenance pointers the gate redacts for unanchored callers
-// — those need the conversation to decide whether pointers may be shown
-// (PRD 20261114-lineage-gated-writes). Same decoration rule as above.
+// the conversation), the entity directory's writes (their rows record
+// the writing session; entity_observe rides the observation grant
+// outside WRITE_TOOLS and records its session all the same),
+// knowledge_read (the deferred-facts pointer), and the reads whose
+// provenance pointers the gate redacts for unanchored callers — those
+// need the conversation to decide whether pointers may be shown (PRD
+// 20261114-lineage-gated-writes). Same decoration rule as above.
 export const TOOLS_WITH_SESSION = new Set(
   [
     "memory_remember",
@@ -339,6 +346,10 @@ export const TOOLS_WITH_SESSION = new Set(
     "memory_recall",
     "memory_list",
     "memory_find_conversations",
+    "entity_save",
+    "entity_merge",
+    "entity_observe",
+    "entity_forget",
   ].map((tool) => `${MCP_SERVER_PREFIX}${tool}`),
 );
 

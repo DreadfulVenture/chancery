@@ -245,6 +245,9 @@ class LineageGateTests(unittest.TestCase):
             ("rule_forget", {"rule_id": 1}),
             ("rule_feedback", {"rule_id": 1, "signal": "confirm"}),
             ("tool_rule_remove", {"rule_id": "tr_x"}),
+            ("entity_save", {"kind": "human", "display_name": "Jane Doe"}),
+            ("entity_merge", {"id": "e1", "into": "e2"}),
+            ("entity_forget", {"id": "e1"}),
         ):
             with self.subTest(tool=name):
                 with self.assertRaises(ToolError) as caught:
@@ -252,6 +255,113 @@ class LineageGateTests(unittest.TestCase):
                         name, {**arguments, "conversation_id": "bot"}, connection_initiator="agent"
                     )
                 self.assertIn("human-started", str(caught.exception))
+
+    def test_unanchored_entity_observations_are_granted(self):
+        """entity_observe rides the observation grant (PRD 20261023 with
+        20261114): a webhook bot files what it learned about a person,
+        and the row records the session that wrote it."""
+        self.fixture.session("hum", initiator="human")
+        jane = self.fixture.call(
+            "entity_save",
+            {"kind": "human", "display_name": "Jane Doe", "conversation_id": "hum"},
+            connection_initiator="human",
+        )
+        self.fixture.session("bot", initiator="agent")
+        result = self.fixture.call(
+            "entity_observe",
+            {
+                "entity": jane["id"],
+                "content": "Prefers a heads-up over a defect framing.",
+                "conversation_id": "bot",
+            },
+            connection_initiator="agent",
+        )
+        self.assertEqual(result["status"], "ok")
+        row = self.store.conn.execute(
+            "SELECT s.initiator FROM entity_observations o JOIN session s ON s.id = o.session_id "
+            "WHERE o.id = ?",
+            (result["id"],),
+        ).fetchone()
+        # The observation's session is the bot's conversation, whose
+        # registry row resolves agent — never legacy-human.
+        self.assertEqual(row["initiator"], "agent")
+
+    def test_replaces_needs_a_human_in_the_line(self):
+        """A plain observe rides the grant; a replaces is also a
+        removal — the same removal entity_forget is gated for — so an
+        unanchored caller is refused and an anchored one passes."""
+        self.fixture.session("hum", initiator="human")
+        jane = self.fixture.call(
+            "entity_save",
+            {"kind": "human", "display_name": "Jane Doe", "conversation_id": "hum"},
+            connection_initiator="human",
+        )
+        note = self.fixture.call(
+            "entity_observe",
+            {
+                "entity": jane["id"],
+                "content": "Prefers a heads-up over a defect framing.",
+                "conversation_id": "hum",
+            },
+            connection_initiator="human",
+        )
+        self.fixture.session("bot", initiator="agent")
+        with self.assertRaises(ToolError) as caught:
+            self.fixture.call(
+                "entity_observe",
+                {
+                    "entity": jane["id"],
+                    "replaces": note["id"],
+                    "content": "the correction",
+                    "conversation_id": "bot",
+                },
+                connection_initiator="agent",
+            )
+        self.assertIn("human-started", str(caught.exception))
+        # The same correction from the human session lands, and the
+        # plain observe from the bot keeps its grant.
+        result = self.fixture.call(
+            "entity_observe",
+            {
+                "entity": jane["id"],
+                "replaces": note["id"],
+                "content": "the corrected note",
+                "conversation_id": "hum",
+            },
+            connection_initiator="human",
+        )
+        self.assertEqual(result["replaced"], note["id"])
+        granted = self.fixture.call(
+            "entity_observe",
+            {"entity": jane["id"], "content": "the bot's observation", "conversation_id": "bot"},
+            connection_initiator="agent",
+        )
+        self.assertEqual(granted["status"], "ok")
+
+    def test_an_entity_write_registers_the_declared_initiator(self):
+        """The memory path's rule carried over: a write can outrun the
+        registration, and the session row it creates takes the gate's
+        initiator — a human conversation whose first store touch is an
+        entity write keeps its human class instead of registering with
+        an empty initiator, which resolves agent."""
+        result = self.fixture.call(
+            "entity_save",
+            {"kind": "human", "display_name": "Jane Doe", "conversation_id": "fresh"},
+            connection_initiator="human",
+        )
+        self.assertEqual(result["status"], "ok")
+        row = self.store.conn.execute(
+            "SELECT initiator FROM session WHERE machine = ? AND tool = ? "
+            "AND client_conversation_id = ?",
+            ("test-machine", "test", "fresh"),
+        ).fetchone()
+        self.assertEqual(row["initiator"], "human")
+        self.assertEqual(self.store.conversation_class("test-machine", "test", "fresh"), "human")
+
+    def test_an_unregistered_conversation_refuses_entity_structure(self):
+        with self.assertRaises(ToolError) as caught:
+            self.fixture.call("entity_save", {"kind": "human", "display_name": "Jane Doe"})
+        self.assertIn("not registered", str(caught.exception))
 
     def test_an_unregistered_conversation_refuses_everything_but_the_grant(self):
         with self.assertRaises(ToolError) as caught:

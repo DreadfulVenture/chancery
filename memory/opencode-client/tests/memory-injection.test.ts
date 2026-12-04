@@ -72,6 +72,10 @@ test("the other lineage-gated writes carry the session link", async () => {
         "memory_knowledge_read",
         "memory_memory_list",
         "memory_memory_find_conversations",
+        "memory_entity_save",
+        "memory_entity_merge",
+        "memory_entity_observe",
+        "memory_entity_forget",
       ]) {
         const call = await fire(toolHooks, "execute.before", {
           tool,
@@ -92,7 +96,11 @@ test("injects cwd into recall and codify calls", async () => {
   await withDaemon(
     () => SILENT,
     async ({ fire, toolHooks }) => {
-      for (const tool of ["memory_memory_recall", "memory_rule_codify"]) {
+      for (const tool of [
+        "memory_memory_recall",
+        "memory_rule_codify",
+        "memory_entity_save",
+      ]) {
         const call = await fire(toolHooks, "execute.before", {
           tool,
           sessionID: "s1",
