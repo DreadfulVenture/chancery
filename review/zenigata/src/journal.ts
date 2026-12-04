@@ -159,11 +159,16 @@ export interface ReviewRecord {
   humanizer?: { assessment?: string; changed: boolean };
   outcome: ReviewOutcome;
   failure?: { stage: string; message: string };
-  /** The review body exactly as posted (posted outcome only). */
+  /**
+   * The review body exactly as it landed on the forge, from the
+   * bookkeeping lookup: set on a posted run, and on a failed run whose
+   * record keeps the shape as evidence (the degenerate-review refusal,
+   * or a post the session reported failed).
+   */
   body?: string;
-  /** The comments exactly as posted (posted outcome only). */
+  /** The landed inline comments; set whenever `body` is. */
   comments?: InlineComment[];
-  /** The forge's ids for the posted review and its inline comments. */
+  /** The forge's ids for the landed review and its inline comments; set whenever `body` is. */
   posted?: PostedReview;
   /** True when the posted outcome came from the reconciliation, not this run's post. */
   reconciled?: boolean;

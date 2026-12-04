@@ -216,6 +216,8 @@ interface RunState {
   body?: string;
   comments?: InlineComment[];
   posted?: PostedReview;
+  /** Set when the bookkeeping guard refused a contentless landed review. */
+  degenerate?: boolean;
 }
 
 // The pipeline's trigger lives on the contract: runReview takes a forge
@@ -424,6 +426,40 @@ async function reviewSession(
   return sessions.readOutput(state.sessionId!, { signal: controller.signal });
 }
 
+// A contentless official review is a broken run, not a thin record: an
+// empty body and no inline comment leave the author nothing to address,
+// and a REQUEST_CHANGES one stands on the pull request as a
+// merge-blocking verdict. The message names the landed shape so the
+// journal record, the status row, and the server log all carry the why;
+// the post itself stays on the forge, and the re-request's review
+// supersedes it.
+function degenerateReviewFailure(state: RunState): string | undefined {
+  if (state.inlineComments !== 0) return undefined;
+  if ((state.body ?? "").trim() !== "") return undefined;
+  return `the landed review is degenerate: verdict ${state.verdict ?? "unknown"} with an empty body and no inline comments`;
+}
+
+// The landed-content read both status paths run: the lookup, then the
+// degenerate check against a review it actually found. The found gate is
+// the tolerance — a thin record is the status line's word standing, not
+// a contentless post to refuse. The caller decides what a refusal means:
+// the posted path throws it, the failed path keeps the flag beside the
+// session's own report.
+async function lookupAndCheckDegenerate(
+  lookupPostedReview: () => Promise<boolean>,
+  state: RunState,
+): Promise<{ found: boolean; degenerate?: string }> {
+  const found = await lookupPostedReview();
+  if (!found) {
+    return { found: false };
+  }
+  const degenerate = degenerateReviewFailure(state);
+  if (degenerate !== undefined) {
+    state.degenerate = true;
+  }
+  return { found: true, degenerate };
+}
+
 // The bookkeeping stage: the status line is the run's outcome; the
 // adapter lookup fills the record with what actually landed, so the
 // runs table and the reply index keep their shape.
@@ -445,7 +481,13 @@ async function bookkeep(
     );
   }
   if (status === "posted") {
-    const found = await lookupPostedReview();
+    const { found, degenerate } = await lookupAndCheckDegenerate(
+      lookupPostedReview,
+      state,
+    );
+    if (degenerate !== undefined) {
+      throw new Error(degenerate);
+    }
     state.outcome = "posted";
     if (!found) {
       logger.info(
@@ -454,6 +496,10 @@ async function bookkeep(
     }
     return;
   }
+  // The failed-status path runs the same read: the flag and the landed
+  // shape ride when a degenerate review landed, and a failed lookup sets
+  // no flag. The session's own report is what settles the run.
+  await lookupAndCheckDegenerate(lookupPostedReview, state);
   throw new Error("the session reported the review failed");
 }
 
@@ -619,6 +665,11 @@ async function settleLedger(
       repo: record.repo,
       status: state.outcome,
     });
+    if (state.degenerate) {
+      metrics.inc("zenigata_degenerate_reviews_total", {
+        repo: record.repo,
+      });
+    }
   } catch (error) {
     logger.error(
       `counting the review failed: ${

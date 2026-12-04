@@ -483,6 +483,200 @@ describe("review flow", () => {
     expect(metrics).toContain(
       `zenigata_reviews_total{repo="${REPO}",status="failed"} 1`,
     );
+    // The lookup's tolerance on the failed path: nothing landed, so no
+    // flag, no degenerate count, and the record stays thin.
+    expect(metrics).not.toContain(
+      `zenigata_degenerate_reviews_total{repo="${REPO}"}`,
+    );
+  });
+
+  it("counts a degenerate post the session itself reported failed", async () => {
+    const h = await harness({ script: [FAILED_REPLY] });
+    await h.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: h.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: "",
+      comments: [],
+    });
+
+    await postReviewEvent(h);
+
+    // The session's own report is what settles the run; the degenerate
+    // post it left behind rides the record as evidence and the counter.
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: {
+        stage: "bookkeeping",
+        message: "the session reported the review failed",
+      },
+      verdict: "REQUEST_CHANGES",
+      inlineComments: 0,
+      body: "",
+    });
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="failed"} 1`,
+    );
+    expect(metrics).toContain(
+      `zenigata_degenerate_reviews_total{repo="${REPO}"} 1`,
+    );
+    // The failed run posts no head-move notice at an unmoved head.
+    expect(h.forge.postedFailures).toHaveLength(0);
+  });
+
+  it("fails the run when the landed review carries no content", async () => {
+    const h = await harness({ script: happyScript() });
+    // The session "posted" through its forge tools and the forge held a
+    // contentless verdict: an empty body and no inline comment give the
+    // author nothing to address.
+    await h.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: h.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: "",
+      comments: [],
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: {
+        stage: "bookkeeping",
+        message: expect.stringContaining(
+          "the landed review is degenerate: verdict REQUEST_CHANGES",
+        ),
+      },
+    });
+    // The landed shape stays on the failed record as the refusal's evidence.
+    expect(records[0]).toMatchObject({
+      verdict: "REQUEST_CHANGES",
+      inlineComments: 0,
+      body: "",
+    });
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="failed"} 1`,
+    );
+    expect(metrics).toContain(
+      `zenigata_degenerate_reviews_total{repo="${REPO}"} 1`,
+    );
+    // The degenerate post stays on the forge — the bot removes nothing —
+    // and the failed run posts no head-move notice at an unmoved head.
+    expect(h.forge.postedReviews).toHaveLength(1);
+    expect(h.forge.postedFailures).toHaveLength(0);
+  });
+
+  it("counts a whitespace-only body as contentless", async () => {
+    const h = await harness({ script: happyScript() });
+    await h.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: h.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: "   \n",
+      comments: [],
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: { stage: "bookkeeping" },
+    });
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_degenerate_reviews_total{repo="${REPO}"} 1`,
+    );
+  });
+
+  it("fails the run on an empty APPROVE with no comments", async () => {
+    const h = await harness({ script: happyScript() });
+    await h.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: h.fixture.headSha,
+      verdict: "APPROVE",
+      body: "",
+      comments: [],
+    });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({
+      outcome: "failed",
+      failure: {
+        stage: "bookkeeping",
+        message: expect.stringContaining("verdict APPROVE"),
+      },
+    });
+  });
+
+  it("keeps the run posted when the landed review carries content in either channel", async () => {
+    // A body with no inline comments is a real review.
+    const withBody = await harness({ script: happyScript() });
+    await withBody.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: withBody.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: SEEDED_POSTED_BODY,
+      comments: [],
+    });
+    await postReviewEvent(withBody);
+    expect((await runRecords(withBody))[0]).toMatchObject({
+      outcome: "posted",
+    });
+
+    // Inline comments with an empty body are a real review too.
+    const withComments = await harness({ script: happyScript() });
+    await withComments.forge.postReview({
+      repo: REPO,
+      pr: PR,
+      expectedHeadSha: withComments.fixture.headSha,
+      verdict: "REQUEST_CHANGES",
+      body: "",
+      comments: [
+        {
+          path: "notes.md",
+          line: 3,
+          body: "Agent-generated:\n\nissue (blocking): 'added one' names nothing.",
+        },
+      ],
+    });
+    await postReviewEvent(withComments);
+    expect((await runRecords(withComments))[0]).toMatchObject({
+      outcome: "posted",
+    });
+  });
+
+  it("settles posted on a thin record when the lookup finds nothing", async () => {
+    // The status line's word stands when the adapter answers no landed
+    // review: the degenerate guard checks only content the lookup found.
+    const h = await harness({ script: happyScript() });
+
+    await postReviewEvent(h);
+
+    const records = await runRecords(h);
+    expect(records[0]).toMatchObject({ outcome: "posted" });
+    expect(records[0]).not.toHaveProperty("verdict");
+    expect(records[0]).not.toHaveProperty("body");
+    const metrics = await fetchMetrics(h);
+    expect(metrics).toContain(
+      `zenigata_reviews_total{repo="${REPO}",status="posted"} 1`,
+    );
+    // The counter's HELP/TYPE lines render even with no series; the
+    // series line is what a counted degenerate post adds.
+    expect(metrics).not.toContain(
+      `zenigata_degenerate_reviews_total{repo="${REPO}"}`,
+    );
   });
 
   it("9. stages the material the harness holds in the one prompt", async () => {

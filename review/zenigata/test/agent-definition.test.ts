@@ -83,3 +83,18 @@ describe("the reviewer definition's skill deferral", () => {
     expect(definition).not.toContain("Conventional Comment");
   });
 });
+
+/**
+ * The bookkeeping guard refuses a contentless landed review (settling the
+ * run failed); the definition's sentence is the same contract said where
+ * the posting happens, so the session declines the empty post itself.
+ */
+describe("the reviewer definition's posting contract", () => {
+  it("states that a contentless review is a failure, never a post", () => {
+    // The prose reflows with the markdown wrap, so the read is
+    // whitespace-normalized before the phrase match.
+    const prose = definition.replace(/\s+/g, " ");
+    expect(prose).toContain("Never post an official review without content");
+    expect(prose).toContain("empty body and no inline comments");
+  });
+});

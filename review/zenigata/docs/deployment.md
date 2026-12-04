@@ -329,14 +329,14 @@ deployment can run it over its own files before it ships them.
 
 ## Metrics
 
-`/metrics` renders Prometheus text. Four families, with these labels:
+`/metrics` renders Prometheus text. The families, with these labels:
 
-| Series                               | Labels           | Label values                                         |
-| ------------------------------------ | ---------------- | ---------------------------------------------------- |
-| `zenigata_reviews_total`             | `repo`, `status` | `status` is `posted`, `failed`, or `skipped`         |
-| `zenigata_replies_total`             | `repo`           | —                                                    |
-| `zenigata_memory_observations_total` | `source`         | `source` is `fact`, `insight`, `decision`, or `task` |
-| `zenigata_review_phase_seconds`      | `phase`          | `intake`, `git`, `review`, `bookkeeping`             |
+| Series                              | Labels           | Label values                                 |
+| ----------------------------------- | ---------------- | -------------------------------------------- |
+| `zenigata_reviews_total`            | `repo`, `status` | `status` is `posted`, `failed`, or `skipped` |
+| `zenigata_degenerate_reviews_total` | `repo`           | —                                            |
+| `zenigata_replies_total`            | `repo`           | —                                            |
+| `zenigata_review_phase_seconds`     | `phase`          | `intake`, `git`, `review`, `bookkeeping`     |
 
 `zenigata_review_phase_seconds` is a histogram with buckets 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800 (seconds).
 
@@ -349,17 +349,18 @@ repository skip, or a failed fetch all leave it absent), `requester`, `phases` (
 (`{stage, message}`, absent unless failed), and, on a posted run whose bookkeeping lookup found the landed review,
 `body`, `comments`, and `posted` (`{reviewCommentId, commentRefs}` — the forge's ids, exactly as returned). Since review
 665 the session posts the review itself, and the record's landed shape comes from the bookkeeping lookup; a lookup that
-finds nothing leaves those fields absent while `outcome` stays `posted`. Older rows carry `humanizer`, `reconciled`,
-`failedDrafts`, `droppedComments`, and `verdictReconciled` from the pipeline-assembled era; nothing re-reads a stored
-row's field. A reply record carries: `ts`, `type` (`"reply"`), `repo`, `pr`, `author`, `inReplyTo`, `outcome` (`posted`,
-`failed`, or `skipped`), `learning` (the observation source, when the reply stored one) and, on a posted reply,
-`postedCommentId` (the posted answer's forge id) and `body` (the answer exactly as posted). The process rebuilds its
-reply index from this file at boot: posted reviews, and posted replies through their `postedCommentId`, so a reply to
-the bot's own answer still resolves after a restart; a torn trailing line from an unclean shutdown is skipped. A reply
-record with `outcome` `skipped` marks a reply that never ran — a repository outside `allowedRepos`, or a reply that
-arrived past the reply queue's bound — with no session and no post behind it. The status db (see "The status surface")
-holds this history as rows: the same records write projection rows at these lifecycle points, and one boot-time walk
-syncs a projection that starts empty.
+finds nothing leaves those fields absent while `outcome` stays `posted`. A failed run whose bookkeeping lookup found a
+landed review — the degenerate guard's refusal (below), or a post the session itself reported failed — carries the
+landed shape too, as evidence. Older rows carry `humanizer`, `reconciled`, `failedDrafts`, `droppedComments`, and
+`verdictReconciled` from the pipeline-assembled era; nothing re-reads a stored row's field. A reply record carries:
+`ts`, `type` (`"reply"`), `repo`, `pr`, `author`, `inReplyTo`, `outcome` (`posted`, `failed`, or `skipped`), `learning`
+(the observation source, when the reply stored one) and, on a posted reply, `postedCommentId` (the posted answer's forge
+id) and `body` (the answer exactly as posted). The process rebuilds its reply index from this file at boot: posted
+reviews, and posted replies through their `postedCommentId`, so a reply to the bot's own answer still resolves after a
+restart; a torn trailing line from an unclean shutdown is skipped. A reply record with `outcome` `skipped` marks a reply
+that never ran — a repository outside `allowedRepos`, or a reply that arrived past the reply queue's bound — with no
+session and no post behind it. The status db (see "The status surface") holds this history as rows: the same records
+write projection rows at these lifecycle points, and one boot-time walk syncs a projection that starts empty.
 
 ## Model routing
 
@@ -453,6 +454,16 @@ sit under the review it denies. The notice fires only for failed runs that recor
 one (nothing ran, nothing was spent). It is free to deliver — no review run, no session — and the reads and the post are
 bounded at 30 seconds; a failure of any of them logs and leaves the run journal-only, exactly as before. A requested
 review ends in a review or in a message.
+
+## The degenerate-review guard
+
+A review whose body is empty and which carries no inline comment is a broken run, not a thin record: the author has
+nothing to address, and a REQUEST_CHANGES one stands on the pull request as a merge-blocking verdict. When the
+bookkeeping lookup finds such a review, the run settles failed with the bookkeeping stage naming the degenerate post —
+the journal record carries the landed shape as evidence, the status row shows the failure (the status page reads it),
+the server log names it, and `zenigata_degenerate_reviews_total` counts it. The bot neither retries the run nor removes
+its own degenerate post: a retry would post a second review and leave the first standing, and the recovery is a
+re-request, whose review supersedes the empty one.
 
 ## The adapter's expected-head duty
 

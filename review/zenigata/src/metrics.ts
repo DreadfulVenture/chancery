@@ -1,7 +1,8 @@
 /**
  * Hand-rolled Prometheus text exposition. No prom-client: the service has
- * four series and a fixed histogram, and the family definitions below are
- * the single source of truth for label order, buckets, and render order.
+ * a fixed set of series and a fixed histogram, and the family definitions
+ * below are the single source of truth for label order, buckets, and
+ * render order.
  */
 
 const HISTOGRAM_BUCKETS = [0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800];
@@ -27,6 +28,12 @@ const FAMILIES: Array<CounterDef | HistogramDef> = [
     name: "zenigata_reviews_total",
     help: "Reviews processed, by repository and outcome status.",
     labels: ["repo", "status"],
+  },
+  {
+    kind: "counter",
+    name: "zenigata_degenerate_reviews_total",
+    help: "Runs settled failed over a contentless landed review, by repository.",
+    labels: ["repo"],
   },
   {
     kind: "counter",
