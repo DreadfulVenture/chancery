@@ -98,7 +98,9 @@ provenance on its own.
   commits, pushes, PRs, and merges — the coordinator performs those publications per the grant and does not re-ask;
   absent such a grant, nothing publishes. If the coordinator lacks the tooling to perform a required click (for example,
   no merge endpoint in its toolset), state that fact once when the click falls to the operator, not as a repeated gate.
-  The workers' brief restates the baseline because the standing floor travels with every session anyway.
+  The workers' brief restates the baseline because the standing floor travels with every session anyway. When a review
+  request is pending on a pull request, hold the push until the review lands. A mid-review push kills the reviewer's
+  run, and the whole wait starts over.
 - A worker's self-report is a claim. Facts come from the worktree.
 - Live-system state changes are never made by this session's hands: host and service config, daemon and service state,
   host-side files, and git state on live hosts and live clones. A change to live state routes to a worker whose brief
