@@ -18,6 +18,18 @@ export const asRow = (value: unknown): Row =>
 export const asString = (value: unknown): string =>
   typeof value === "string" ? value : "";
 
+// The dispose handle a ctx.mcp.transform registration carries (opencode
+// v2.4.4 resolves the Registration { dispose } shape), read defensively:
+// a host may hand back anything, and only a function counts.
+export const disposeOf = (
+  registration: unknown,
+): (() => Promise<void>) | undefined => {
+  const dispose = asRow(registration).dispose;
+  return typeof dispose === "function"
+    ? (dispose as () => Promise<void>)
+    : undefined;
+};
+
 // The session hook payloads: prompt (read, and rewritten for the
 // coalesced delivery) and compaction (the note pushes into the hook's
 // system array).
@@ -163,6 +175,10 @@ export interface HostContext {
         set: (name: string, config: unknown) => void;
       }) => unknown,
     ): Promise<unknown>;
+    // The connected set and per-server status (opencode v2.4.4,
+    // Mcp.servers(): { data: [{ name, status }] }). Optional: a host
+    // without it takes the recovery leg's silent no-op.
+    list?: () => Promise<unknown>;
   };
   tool: {
     hook(
@@ -255,6 +271,24 @@ export const SESSION_OPEN_BACKOFF_MS_DEFAULT = 30_000;
 // daemon must not collect a timeout from every tool call.
 export const TOOL_MOMENT_TIMEOUT_MS = 2000;
 export const TOOL_MOMENT_BACKOFF_MS = 30_000;
+
+// MCP live recovery: when the location's memory MCP server sits absent,
+// failed or disabled, the prompt hook cycles the plugin's registration.
+// A cycle that cannot confirm the connection backs off — a down daemon
+// must not collect a dispose-and-re-register per prompt.
+export const MCP_HEAL_BACKOFF_MS_DEFAULT = 30_000;
+
+// The memory MCP connection's URL (memory-mcp.ts registers and heals it
+// with this): the client name and the lineage initiator ride on the URL
+// rather than on each tool call — the daemon stamps writes from the
+// first and gates them on the second, and one client cannot claim to be
+// another by editing a payload.
+export const mcpUrlOf = (input: {
+  daemonUrl: string;
+  declaredApp: string;
+  declaredInitiator: string;
+}): string =>
+  `${input.daemonUrl}/mcp?app=${input.declaredApp}&initiator=${input.declaredInitiator}`;
 // MCP tool names this daemon serves, as opencode decorates them: every
 // tool of a server named `memory` carries the `memory_` prefix (the
 // canonical name rides behind it — memory_tool_rule_add is

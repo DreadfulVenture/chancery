@@ -6,11 +6,13 @@
 import {
   TOOLS_WITH_SESSION,
   isMomentTool,
+  disposeOf,
   type HostContext,
   type PromptHookEvent,
   type ToolHookEvent,
   asString,
 } from "./memory-core.ts";
+import type { McpHealSurface } from "./memory-mcp.ts";
 import { createCore, type Core } from "./memory-capture.ts";
 import { formatSessionOpen } from "./memory-core.ts";
 
@@ -20,9 +22,15 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
     sessionApi: ctx.session,
   });
 
-  await ctx.mcp.transform((editor) => {
+  // The location's MCP registration: opencode v2.4.4 scopes it to the
+  // plugin activation (packages/plugin/src/promise/adapter.ts runs ctx
+  // methods on the activation scope captured at setup), so the handle
+  // outlives any turn and the heal leg cycles it later.
+  const registered = await ctx.mcp.transform((editor) => {
     editor.set("memory", { type: "remote", url: core.mcpUrl });
   });
+  const dispose = disposeOf(registered);
+  if (dispose) core.mcpHeal.mcpRegistration.current = { dispose };
 
   // The session-start block persists as a synthetic through the session
   // API: it lowers to a user-role message riding this turn's projection at
@@ -52,6 +60,15 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
   return startEventPump(ctx, core);
 };
 
+// The MCP surface the heal leg rides, narrowed from ctx (the stamps
+// legs' sessionApi shape). A host without the list surface — opencode
+// v2.4.4 exposes ctx.mcp.list — answers undefined and the leg takes
+// its silent no-op.
+function mcpSurface(ctx: HostContext): McpHealSurface | undefined {
+  if (typeof ctx.mcp.list !== "function") return undefined;
+  return { list: ctx.mcp.list, transform: ctx.mcp.transform };
+}
+
 // The prompt hook: the session-start block, the turn capture, and the
 // compliance ladder's turn leg.
 async function promptHook(
@@ -66,6 +83,13 @@ async function promptHook(
   // context for the turn, not the turn's own words, and must not be
   // recorded as either.
   const text = event.prompt.text;
+  // The MCP live-recovery leg runs ahead of everything else the hook
+  // delivers, so a recovered server serves this same turn's tool
+  // snapshot and daemon round trips. A cycle that could not confirm
+  // the connection answers the session's one-time note.
+  const note = await core.mcpRecover(mcpSurface(ctx), event.sessionID);
+  if (note)
+    await ctx.session.synthetic({ sessionID: event.sessionID, text: note });
   const open = await core.sessionOpen(event.sessionID, text);
   if (open) {
     if (await core.isDirectorDispatched(event.sessionID)) {

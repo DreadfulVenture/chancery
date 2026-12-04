@@ -23,6 +23,7 @@ import {
   momentEvent,
   requestWithTimeout,
   configPath,
+  mcpUrlOf,
   TOOLS_WITH_CWD,
   type CaptureRecord,
   type ConfigGetter,
@@ -33,6 +34,12 @@ import {
   sessionOpenReply,
   toolMomentReply,
 } from "./memory-core.ts";
+import {
+  healStateOf,
+  doMcpRecover,
+  type McpHealState,
+  type McpHealSurface,
+} from "./memory-mcp.ts";
 
 // The core the entry's hooks drive: createCore's bound legs. The entry
 // wires these against the hook payloads; the type rides the factory's
@@ -73,6 +80,10 @@ export type CoreState = {
   // their halves through the call id, not the session.
   toolMomentPending: Map<string, ToolMomentResponse>;
   declaredInitiator: "agent" | "human";
+  // The MCP live-recovery leg's state, the leg's own module owns the
+  // shape (memory-mcp.ts): the registration handle, the cycle's guard
+  // and backoff, the noted sessions.
+  mcpHeal: McpHealState;
   // The client identity the daemon keys sessions by and stamps onto
   // writes: the deployment's declaration, riding the MCP connection's
   // URL and every payload row together (the daemon keys lineage and
@@ -144,6 +155,12 @@ export function coreState(input: {
     toolMomentBusyUntil: new Map(),
     complianceBusyUntil: new Map(),
     toolMomentPending: new Map(),
+    mcpHeal: healStateOf({
+      setting,
+      daemonUrl,
+      declaredApp: declarations.app,
+      declaredInitiator: declarations.initiator,
+    }),
     declaredInitiator: declarations.initiator,
   };
 }
@@ -758,6 +775,7 @@ export function doSessionDeleted(state: StampState, sessionID: string): void {
   state.dispatchLinked.delete(sessionID);
   state.toolMomentBusyUntil.delete(sessionID);
   state.complianceBusyUntil.delete(sessionID);
+  state.mcpHeal.mcpNoted.delete(sessionID);
   for (const key of state.toolMomentPending.keys()) {
     if (key.startsWith(`${sessionID}\u0000`))
       state.toolMomentPending.delete(key);
@@ -767,13 +785,6 @@ export function doSessionDeleted(state: StampState, sessionID: string): void {
 // The core the entry's hooks drive: the legs bound to one state. The
 // object's methods were the entry's createCore methods, byte for byte
 // in behavior; each rides its module-level do* leg above.
-// The client name and the lineage initiator ride on the URL rather
-// than on each tool call: the daemon stamps writes from the first and
-// gates them on the second, and one client cannot claim to be another
-// by editing a payload.
-const mcpUrlOf = (state: CoreState): string =>
-  `${state.daemonUrl}/mcp?app=${state.declaredApp}&initiator=${state.declaredInitiator}`;
-
 export function createCore({
   directory,
   worktree,
@@ -789,6 +800,9 @@ export function createCore({
   return {
     root: state.root,
     initiatorOf: (sessionID: string) => initiatorOf(state, sessionID),
+    // The heal leg's state: setup stores the registration handle here,
+    // the leg cycles it (memory-mcp.ts).
+    mcpHeal: state.mcpHeal,
     isDirectorDispatched: (sessionID: string) =>
       isDirectorDispatched(state, sessionApi, sessionID),
     // The creation seat's write gate (DV-626 review 22016), resolved
@@ -799,6 +813,11 @@ export function createCore({
     // than on each tool call: the daemon stamps writes from the first and
     // gates them on the second, and one client cannot claim to be
     // another by editing a payload.
+    // The client name and the lineage initiator ride on the URL rather
+    // than on each tool call: the daemon stamps writes from the first and
+    // gates them on the second, and one client cannot claim to be
+    // another by editing a payload. The builder lives in memory-core.ts;
+    // memory-mcp.ts heals the registration with the same URL.
     mcpUrl: mcpUrlOf(state),
     wantsCwd: (tool: string) => TOOLS_WITH_CWD.has(tool),
     ...momentSurface(state),
@@ -828,6 +847,11 @@ function momentSurface(state: StampState) {
       doComplianceTurn(state, sessionID, text),
     compliancePull: (sessionID: string, tool: string) =>
       doCompliancePull(state, sessionID, tool),
+    // The MCP live-recovery leg: the heal plus the note's one-time
+    // discipline. The surface narrows ctx.mcp (memory.ts); a host
+    // without the list surface answers undefined — the silent no-op.
+    mcpRecover: (surface: McpHealSurface | undefined, sessionID: string) =>
+      doMcpRecover(state.mcpHeal, surface, sessionID),
   };
 }
 

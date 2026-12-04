@@ -20,6 +20,17 @@ export function fakeContext() {
   const session = new Map<string, Function[]>();
   const tool = new Map<string, Function[]>();
   const mcp: Record<string, unknown> = {};
+  // The heal leg's view of the location: the memory row's status
+  // (checked by ctx.mcp.list), whether the daemon is reachable (a
+  // cycle's re-register connects when it is and stays failed when it
+  // is not), and every registration setup or a cycle created, with its
+  // dispose flag.
+  const mcpServers = new Map<string, string>([["memory", "connected"]]);
+  let mcpReachable = true;
+  const mcpRegistrations: Array<{
+    sets: Array<{ name: string; config: unknown }>;
+    disposed: boolean;
+  }> = [];
   const queue: { type: string; data: unknown }[] = [];
   const synthetics: Array<{ sessionID: string; text: string }> = [];
   // The session rows the host would carry, keyed by id: the plugin reads
@@ -40,13 +51,34 @@ export function fakeContext() {
     location: { directory: HOME },
     mcp: {
       transform: async (callback) => {
+        const registration = {
+          sets: [] as Array<{ name: string; config: unknown }>,
+          disposed: false,
+        };
         callback({
           set: (name, config) => {
             mcp[name] = config;
+            registration.sets.push({ name, config });
+            // A registration against a reachable daemon connects; the
+            // unreachable case leaves the status where it was, the way
+            // a failed handshake does.
+            if (name === "memory" && mcpReachable)
+              mcpServers.set("memory", "connected");
           },
         });
-        return { dispose: async () => {} };
+        mcpRegistrations.push(registration);
+        return {
+          dispose: async () => {
+            registration.disposed = true;
+          },
+        };
       },
+      list: async () => ({
+        data: Array.from(mcpServers, ([name, status]) => ({
+          name,
+          status: { status },
+        })),
+      }),
     },
     session: {
       hook: register(session),
@@ -82,6 +114,17 @@ export function fakeContext() {
     synthetics,
     sessions,
     sessionGetLog,
+    // The heal leg's knobs: set the memory row's status directly, flip
+    // the daemon's reachability for a cycle, and read or drop the
+    // registrations setup and the cycles created.
+    setMemoryStatus(status: string | null) {
+      if (status === null) mcpServers.delete("memory");
+      else mcpServers.set("memory", status);
+    },
+    setMcpReachable(reachable: boolean) {
+      mcpReachable = reachable;
+    },
+    mcpRegistrations,
     async fire(map: Map<string, Function[]>, name: string, event: unknown) {
       for (const callback of map.get(name) || []) await callback(event);
       return event;
