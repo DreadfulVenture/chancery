@@ -410,7 +410,15 @@ export class GitHubSource extends WatchSource {
 
   normalize(req: RegisterRequest): WatchRowSeed {
     const kind = this.checkKind(req);
-    const repo = String(req.repo || "").trim();
+    // The repo reads lowercase, the Forgejo pair's symmetric form: the
+    // claim match is exact-equality on the repo, so a mixed-case
+    // spelling would fork a second watch row beside its lowercase
+    // sibling (one head's verdict, two mails). GitHub's own api answers
+    // mixed case without complaint — the fold is the family's canonical
+    // form, not the api's requirement.
+    const repo = String(req.repo || "")
+      .trim()
+      .toLowerCase();
     if (!/^[^/]+\/[^/]+$/.test(repo)) {
       throw new Error(
         `watcher_register: repo must be owner/name (got ${JSON.stringify(req.repo)})`,

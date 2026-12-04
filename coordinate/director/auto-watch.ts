@@ -50,7 +50,14 @@ export type PrReviewsWatch =
       claimed: false;
       existing: boolean;
     }
-  | { registered: false; reason: string };
+  | {
+      registered: false;
+      reason: string;
+      // The designed not-yet degrades (no open pull request yet, a
+      // stale row): the next dispatch re-resolves them, so they ride
+      // the debug surface, never the degrade's error line.
+      designed?: boolean;
+    };
 
 // The branch watch's own reply: what the register call shaped.
 type WatchCore =
@@ -178,8 +185,18 @@ function remoteOf(url: string): { host: string; slug: string } | undefined {
   const segments = tail.split("/").filter(Boolean);
   if (segments.length < 2) return undefined;
   const [owner, name] = segments.slice(-2);
+  // The slug reads lowercase. Both forges' repo paths resolve
+  // case-insensitively (a mixed-case GET answers 200, no redirect), so
+  // the fold is not an API requirement on either side — it is
+  // consistency: the watcher's Forgejo board carries its rows
+  // owner/name lowercase, the watcher family's own claim matching is
+  // exact-equality, and a mixed-case origin would key a watch no board
+  // row or claim group matches.
   return isSlugPart(owner) && isSlugPart(name)
-    ? { host: host.toLowerCase(), slug: `${owner}/${name}` }
+    ? {
+        host: host.toLowerCase(),
+        slug: `${owner.toLowerCase()}/${name.toLowerCase()}`,
+      }
     : undefined;
 }
 
@@ -428,7 +445,13 @@ async function registerPrReviews(
       }`,
     };
   }
-  const resolved = await openPrOf(stateRead.tool, repo, branch, context);
+  const resolved = await openPrOf(
+    stateRead.tool,
+    repo,
+    branch,
+    context,
+    rowStaleMsOf(ctx),
+  );
   if ("reason" in resolved) return resolved;
   return registerPrWatch(
     registerTool,
@@ -449,13 +472,34 @@ async function registerPrReviews(
 // later is the next dispatch's re-resolution), an ambiguous one, and a
 // stale one (below).
 
-// The matched row's staleness bound: three poll cadences of the
-// watcher's default 30s poll. A row older than that is a mirror the
-// pass has stopped refreshing — the pull request may have closed since
-// it was stamped, and a pr-reviews watch registered against it would
-// watch a surface that cannot wake. The degrade names the bound; the
-// next dispatch re-resolves.
-const ROW_STALE_MS = 90_000;
+// The matched row's staleness bound: three poll cadences. The cadence
+// is a two-knob design, stated plainly: the watcher daemon's cadence
+// is its own `pollSeconds` (watch/mail-watcher/forgejo/config.ts, the
+// daemon's config block); this bound reads the director's own
+// `watcherPollSeconds` option (PluginOptions, README's Configure) — a
+// second knob a deployment that widens the watcher's cadence sets with
+// it, defaulting to the watcher's 30s when unset. A deployment that
+// sets only the daemon's side keeps the 30s default bound, and a
+// slower daemon than that degrades every dispatch as stale — the
+// option's documented job is to ride the same value. The parse agrees
+// with the knob it mirrors (pollMsOf): a positive number, quoted or
+// bare, and a named throw on what the daemon's would refuse — a
+// silently-ignored value would degrade every dispatch as stale with no
+// line saying why.
+const rowStaleMsOf = (ctx: HostContext): number => {
+  const raw = ctx.options?.watcherPollSeconds;
+  let seconds = 30;
+  if (raw !== undefined) {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new Error(
+        `[director] watcherPollSeconds must be a positive number (got ${JSON.stringify(raw)})`,
+      );
+    }
+    seconds = parsed;
+  }
+  return 3 * seconds * 1000;
+};
 
 // The board the projection tool answers: the fetch and its two
 // refusals (a call that failed, a board that is not one or says the
@@ -503,15 +547,16 @@ async function boardOf(
 function staleRowReasonOf(
   row: Record<string, unknown>,
   repo: string,
+  boundMs: number,
 ): string | undefined {
   const stamped =
     typeof row.syncedAt === "string" ? Date.parse(row.syncedAt) : NaN;
-  if (Number.isFinite(stamped) && Date.now() - stamped <= ROW_STALE_MS) {
+  if (Number.isFinite(stamped) && Date.now() - stamped <= boundMs) {
     return undefined;
   }
   return `the board's row for pr ${row.pr} on ${repo} is stale (last synced ${
     Number.isFinite(stamped) ? new Date(stamped).toISOString() : "never"
-  }, bound ${ROW_STALE_MS / 1000}s); the next dispatch on this branch re-resolves`;
+  }, bound ${Math.round(boundMs / 1000)}s); the next dispatch on this branch re-resolves`;
 }
 
 async function openPrOf(
@@ -519,8 +564,10 @@ async function openPrOf(
   repo: string,
   branch: string,
   context: ToolContext | undefined,
+  rowStaleMs: number,
 ): Promise<
-  { pr: number; base?: string } | { registered: false; reason: string }
+  | { pr: number; base?: string }
+  | { registered: false; reason: string; designed?: boolean }
 > {
   const fetched = await boardOf(stateTool, repo, context);
   if ("registered" in fetched) return fetched;
@@ -532,6 +579,7 @@ async function openPrOf(
     return {
       registered: false,
       reason: `no open pull request for branch ${branch} on ${repo} in the projection's board (${open.length} open ${open.length === 1 ? "row" : "rows"}${open.length === 0 ? " — the repo may not have synced yet" : ""}); a pull request born later is the next dispatch's re-resolution`,
+      designed: true,
     };
   }
   if (matches.length > 1) {
@@ -541,8 +589,8 @@ async function openPrOf(
     };
   }
   const matched = matches[0];
-  const stale = staleRowReasonOf(matched, repo);
-  if (stale) return { registered: false, reason: stale };
+  const stale = staleRowReasonOf(matched, repo, rowStaleMs);
+  if (stale) return { registered: false, reason: stale, designed: true };
   return {
     pr: matched.pr as number,
     base: typeof matched.baseSha === "string" ? matched.baseSha : undefined,

@@ -212,8 +212,14 @@ export interface SessionDomain {
 
 // The plugin options ride the object-form config entry; a discovered
 // plugin has none. `logLevel` is the debug switch; `forgejoHosts` lists
-// the hosts the watcher's Forgejo source serves, for the auto-watch.
-export type PluginOptions = { logLevel?: unknown; forgejoHosts?: unknown };
+// the hosts the watcher's Forgejo source serves, for the auto-watch;
+// `watcherPollSeconds` mirrors the watcher daemon's poll cadence, for
+// the auto-watch's staleness bound.
+export type PluginOptions = {
+  logLevel?: unknown;
+  forgejoHosts?: unknown;
+  watcherPollSeconds?: unknown;
+};
 
 // The registration domains, optional like every surface the module reads:
 // the tools and the mail leg are the load requirement; the agent, skills,

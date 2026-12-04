@@ -73,7 +73,7 @@ The spelling is load-bearing: a differently spelled path to the same directory r
 same plugin id, the entry is discarded as a duplicate, and its options vanish silently (the only trace is a `failed` row
 in `opencode plugin list`).
 
-Two options exist today:
+Three options exist today:
 
 - `logLevel`: set it to `debug` to make the module emit point observations on stderr (dispatches, steering,
   registrations, wake notices).
@@ -83,6 +83,13 @@ Two options exist today:
   When it is unset, the director cannot tell a Forgejo host from any other: origins on gitlab.com and bitbucket.org
   degrade, and every other host that is not GitHub gets the Forgejo branch watch, keyed against whichever Forgejo the
   watcher is configured for.
+- `watcherPollSeconds`: the watcher daemon's poll cadence, in seconds per poll the way the daemon's own `pollSeconds`
+  names it. The dispatch's staleness bound on the PR board's rows is three cadences wide; the director reads this option
+  for it and defaults to the watcher's own 30s. It is a second knob by design: the watcher daemon's cadence rides the
+  daemon's config block, which the director's options entry cannot reach, so a deployment that widens the daemon's
+  `pollSeconds` sets this to the same number. A deployment that widens only the daemon's side keeps the 30s default
+  bound, and rows on that slower board read stale at every dispatch. The parse is the daemon's own: a positive number,
+  quoted or bare, and a dispatch whose option would not parse degrades named instead of silently riding the default.
 
 The environment is not read — a client runs with whatever its editor was launched from, so settings ride the config
 entry or nothing.

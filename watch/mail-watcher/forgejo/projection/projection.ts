@@ -54,14 +54,16 @@ export function openProjectionDb(path) {
 // costs a pragma read per column and keeps the runner safe against any
 // stray old file: the initial migration's IF NOT EXISTS no-ops against
 // an existing table, so the columns born after its shape go missing
-// again unless something adds them. Pragma-guarded and additive only,
-// exactly the columns such a file may lack. The list is closed: a
-// future column rides its own migration, which every file carrying the
-// chain's journal applies through the normal path.
+// again unless something adds them.
+//
+// The list holds migration 1's CREATE TABLE columns — the ones IF NOT
+// EXISTS cannot add to a pre-migrator file — and nothing else: a column
+// born in a later migration rides that migration on every file that
+// carries the journal, so the list is closed at what migration 1
+// creates. Pragma-guarded and additive only.
 const PRE_MIGRATOR_COLUMNS = [
   { table: "pr_state", name: "merged_at", fragment: "TEXT" },
   { table: "pr_state", name: "closed_at", fragment: "TEXT" },
-  { table: "pr_state", name: "head_ref", fragment: "TEXT" },
 ];
 
 const repairOf = (file) => {

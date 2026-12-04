@@ -195,6 +195,9 @@ type ForgejoState = {
   // The PR record's base sha, served when named: the base-move wake's
   // lever (the test moves it to wake the pr watch).
   prBases: Map<string, string>;
+  // When set, the runs listing answers this raw value instead of the
+  // fixture rows — an answer the parser must refuse.
+  runsAnswer?: unknown;
   prStates: Map<string, PullState>;
   branches: Array<{ name: string; sha: string }>;
   reviews: Map<string, ReviewSpec[]>;
@@ -346,6 +349,10 @@ export async function startForgejo(state: ForgejoState) {
       const runJobs = /^actions\/runs\/(\d+)\/jobs$/.exec(rest);
       const jobLogs = /^actions\/runs\/(\d+)\/jobs\/(\d+)\/logs$/.exec(rest);
       if (runs) {
+        if (state.runsAnswer !== undefined) {
+          answerJson(state.runsAnswer);
+          return;
+        }
         const sha = route.searchParams.get("head_sha") ?? "";
         const matches = [...state.runs.values()]
           .filter((run) => run.commit_sha === sha)

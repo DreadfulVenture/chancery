@@ -157,7 +157,7 @@ const baseEventsOf = (
   if (typeof sha !== "string" || !sha) return [];
   const event = baseEventOf(sha);
   if (cursor.baselinePending) return [{ ...event, baseline: true }];
-  if (cursor.delivered[event.id] === true) return [];
+  if (ownSpent(cursor, event.id)) return [];
   return [event];
 };
 
@@ -380,5 +380,12 @@ export const pollHead = async (
     sha,
   );
   if (read.kind === "failed") throw read.error;
-  return [...extra, ...read.events];
+  // A queue-only answer (the listing unparsed, the drain empty) carries
+  // no events: the extras ride alone rather than spreading null — the
+  // base markers the pass owes are delivered, not thrown away.
+  return read.events === null
+    ? extra.length > 0
+      ? extra
+      : null
+    : [...extra, ...read.events];
 };

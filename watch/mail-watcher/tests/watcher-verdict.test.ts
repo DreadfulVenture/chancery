@@ -325,6 +325,89 @@ test("a pr watch follows its head across pushes; every run of the head delivers 
   }
 });
 
+test("a null runs answer with a baseline base marker delivers the extras, not a throw", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const BASE_ONE = "49583ae5f3f234e83f61027992b56271acbf1ffa";
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", BASE_ONE);
+
+    // The register rides an outage: its baseline read cannot run, the
+    // row is stamped baseline-pending, and the first pass carries the
+    // baseline base marker as the pass's extras.
+    state.outage = true;
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+        state.outage = false;
+
+        // The runs listing answers a shape the parser refuses: the
+        // poll's read is a queue-only answer with no events — and the
+        // baseline extras ride it delivered, not spread into a throw.
+        state.runsAnswer = { no_workflow_runs_here: true };
+        const logged: string[] = [];
+        const original = console.error;
+        console.error = (...args: unknown[]) => {
+          logged.push(args.map(String).join(" "));
+        };
+        try {
+          // The pass has to fit its loopback reads and its stamp write
+          // inside the window, so the marker's own arrival is the
+          // window: retried until the stamp carries it, never a fixed
+          // wait the slow machine flakes on.
+          await waitFor(
+            () =>
+              stampedWatches(fixture, "ses-1").at(0)!.delivered[
+                `base-${BASE_ONE}`
+              ] === true,
+          );
+        } finally {
+          console.error = original;
+        }
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.ok(
+          row.delivered[`base-${BASE_ONE}`] === true,
+          "the baseline base marker was spent with the extras",
+        );
+        assert.deepEqual(fixture.mails, []);
+        assert.equal(
+          logged.filter((line) => line.includes("poll failed")).length,
+          0,
+          `the pass threw instead of delivering the extras: ${logged.find((line) => line.includes("poll failed"))}`,
+        );
+
+        // The watch is alive after the refused listing: a real run
+        // delivers its verdict once the answer parses again.
+        state.runsAnswer = undefined;
+        state.runs.set(
+          18197,
+          makeRun({
+            id: 18197,
+            index_in_repo: 62,
+            status: "success",
+            commit_sha: "1".repeat(40),
+          }),
+        );
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("run 18197"));
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
 test("a pr watch wakes when the base moves under the PR and never on an unchanged base", async () => {
   const state = forgejoState();
   const forgejo = await startForgejo(state);

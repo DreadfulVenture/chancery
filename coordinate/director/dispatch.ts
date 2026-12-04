@@ -588,10 +588,21 @@ async function dispatchWatchLeg(
     steps.push(
       `${io.sessionID} watched: ${watch.kind} ${watch.repo}@${watch.branch} (watch ${watch.id}${watch.claimed ? `, claimed by ${watch.claimedBy}` : watch.existing ? ", self-owned" : ""})${watch.prReviews.registered ? `, reviews watch ${watch.prReviews.id} on pr ${watch.prReviews.pr}${watch.prReviews.base ? ` (base ${watch.prReviews.base})` : ""}` : ""}`,
     );
-    if (!watch.prReviews.registered)
-      console.error(
-        `[director] dispatch auto-watch pr-reviews degraded for ${io.sessionID}: ${watch.prReviews.reason}`,
-      );
+    if (!watch.prReviews.registered) {
+      // The designed not-yet degrades (no open pull request yet, a
+      // stale row) are the leg's common path — the next dispatch
+      // re-resolves them — so they ride the debug surface, and the
+      // genuine degrades keep the error line.
+      if (watch.prReviews.designed)
+        debug("watch.prReviews.not-yet", {
+          session: io.sessionID,
+          reason: watch.prReviews.reason,
+        });
+      else
+        console.error(
+          `[director] dispatch auto-watch pr-reviews degraded for ${io.sessionID}: ${watch.prReviews.reason}`,
+        );
+    }
   } else
     console.error(
       `[director] dispatch auto-watch degraded for ${io.sessionID}: ${watch.reason}`,
