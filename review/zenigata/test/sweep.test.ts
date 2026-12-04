@@ -379,6 +379,30 @@ describe("sweep steps (unit): idempotency and failure classification", () => {
     expect(dead).toMatchObject({ disposed: 0, noops: 0, failed: 1 });
   });
 
+  it("abandons a hung dispose at the injected bound, not the production 15s", async () => {
+    // A dispose that never resolves fails its step at the injected
+    // millisecond bound, so the flow suite stages the abandon without
+    // riding a real 15-second wait. The bound scopes the dispose step
+    // only; the removal step keeps the production constant.
+    const never: SessionDriver = {
+      ...makeDriverDouble(),
+      dispose: () => new Promise<string>(() => {}),
+    };
+    const started = Date.now();
+    const summary = await drive(
+      createSweeper({
+        config: baseConfig,
+        sessions: never,
+        logger: silentLogger,
+        clock: { now: () => Date.now() },
+        disposeTimeoutMs: 50,
+      }),
+      [candidateRecord({ sessionId: "ses-hung" })],
+    );
+    expect(summary).toMatchObject({ disposed: 0, noops: 0, failed: 1 });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+  });
+
   it("skips a candidate-shaped record with no comparable stamp instead of guessing its age", async () => {
     const summary = await drive(
       createSweeper({

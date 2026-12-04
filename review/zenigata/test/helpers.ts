@@ -282,6 +282,7 @@ export interface HarnessOptions {
    * the window without moving the run timing itself.
    */
   sweepNowMs?: number;
+  sweepDisposeTimeoutMs?: number;
 }
 
 export async function startHarness(options: HarnessOptions): Promise<Harness> {
@@ -355,6 +356,9 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
   };
   if (options.sweepNowMs !== undefined) {
     deps.sweepClock = { now: () => options.sweepNowMs as number };
+  }
+  if (options.sweepDisposeTimeoutMs !== undefined) {
+    deps.sweepDisposeTimeoutMs = options.sweepDisposeTimeoutMs;
   }
   if (options.logger !== undefined) {
     deps.logger = options.logger;

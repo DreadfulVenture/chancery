@@ -74,13 +74,14 @@ export const isSessionAlreadyGone = (error: unknown): boolean => {
   return /session not found/i.test(message);
 };
 
-// One session's disposal, bounded by the step timeout: a session the
+// One session's disposal, bounded by the dispose timeout: a session the
 // forge-side already disposed reads as the logged no-op, and the
 // onSessionGone hook fires either way — the composed view can change.
 async function disposeExpiredSession(
   deps: {
     sessions: SessionDriver;
     logger: Logger;
+    disposeTimeoutMs: number;
     onSessionGone?: (sessionId: string) => void;
   },
   sessionId: string,
@@ -89,7 +90,7 @@ async function disposeExpiredSession(
 ): Promise<"done" | "noop" | "failed"> {
   const { sessions, logger, onSessionGone } = deps;
   try {
-    await withTimeout(sessions.dispose(sessionId), SWEEP_STEP_TIMEOUT_MS);
+    await withTimeout(sessions.dispose(sessionId), deps.disposeTimeoutMs);
     logger.info(
       `retention sweep: disposed the expired session ${sessionId} (${repo}#${pr})`,
     );
@@ -247,6 +248,7 @@ async function sweepCandidate(
     config: Config;
     sessions: SessionDriver;
     logger: Logger;
+    disposeTimeoutMs: number;
     onSessionGone?: (sessionId: string) => void;
   },
   summary: SweepSummary,
@@ -280,6 +282,7 @@ export function createSweeper(deps: {
   sessions: SessionDriver;
   logger: Logger;
   clock: Clock;
+  disposeTimeoutMs?: number;
   /**
    * Called when a pass's session step reports the session gone —
    * disposed here, or found already gone. The status page's transcript
@@ -290,6 +293,7 @@ export function createSweeper(deps: {
   onSessionGone?: (sessionId: string) => void;
 }): Sweeper {
   const { config, logger, clock } = deps;
+  const disposeTimeoutMs = deps.disposeTimeoutMs ?? SWEEP_STEP_TIMEOUT_MS;
   return {
     async sweepOnce(lines?: JournalLine[]): Promise<SweepSummary> {
       const summary: SweepSummary = {
@@ -302,10 +306,11 @@ export function createSweeper(deps: {
       const walked =
         lines ?? (await walkJournal(journalPath(config.stateDir), logger));
       const now = clock.now();
+      const candidateDeps = { ...deps, disposeTimeoutMs };
       for (const { label, value } of walked) {
         const candidate = retainedCandidate(label, value, now, config, summary);
         if (candidate === undefined) continue;
-        await sweepCandidate(candidate, deps, summary);
+        await sweepCandidate(candidate, candidateDeps, summary);
       }
       return summary;
     },

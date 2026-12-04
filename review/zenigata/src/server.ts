@@ -81,6 +81,7 @@ export interface ServerDeps {
    * window without moving anything else.
    */
   sweepClock?: Clock;
+  sweepDisposeTimeoutMs?: number;
   /**
    * The narration ring the human page's log tail renders from (PRJ-461).
    * Production callers leave it unset and the server owns one; index.ts
@@ -343,6 +344,7 @@ function retentionSweeper(
     sessions: deps.sessions,
     logger,
     clock: deps.sweepClock ?? systemClock,
+    disposeTimeoutMs: deps.sweepDisposeTimeoutMs,
     onSessionGone: (sessionId) => {
       surface.invalidateTranscript(sessionId);
     },

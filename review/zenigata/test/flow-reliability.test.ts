@@ -66,11 +66,18 @@ describe("cancelled-run invariants and reconciliation", () => {
   it("25. abandons a hung session dispose at its bound during the sweep", async () => {
     // PRJ-382 moved teardown off the run and onto the sweep; the
     // bounded-abandonment contract moved with it. A dispose that never
-    // resolves gives up at the 15s bound, the pass moves on, and the
-    // same pass still removes the worktree it owes.
+    // resolves gives up at the sweep's dispose bound, the pass moves
+    // on, and the same pass still removes the worktree it owes. The
+    // dispose bound comes from the harness's sweepDisposeTimeoutMs
+    // option: 1s instead of the production 15s, so the test stages the
+    // abandon without riding a real 15-second wait a loaded runner
+    // could stretch past every ceiling. The removal step stays on the
+    // production bound: its real work (git spawns, the re-clone) is
+    // what the pass still owes, not the staged hang.
     const h = await harness({
       script: happyScript(),
       sweepNowMs: Date.now() + 30 * 60 * 60 * 1000,
+      sweepDisposeTimeoutMs: 1_000,
       wrapSessions: (inner: SessionDriver): SessionDriver => ({
         createSession: (d, a, opts) => inner.createSession(d, a, opts),
         prompt: (sid, text, opts) => inner.prompt(sid, text, opts),
@@ -86,11 +93,13 @@ describe("cancelled-run invariants and reconciliation", () => {
     const summary = await h.handle.sweep();
     const elapsedMs = Date.now() - started;
 
-    // The hung dispose was abandoned at the 15s bound and the pass still
+    // The hung dispose was abandoned at the injected 1s bound — the
+    // elapsed floor proves the bound fired — and the pass still
     // completed: the worktree went away, the failed step carries its
-    // count, and nothing hung.
-    expect(elapsedMs).toBeGreaterThanOrEqual(14_000);
-    expect(elapsedMs).toBeLessThan(20_000);
+    // count, and nothing hung. The elapsed span is the 1s bound plus
+    // the removal's real work, so the ceiling stays generous.
+    expect(elapsedMs).toBeGreaterThanOrEqual(900);
+    expect(elapsedMs).toBeLessThan(10_000);
     expect(summary).toMatchObject({ disposed: 0, failed: 1, removed: 1 });
     await expectGone(worktreeDir(h));
   }, 60_000);
@@ -163,7 +172,10 @@ describe("reliability: transport failure, wedge discipline, retry policy", () =>
       commentId: second.commentId,
     });
     expect(h.forge.postedFailures).toHaveLength(0);
-  });
+    // Two full real runs (git fixture, HTTP server, worktree clones,
+    // settled sessions) ride no fakeable clock, so the ceiling covers
+    // the work a loaded runner can stretch (DV-661, DV-394's pattern).
+  }, 60_000);
 
   it("2. spends one delivery once in the default configuration; a fresh delivery runs", async () => {
     const h = await harness({
@@ -209,7 +221,10 @@ describe("reliability: transport failure, wedge discipline, retry policy", () =>
       outcome: "posted",
       commentId: reRequest.commentId,
     });
-  });
+    // Two full real runs (git fixture, HTTP server, worktree clones,
+    // settled sessions) ride no fakeable clock, so the ceiling covers
+    // the work a loaded runner can stretch (DV-661, DV-394's pattern).
+  }, 60_000);
 
   it("3. allows one automatic retry of a failed event under the explicit once policy", async () => {
     const h = await harness({
@@ -253,7 +268,10 @@ describe("reliability: transport failure, wedge discipline, retry policy", () =>
       outcome: "posted",
       commentId: replay.commentId,
     });
-  });
+    // Three settled real runs behind the 5s-default ceiling had no
+    // margin under a loaded runner (DV-661); same explicit ceiling as
+    // the rest of the real-work family.
+  }, 60_000);
 });
 
 describe("accepted-start records and the rejected-run surface", () => {
