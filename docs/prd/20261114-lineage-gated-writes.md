@@ -5,7 +5,8 @@
 - **Provenance**:
   - Authored: agent (design decided with the operator across the 2026-11-14 session: webhook review bot first,
     nested-agent sessions the general shape)
-  - Edited: none
+  - Edited: agent, 2026-12-04, on the operator's ruling: "grading should be allowed regardless" (rule_feedback passes
+    the lineage gate like a read)
   - Approved: none
 
 ## Problem
@@ -30,9 +31,14 @@ memory is the persistence that outlives the session.
 1. **Reading is open.** Recall, session search, `knowledge_read`, the session-start block, the floor, rule and persona
    delivery — open to every client. One carve-out, decided in the Design section: a caller with no human in its line
    gets provenance pointers (session ids) redacted from read results, so it cannot learn a parent id to claim.
-2. **Writing is gated by lineage.** A conversation may write only if its line traces back to a human-started session.
-   Lineage is the trust key — not which binary connected, not which deployment — because one deployment hosts both
-   trusted and untrusted conversations.
+2. **Writing is gated by lineage.** A conversation may write only if its line traces back to a human-started session,
+   except where this record states the carve-out: an unanchored agent's observation writes (requirement 5) and a grade
+   on any rule id, surfaced or not — the gate keys off the tool name and evaluates no surfacing. A grade appends a
+   feedback row and moves the graded rule's confirm/disconfirm counters — the counters the rule engine's confidence read
+   uses — so an unanchored grading storm can suppress a rule everywhere the sync reaches; the operator's 2026-12-04
+   ruling ("grading should be allowed regardless") accepts that channel: grading is how a session reports whether a rule
+   applied, and the gate stays open. Lineage is the trust key — not which binary connected, not which deployment —
+   because one deployment hosts both trusted and untrusted conversations.
 3. **The daemon decides attribution.** Model-declared authorship is discarded on every write, the same way `app` and
    `conversation_id` already are (the connection decides, never the payload). Attribution is a function of where the
    conversation sits, stamped by the daemon.
@@ -67,16 +73,21 @@ memory is the persistence that outlives the session.
 
 ### Permission classes
 
-| Lineage                                          | Writes                                           | Attribution           |
-| ------------------------------------------------ | ------------------------------------------------ | --------------------- |
-| Depth 0 — the session the human types in         | Full write surface                               | Human voice, as today |
-| Depth ≥ 1 — driven, under a human root           | Full write surface                               | Agent chain           |
-| No human at the root (webhook bot, bare scripts) | `memory_remember` only, observation-class labels | Agent chain           |
+| Lineage                                          | Writes                                                                   | Attribution           |
+| ------------------------------------------------ | ------------------------------------------------------------------------ | --------------------- |
+| Depth 0 — the session the human types in         | Full write surface                                                       | Human voice, as today |
+| Depth ≥ 1 — driven, under a human root           | Full write surface                                                       | Agent chain           |
+| No human at the root (webhook bot, bare scripts) | `memory_remember` (observation-class labels) and `rule_feedback` grading | Agent chain           |
 
 Refused for every non-human-anchored conversation: `memory_update`, `memory_forget`, `memory_mark_checked`,
-`persona_codify`, `persona_update`, `persona_reinforce`, `rule_codify`, `rule_forget`, `rule_feedback`, `tool_rule_add`,
-`tool_rule_remove` — everything that steers future behavior, mutates human rows by id, or skews the graded rules. A
-write with no conversation at all (bare scripts) is unanchored and refused, except for the observation grant above.
+`persona_codify`, `persona_update`, `persona_reinforce`, `rule_codify`, `rule_forget`, `tool_rule_add`,
+`tool_rule_remove` — everything that steers future behavior, mutates human rows by id, or skews the graded rules.
+Grading a rule (`rule_feedback`) skews the graded rules too — a grade on any rule id, surfaced or not, moves the rule's
+confirm/disconfirm counters, the ones the rule engine's confidence read uses, so an unanchored grading storm can
+suppress a rule everywhere the sync reaches — and it passes the gate anyway: the operator's 2026-12-04 ruling ("grading
+should be allowed regardless") consciously accepts that channel, because grading is how a session reports whether a rule
+applied. A write with no conversation at all (bare scripts) is unanchored and refused, except for the two carve-outs
+above: the observation grant and grading.
 
 The refusal is a `ToolError` at the daemon's tool-call gate (where the calling client is already resolved) stating the
 policy, so the calling agent learns why instead of guessing.

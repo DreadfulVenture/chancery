@@ -474,7 +474,14 @@ TOOLS_WITH_APP = frozenset(
 # The write surface for lineage-gated access (PRD
 # 20261114-lineage-gated-writes): every tool that changes stored state or
 # steers future behavior. Reading is open; these gate on the calling
-# conversation's lineage. entity_observe stays out on purpose: it is the
+# conversation's lineage. rule_feedback stays out on purpose: a grade
+# appends a feedback row and moves the graded rule's confirm/disconfirm
+# counters — the counters the rule engine's confidence read uses, and
+# they ship over the sync, so a grading storm can suppress a rule beyond
+# this host. The operator's 2026-12-04 ruling ("grading should be allowed
+# regardless") accepts that channel: grading is how a session reports
+# whether a rule applied, and the gate stays open.
+# entity_observe stays out on purpose: it is the
 # entity directory's observation write (PRD 20261023), and an observation
 # is dated, stamped with the session that wrote it, and never folds into
 # a project's knowledge base — the same observational value the
@@ -493,7 +500,6 @@ WRITE_TOOLS = frozenset(
         "persona_reinforce",
         "rule_codify",
         "rule_forget",
-        "rule_feedback",
         "tool_rule_add",
         "tool_rule_remove",
         "tool_rule_promote",

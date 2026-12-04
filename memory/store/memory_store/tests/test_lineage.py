@@ -243,7 +243,6 @@ class LineageGateTests(unittest.TestCase):
             ("memory_forget", {"table": "agent_memory", "id": "m1"}),
             ("persona_codify", {"topic": "t", "rule": "r"}),
             ("rule_forget", {"rule_id": 1}),
-            ("rule_feedback", {"rule_id": 1, "signal": "confirm"}),
             ("tool_rule_remove", {"rule_id": "tr_x"}),
             ("entity_save", {"kind": "human", "display_name": "Jane Doe"}),
             ("entity_merge", {"id": "e1", "into": "e2"}),
@@ -255,6 +254,87 @@ class LineageGateTests(unittest.TestCase):
                         name, {**arguments, "conversation_id": "bot"}, connection_initiator="agent"
                     )
                 self.assertIn("human-started", str(caught.exception))
+
+    def test_an_unanchored_caller_grades_but_still_cannot_steering_write(self):
+        """Grading reports whether a surfaced rule applied (DV-675,
+        2026-12-04: grading should be allowed regardless), so it passes
+        the lineage gate like a read; a steering write from the same
+        conversation class is still refused."""
+        self.fixture.session("hum", initiator="human")
+        rule = self.fixture.call(
+            "rule_codify",
+            {
+                "situation": "committing",
+                "statement": "run the hooks",
+                "grader": "agent",
+                "stance": "prescriptive",
+                "conversation_id": "hum",
+            },
+            connection_initiator="human",
+        )
+        self.fixture.session("bot", initiator="agent")
+        result = self.fixture.call(
+            "rule_feedback",
+            {"rule_id": rule["rule_id"], "signal": "confirm", "conversation_id": "bot"},
+            connection_initiator="agent",
+        )
+        self.assertEqual(result["status"], "ok")
+        row = self.store.conn.execute(
+            "SELECT confirm_count FROM situational_rules WHERE id = ?", (rule["rule_id"],)
+        ).fetchone()
+        self.assertEqual(row["confirm_count"], 1.0)
+        with self.assertRaises(ToolError) as caught:
+            self.fixture.call(
+                "rule_codify",
+                {
+                    "situation": "deploying",
+                    "statement": "check first",
+                    "grader": "agent",
+                    "stance": "prescriptive",
+                    "conversation_id": "bot",
+                },
+                connection_initiator="agent",
+            )
+        self.assertIn("human-started", str(caught.exception))
+
+    def test_an_absent_conversation_grades_but_still_cannot_steering_write(self):
+        """Bare scripts ride the same set-membership branch as an
+        unanchored conversation (DV-675): grading needs no conversation
+        at all, and a steering write from the absent class is still
+        refused — with the unregistered message, not the unanchored
+        one."""
+        self.fixture.session("hum", initiator="human")
+        rule = self.fixture.call(
+            "rule_codify",
+            {
+                "situation": "committing",
+                "statement": "run the hooks",
+                "grader": "agent",
+                "stance": "prescriptive",
+                "conversation_id": "hum",
+            },
+            connection_initiator="human",
+        )
+        result = self.fixture.call(
+            "rule_feedback", {"rule_id": rule["rule_id"], "signal": "confirm"}
+        )
+        self.assertEqual(result["status"], "ok")
+        row = self.store.conn.execute(
+            "SELECT confirm_count FROM situational_rules WHERE id = ?", (rule["rule_id"],)
+        ).fetchone()
+        self.assertEqual(row["confirm_count"], 1.0)
+        with self.assertRaises(ToolError) as caught:
+            self.fixture.call(
+                "rule_codify",
+                {
+                    "situation": "deploying",
+                    "statement": "check first",
+                    "grader": "agent",
+                    "stance": "prescriptive",
+                    "conversation_id": "ghost",
+                },
+            )
+        self.assertIn("not registered", str(caught.exception))
 
     def test_unanchored_entity_observations_are_granted(self):
         """entity_observe rides the observation grant (PRD 20261023 with
