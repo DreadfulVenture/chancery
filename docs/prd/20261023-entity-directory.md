@@ -148,7 +148,8 @@ An alias is unique on `(type, instance, value)` among current aliases. Per type:
 - `slack`: the member id, not the display handle, which changes. `instance` is the team id.
 - `linear`, `jira`: the user id within the workspace or site named in `instance`.
 - `email`: lowercased only. Dots and `+tags` are left alone; folding them would merge addresses that are not the same.
-- `name`: never unique. A name lookup returns candidates and never resolves on its own.
+- `name`: never unique. A name lookup returns candidates; a single match comes back with the entry and a hint to say
+  which was meant.
 - `signature`: agents only, never unique. Matched against a comment's text, not by equality:
   - both sides are case-folded, whitespace is collapsed, and markdown emphasis and quote marks are stripped;
   - quoted lines (starting with `>`) are dropped first, so a person quoting their agent's comment is not attributed to
@@ -220,7 +221,8 @@ row.
 The directory owns its own tool prefix, `entity_`; no `memory_*` tool reaches into the directory. This section is the
 requirement the six `entity_*` tools meet. The daemon serves these tools under their short names, and the opencode
 client decorates every tool of this server with its `memory_` prefix, so an opencode session sees `memory_entity_save`
-and friends; the short names below are shorthand.
+and friends; the short names below are shorthand. Read responses carry `acts_for` as an object (the id and display
+name); a write response echoes the id the caller named.
 
 - `entity_save`: create an entry, rename it, change `acts_for`, add and remove aliases as explicit lists, restore a
   forgotten entry. Never a full replace: an agent resaving from a partial view would silently drop aliases.

@@ -90,6 +90,26 @@ test("a seat-denied session's memory writes refuse at the client layer", async (
         /memory writes are denied/,
         "the denied session's update refused at the hook",
       );
+      // The entity directory's writes teach the same store, so the
+      // seat's denial covers every MEMORY_WRITE_TOOLS member: the four
+      // entity tools refuse here too, not only at the daemon's gate.
+      for (const tool of [
+        "memory_entity_save",
+        "memory_entity_merge",
+        "memory_entity_observe",
+        "memory_entity_forget",
+      ]) {
+        await assert.rejects(
+          fire(toolHooks, "execute.before", {
+            sessionID: "s-denied",
+            id: `c-entity-${tool}`,
+            tool,
+            input: { kind: "human", display_name: "X" },
+          }),
+          /memory writes are denied/,
+          `${tool} refused at the hook for the denied seat`,
+        );
+      }
       await fire(toolHooks, "execute.before", {
         sessionID: "s-denied",
         id: "c3",

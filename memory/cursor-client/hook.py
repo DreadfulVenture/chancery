@@ -157,6 +157,10 @@ CWD_TOOLS = frozenset(
         "tool_rule_add",
         "tool_rule_lookup",
         "tool_rule_copy",
+        "entity_save",
+        "entity_merge",
+        "entity_observe",
+        "entity_forget",
     }
 )
 
@@ -186,6 +190,13 @@ CONVERSATION_TOOLS = frozenset(
         "memory_recall",
         "memory_list",
         "memory_find_conversations",
+        # The entity directory's writes: their rows record the session
+        # that wrote them, and entity_observe rides the observation
+        # grant (outside WRITE_TOOLS) while still recording its session.
+        "entity_save",
+        "entity_merge",
+        "entity_observe",
+        "entity_forget",
         # Not a write: the conversation is how knowledge_read finds the facts
         # deferred at session start.
         "knowledge_read",

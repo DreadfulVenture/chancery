@@ -100,6 +100,9 @@ test("injects cwd into recall and codify calls", async () => {
         "memory_memory_recall",
         "memory_rule_codify",
         "memory_entity_save",
+        "memory_entity_merge",
+        "memory_entity_observe",
+        "memory_entity_forget",
       ]) {
         const call = await fire(toolHooks, "execute.before", {
           tool,

@@ -334,6 +334,32 @@ class SaveCreateTests(EntityCommands):
                 acts_for=absorbed["id"],
             )
 
+    def test_a_signature_alias_goes_on_an_agent_only(self):
+        """The PRD: signatures are agents only. Both add paths refuse —
+        create and update — and name the kind that was given."""
+        with self.assertRaisesRegex(
+            ToolError, "a signature alias goes on an agent only; this entry is a human"
+        ):
+            self.jane(add_aliases=[{"type": "signature", "value": "Thanks, Jane"}])
+        jane = self.jane()
+        with self.assertRaisesRegex(
+            ToolError, "a signature alias goes on an agent only; this entry is a human"
+        ):
+            self.call(
+                "entity_save",
+                id=jane["id"],
+                add_aliases=[{"type": "signature", "value": "Thanks, Jane"}],
+            )
+        with self.assertRaisesRegex(
+            ToolError, "a signature alias goes on an agent only; this entry is a bot"
+        ):
+            self.call(
+                "entity_save",
+                kind="bot",
+                display_name="CI",
+                add_aliases=[{"type": "signature", "value": "CI is running"}],
+            )
+
     def test_nothing_creates_an_entry_except_an_explicit_create(self):
         with self.assertRaises(ToolError):
             self.call(
@@ -487,7 +513,7 @@ class SaveUpdateTests(EntityCommands):
         with self.assertRaisesRegex(
             ToolError,
             f"restoring {jane['id']} would give github:jdoe to two current entries "
-            f"\\(also {override['id']}\\)",
+            f"\\(also {override['id']}\\). Remove the alias from {override['id']} first",
         ):
             self.call("entity_save", id=jane["id"], restore=True)
 
@@ -817,6 +843,45 @@ class GetTests(EntityCommands):
         self.assertEqual(result["matched_signature"], "Reviewbot is thinking on behalf of Jane")
         self.assertNotIn("hint", result)
 
+    def test_name_suggestions_skip_merged_away_entries(self):
+        """The candidate search reads the same current view find does:
+        a merged-away id is a redirect, never a suggestion."""
+        jane, _dupe = self.merged_dupe()
+        result = self.call("entity_get", alias={"type": "github", "value": "jdoe2"})
+        self.assertEqual(result["candidates"], [{"id": jane["id"], "display_name": "Jane Doe"}])
+
+    def test_read_responses_carry_acts_for_as_an_object(self):
+        """One form everywhere an agent is read: id and display name.
+        A write response echoes the id the caller named."""
+        jane = self.jane()
+        agent = self.agent_for(jane["id"])
+        self.assertEqual(agent["acts_for"], jane["id"])
+        survivor = {"id": jane["id"], "display_name": "Jane Doe"}
+        read = self.call("entity_get", id=agent["id"])
+        self.assertEqual(read["acts_for"], survivor)
+        with_text = self.call(
+            "entity_get",
+            alias={"type": "github", "value": "jdoe"},
+            text="Reviewbot is thinking on behalf of Jane. Approved.",
+        )
+        self.assertEqual(with_text["speaker"]["acts_for"], survivor)
+        found = self.call("entity_find", query="reviewbot")
+        self.assertEqual(found["results"][0]["acts_for"], survivor)
+
+    def test_two_matching_signatures_resolve_deterministically(self):
+        """Two agents of one human whose signatures both match resolve
+        oldest first, the order the agents listing shows — never row
+        order's coin flip."""
+        jane = self.jane()
+        first = self.agent_for(jane["id"])
+        self.agent_for(jane["id"], display_name="Reviewbot II")
+        result = self.call(
+            "entity_get",
+            alias={"type": "github", "value": "jdoe"},
+            text="Reviewbot is thinking on behalf of Jane. Approved.",
+        )
+        self.assertEqual(result["speaker"]["id"], first["id"])
+
     def test_an_agent_posting_from_its_own_account_spoke_itself(self):
         jane = self.jane()
         agent = self.agent_for(jane["id"])
@@ -877,9 +942,17 @@ class GetTests(EntityCommands):
     def test_a_merged_away_id_read_lands_on_the_target(self):
         """All three read paths land on the same entry: a merged-away id
         reads as the entry it became, with the target's name, aliases
-        and observations."""
-        jane, dupe = self.merged_dupe()
+        and observations. The observation predates the merge — a
+        post-merge observe of the redirect id is refused."""
+        jane = self.jane()
+        dupe = self.call(
+            "entity_save",
+            kind="human",
+            display_name="J. Doe",
+            add_aliases=[{"type": "email", "value": "j@example.com"}],
+        )
         self.call("entity_observe", entity=dupe["id"], content="Dense prose works.")
+        self.call("entity_merge", id=dupe["id"], into=jane["id"])
         read = self.call("entity_get", id=dupe["id"])
         self.assertEqual(read["id"], jane["id"])
         self.assertEqual(read["display_name"], "Jane Doe")
@@ -994,6 +1067,7 @@ class FindTests(EntityCommands):
         self.assertEqual(row["matched"], "name: Jane Doe")
         self.assertEqual(row["aliases"], ["github:jdoe", "name:Jane Doe"])
         self.assertIn("A name never resolves on its own", result["hint"])
+        self.assertIn("One match: use it and say which", result["hint"])
 
     def test_a_handle_search_matches_any_part_of_it(self):
         self.jane()
@@ -1053,6 +1127,8 @@ class FindTests(EntityCommands):
         result = self.call("entity_find", query="jane")
         agent_row = next(row for row in result["results"] if row["kind"] == "agent")
         self.assertEqual(agent_row["matched"], "signature: Reviewbot is thinking on behalf of Jane")
+        # The signature identified the agent mechanically: no name hint.
+        self.assertNotIn("hint", result)
 
 
 class MergeTests(EntityCommands):
@@ -1137,6 +1213,17 @@ class ObserveTests(EntityCommands):
         jane = self.jane()
         result = self.call("entity_observe", entity=jane["id"], content="x" * 1200)
         self.assertEqual(result["status"], "ok")
+
+    def test_observing_a_merged_away_id_refuses(self):
+        """The three writes agree a redirect id is not addressable; the
+        read chain-resolves, so nothing is lost by aiming at the target."""
+        jane, dupe = self.merged_dupe()
+        with self.assertRaisesRegex(
+            ToolError,
+            f"{dupe['id']} is merged away into {jane['id']}; observe {jane['id']} instead",
+        ):
+            self.call("entity_observe", entity=dupe["id"], content="Dense prose works.")
+        self.assertEqual(self.call("entity_get", id=jane["id"])["observations"], [])
 
     def test_replaces_adds_and_removes_in_the_same_call(self):
         jane = self.jane()

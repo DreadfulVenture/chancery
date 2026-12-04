@@ -3,9 +3,10 @@ Tools): save, get, find, merge, observe, forget.
 
 The daemon enforces no argument schemas beyond the pydantic models, so
 every handler validates its own arguments and refuses with the valid
-values named: kinds, alias types and relation verbs are fixed sets
-(ENTITY_KINDS, ENTITY_ALIAS_TYPES, ENTITY_RELATION_VERBS), and a value
-outside them is the caller's mistake to correct, never a row to store.
+values named: kinds, alias types and relation verbs are fixed sets in
+the store (ENTITY_KINDS, ENTITY_ALIAS_TYPES, and the verbs beside
+them), and a value outside them is the caller's mistake to correct,
+never a row to store.
 
 Trust split (PRD 20261114-lineage-gated-writes): entity_observe rides
 the observation grant — an unanchored caller keeps observational value,
@@ -338,6 +339,20 @@ def _entity_exists(ctx: ToolContext, entity_id: str) -> bool:
     )
 
 
+def _require_addressable(ctx: ToolContext, entity_id: str, verb: str) -> None:
+    """A redirect id is not addressable: every write refuses it, naming
+    the survivor, while reads chain-resolve and lose nothing. Silently
+    applying a write meant for the absorbed entry onto its target — a
+    rename especially — is the worse failure."""
+    entry = _current_entry(ctx, entity_id)
+    if entry is not None and entry["final_id"] != entity_id:
+        raise ToolError(
+            f"{entity_id} is merged away into {entry['final_id']}; {verb} "
+            f"{entry['final_id']} instead, or undo the merge first "
+            f"(entity_merge with id {entity_id} and undo: true)"
+        )
+
+
 def _display_name(ctx: ToolContext, entity_id: str) -> str | None:
     row = ctx.store.conn.execute(
         "SELECT display_name FROM current_entities WHERE id = ?", (entity_id,)
@@ -434,7 +449,7 @@ def _name_candidates(ctx: ToolContext, value: str, limit: int = 5) -> list[dict]
         aliases.setdefault(row["entity_id"], []).append((row["type"], row["value"]))
     matches = []
     for row in ctx.store.conn.execute(
-        "SELECT id, display_name FROM current_entities ORDER BY created_at, id"
+        "SELECT id, display_name FROM current_entities WHERE id = final_id ORDER BY created_at, id"
     ).fetchall():
         words = _words(row["display_name"])
         handles = []
@@ -618,7 +633,11 @@ def _entry_response(ctx: ToolContext, entity_id: str) -> dict:
     if conflicts := _relation_conflicts(ctx, entity_id):
         result["relation_conflicts"] = conflicts
     if entry["kind"] == "agent" and entry["acts_for"]:
-        result["acts_for"] = entry["acts_for"]
+        target = _current_entry(ctx, entry["acts_for"])
+        result["acts_for"] = {
+            "id": entry["acts_for"],
+            "display_name": target["display_name"] if target else None,
+        }
     if entry["kind"] == "human":
         # A conflict on an agent is visible here: who acts for this
         # human is what a two-machine acts_for race unsettles.
@@ -808,7 +827,8 @@ def _match_signature(ctx: ToolContext, human_final_id: str, text: str) -> tuple[
     for agent in ctx.store.conn.execute(
         "SELECT a.id, a.final_id FROM current_entities a "
         "JOIN current_entities h ON h.id = a.acts_for "
-        "WHERE h.final_id = ? AND a.id = a.final_id",
+        "WHERE h.final_id = ? AND a.id = a.final_id "
+        "ORDER BY a.created_at, a.id",
         (human_final_id,),
     ).fetchall():
         signatures = ctx.store.conn.execute(
@@ -866,7 +886,11 @@ def _resolve_speaker(ctx: ToolContext, entity_id: str, text: str) -> dict:
         "display_name": speaker["display_name"],
     }
     if speaker["kind"] == "agent" and speaker["acts_for"]:
-        speaker_fields["acts_for"] = speaker["acts_for"]
+        target = _current_entry(ctx, speaker["acts_for"])
+        speaker_fields["acts_for"] = {
+            "id": speaker["acts_for"],
+            "display_name": target["display_name"] if target else None,
+        }
     result["speaker"] = speaker_fields
     result["matched_signature"] = matched
     if hint:
@@ -904,7 +928,9 @@ def find(ctx: ToolContext, args: FindInput) -> dict:
             matched = _match_entry(ctx, row, query, alias_type)
             if matched is None:
                 continue
-            if matched[0] not in ("name", "signature"):
+            if matched[0] != "name":
+                # A signature identifies the agent mechanically, so the
+                # name hint does not follow it; only a name match does.
                 name_matched_only = False
         elif alias_type:
             holds = ctx.store.conn.execute(
@@ -917,9 +943,9 @@ def find(ctx: ToolContext, args: FindInput) -> dict:
     result = {"status": "ok", "count": len(results), "results": results}
     if query and (not results or name_matched_only):
         result["hint"] = (
-            "A name never resolves on its own. One human matched: use it and say "
-            "which. Several: ask the user which one. None: say so; do not create "
-            "an entry from a bare name."
+            "A name never resolves on its own. One match: use it and say which. "
+            "Several: ask the user which one. None: say so; do not create an entry "
+            "from a bare name."
         )
     return result
 
@@ -979,6 +1005,8 @@ def _save_new(ctx: ToolContext, args: SaveInput, session: dict, created_at: str)
         if key not in aliases:
             aliases.append(key)
     for a_type, instance, value in aliases:
+        if a_type == "signature" and kind != "agent":
+            raise ToolError(f"a signature alias goes on an agent only; this entry is a {kind}")
         _check_alias_addable(ctx, a_type, instance, value, args.override_confirmation)
     entity_id = _mint("e")
     _apply(
@@ -1046,7 +1074,8 @@ def _save_new(ctx: ToolContext, args: SaveInput, session: dict, created_at: str)
 
 def _check_restore(ctx: ToolContext, entity_id: str) -> None:
     """A restore is refused when one of the entry's unique aliases has
-    since gone to a current entry; the refusal points at merging."""
+    since gone to a current entry; the refusal names the real way out,
+    since the restore itself is what is refused."""
     rows = ctx.store.conn.execute(
         "SELECT type, instance, value FROM entity_aliases "
         "WHERE entity_id = ? AND deleted_at IS NULL",
@@ -1060,8 +1089,8 @@ def _check_restore(ctx: ToolContext, entity_id: str) -> None:
             named = ", ".join(holders)
             raise ToolError(
                 f"restoring {entity_id} would give {row['type']}:{row['value']} to two "
-                f"current entries (also {named}). Restore it and merge one into the "
-                f"other, or remove the alias from {named} first"
+                f"current entries (also {named}). Remove the alias from {named} first "
+                f"(entity_save with id {named} and remove_aliases), then restore"
             )
 
 
@@ -1076,11 +1105,7 @@ def _acts_for_target(ctx: ToolContext, ref: EntryRef) -> str:
     target = _current_entry(ctx, target_id)
     if target["kind"] != "human":
         raise ToolError(f"acts_for must resolve to a human; {target_id} is a {target['kind']}")
-    if target["final_id"] != target_id:
-        raise ToolError(
-            f"{target_id} is merged away into {target['final_id']}; set acts_for to "
-            f"{target['final_id']} instead, or undo the merge first"
-        )
+    _require_addressable(ctx, target_id, "set acts_for to")
     return target_id
 
 
@@ -1101,12 +1126,13 @@ def _alias_row_owner_matches(ctx: ToolContext, entity_id: str, where: str, param
 
 
 def _prepared_adds(
-    ctx: ToolContext, entity_id: str, shapes: list[AliasShape], override: bool
+    ctx: ToolContext, entity_id: str, kind: str, shapes: list[AliasShape], override: bool
 ) -> list[tuple[str, str, str]]:
     """The alias adds that survive the write-time checks, in list order:
     normalized, deduped within the list (a create has no holder yet, so
-    the uniqueness check cannot catch a repeated shape), skipping what
-    the entry already displays through the current view, and refused
+    the uniqueness check cannot catch a repeated shape), refused for a
+    signature on a non-agent (the PRD: agents only), skipping what the
+    entry already displays through the current view, and refused
     otherwise — before any record ships, so a refused save applies
     nothing."""
     normalized: list[tuple[str, str, str]] = []
@@ -1116,6 +1142,8 @@ def _prepared_adds(
             normalized.append(key)
     prepared = []
     for a_type, instance, value in normalized:
+        if a_type == "signature" and kind != "agent":
+            raise ToolError(f"a signature alias goes on an agent only; this entry is a {kind}")
         held = _alias_row_owner_matches(
             ctx, entity_id, "type = ? AND instance = ? AND value = ?", (a_type, instance, value)
         )
@@ -1174,16 +1202,7 @@ def _save_existing(
                 f'entity_save {{"id": "{entity_id}", "restore": true}}'
             )
         raise ToolError(f"no current entry {entity_id!r}")
-    if entry["final_id"] != entity_id:
-        # The view keeps a row for a merged-away id, and silently
-        # applying a save meant for the absorbed entry onto its target —
-        # a rename especially — is the worse failure. Refuse with both
-        # ways out instead of resolving through the chain.
-        raise ToolError(
-            f"{entity_id} is merged away into {entry['final_id']}; save against "
-            f"{entry['final_id']} instead, or undo the merge first (entity_merge "
-            f"with id {entity_id} and undo: true)"
-        )
+    _require_addressable(ctx, entity_id, "save against")
     if (args.kind or "").strip():
         raise ToolError(f"kind never changes; forget {entity_id} and create the right kind")
     if args.acts_for is not None and entry["kind"] != "agent":
@@ -1193,7 +1212,9 @@ def _save_existing(
     # alias applies nothing, rather than half-landing the rename.
     new_name = (args.display_name or "").strip()
     new_target = _acts_for_target(ctx, args.acts_for) if args.acts_for is not None else ""
-    adds = _prepared_adds(ctx, entity_id, args.add_aliases, args.override_confirmation)
+    adds = _prepared_adds(
+        ctx, entity_id, entry["kind"], args.add_aliases, args.override_confirmation
+    )
     removals = _prepared_removals(ctx, entity_id, args.remove_aliases)
     if new_name and new_name != (entry["display_name"] or ""):
         _apply(
@@ -1368,6 +1389,7 @@ def observe(ctx: ToolContext, args: ObserveInput) -> dict:
     session = _session(ctx, args)
     created_at = _stamp()
     entity_id = _resolve_ref(ctx, args.entity, param="entity")
+    _require_addressable(ctx, entity_id, "observe")
     content = (args.content or "").strip()
     if not content:
         raise ToolError("an observation needs content")
@@ -1442,16 +1464,7 @@ def forget(ctx: ToolContext, args: ForgetInput) -> dict:
         if _entity_exists(ctx, row_id):
             raise ToolError(f"{row_id} is already forgotten")
         raise ToolError(f"no current entry {row_id!r}")
-    entry = _current_entry(ctx, row_id)
-    if entry["final_id"] != row_id:
-        # Forgetting the redirect severs it: the survivor loses the
-        # merge-gathered aliases and observations. Forget the survivor,
-        # or undo the merge first.
-        raise ToolError(
-            f"{row_id} is merged away into {entry['final_id']}; forget "
-            f"{entry['final_id']} instead, or undo the merge first (entity_merge "
-            f"with id {row_id} and undo: true), then forget"
-        )
+    _require_addressable(ctx, row_id, "forget")
     session = _session(ctx, args)
     forget_id = _mint("f")
     ctx.store.forget_entity(row_id, forget_id=forget_id, created_at=_stamp(), session=session)
