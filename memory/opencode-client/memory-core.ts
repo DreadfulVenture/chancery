@@ -31,12 +31,20 @@ export const disposeOf = (
 };
 
 // The session hook payloads: prompt (read, and rewritten for the
-// coalesced delivery) and compaction (the note pushes into the hook's
-// system array).
+// coalesced delivery), compaction (the note pushes into the hook's
+// system array), and context (the request's tool map, read for the
+// heal leg's surface record).
 export type PromptHookEvent = { sessionID: string; prompt: { text: string } };
 export type CompactionHookEvent = {
   sessionID: string;
   system: Array<{ type: string; text: string }>;
+};
+// opencode v2.4.4 SessionContext (packages/plugin/src/effect/session.ts):
+// the model request under construction, `tools` keyed by the names the
+// request will offer.
+export type ContextHookEvent = {
+  sessionID: string;
+  tools?: Record<string, unknown>;
 };
 
 // The tool hook payload: before reads and overwrites input fields, after
@@ -156,6 +164,10 @@ interface HostSession {
   hook(
     name: "compaction",
     callback: (event: CompactionHookEvent) => unknown,
+  ): Promise<unknown>;
+  hook(
+    name: "context",
+    callback: (event: ContextHookEvent) => unknown,
   ): Promise<unknown>;
   hook(name: string, callback: (event: unknown) => unknown): Promise<unknown>;
   synthetic(input: {

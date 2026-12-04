@@ -12,7 +12,11 @@ import {
   type ToolHookEvent,
   asString,
 } from "./memory-core.ts";
-import type { McpHealSurface } from "./memory-mcp.ts";
+import {
+  memoryServerConfig,
+  recordSurfaceTools,
+  type McpHealSurface,
+} from "./memory-mcp.ts";
 import { createCore, type Core } from "./memory-capture.ts";
 import { formatSessionOpen } from "./memory-core.ts";
 
@@ -27,7 +31,7 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
   // methods on the activation scope captured at setup), so the handle
   // outlives any turn and the heal leg cycles it later.
   const registered = await ctx.mcp.transform((editor) => {
-    editor.set("memory", { type: "remote", url: core.mcpUrl });
+    editor.set("memory", memoryServerConfig(core.mcpUrl));
   });
   const dispose = disposeOf(registered);
   if (dispose) core.mcpHeal.mcpRegistration.current = { dispose };
@@ -43,6 +47,13 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
   // (PRJ-344, isDirectorDispatched): its block rides the waking prompt's own
   // inbox item, so the brief never waits behind one at a turn boundary.
   await ctx.session.hook("prompt", (event) => promptHook(ctx, core, event));
+
+  // The tool-surface record the heal leg reads: what the session's last
+  // model request actually carried. Recording only — the prompt hook
+  // owns the repair moment, and the next prompt acts on the record.
+  await ctx.session.hook("context", (event) =>
+    recordSurfaceTools(core.mcpHeal, event.tools),
+  );
 
   await ctx.session.hook("compaction", (event) => {
     const note = core.compacting(event.sessionID);
