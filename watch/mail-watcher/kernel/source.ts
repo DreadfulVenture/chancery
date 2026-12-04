@@ -98,9 +98,14 @@ export abstract class WatchSource implements WatchSourceContract {
 
   /**
    * Validate and canonicalize one register request. Bad arguments throw
-   * for the tool to surface — the error strings are the source's.
+   * for the tool to surface — the error strings are the source's. A
+   * source that validates against its external system at register (the
+   * PagerDuty service probe) may answer a promise; the kernel awaits
+   * it, and a throw reads the same.
    */
-  abstract normalize(req: RegisterRequest): WatchRowSeed;
+  abstract normalize(
+    req: RegisterRequest,
+  ): WatchRowSeed | Promise<WatchRowSeed>;
 
   // The kinds whose register reads a baseline page (the rest register
   // with nothing spent).

@@ -192,9 +192,12 @@ export interface WatchSource {
   claimGroupOf(kind: string): string | null;
   /**
    * Validate and canonicalize one register request. Bad arguments throw
-   * for the tool to surface — the error strings are the source's.
+   * for the tool to surface — the error strings are the source's. A
+   * source that validates against its external system at register (the
+   * PagerDuty service probe) may answer a promise; the kernel awaits it,
+   * and a throw reads the same.
    */
-  normalize(req: RegisterRequest): WatchRowSeed;
+  normalize(req: RegisterRequest): WatchRowSeed | Promise<WatchRowSeed>;
   /**
    * The register-time baseline read, when the kind has one (the
    * Forgejo source's pr-reviews): the events the source already carries

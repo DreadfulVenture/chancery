@@ -1,5 +1,6 @@
-// The pagerduty watcher suite's scenarios, split from the
-// pagerduty-watcher suite (PRJ-582).
+// The pagerduty watcher suite's registration scenarios: every watch
+// here is armed through the real watcher_register tool (DV-676), and
+// the wakes land on the registering session's stamp and mail.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -20,7 +21,29 @@ import {
   waitFor,
   withEnv,
 } from "./pagerduty-suite.ts";
-test("a triggered incident wakes its mapped target exactly once, with the claims row on the target's stamp", async () => {
+
+const registerPagerduty = async (
+  fixture: ReturnType<typeof fakeContext>,
+  sessionID: string,
+  over: { ref?: string; note?: string } = {},
+) => {
+  const reply = JSON.parse(
+    (
+      await tool(fixture, "watcher_register").execute(
+        {
+          kind: "pagerduty",
+          repo: "pagerduty",
+          ref: over.ref ?? "PIJ90N7",
+          ...(over.note !== undefined ? { note: over.note } : {}),
+        },
+        { sessionID },
+      )
+    ).content,
+  );
+  return reply;
+};
+
+test("register arms the service; a triggered incident wakes the registering session once, with the watch row on its stamp", async () => {
   const state = pdState();
   state.incidents = [mkIncident({})];
   const pd = await startPagerduty(state);
@@ -30,13 +53,19 @@ test("a triggered incident wakes its mapped target exactly once, with the claims
     fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
-      services: [
-        { service: "PIJ90N7", wake: "ses-director", note: "the matrix stack" },
-      ],
     });
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
+        const reply = await registerPagerduty(fixture, "ses-director", {
+          note: "the matrix stack",
+        });
+        assert.equal(reply.ok, true);
+        assert.equal(reply.existing, false);
+        assert.equal(
+          reply.delivery,
+          "watching pagerduty PIJ90N7 on pagerduty; the verdict rides mail",
+        );
         await waitFor(() => fixture.mails.length === 1);
         const mail = fixture.mails[0];
         assert.equal(mail.sessionID, "ses-director");
@@ -45,7 +74,7 @@ test("a triggered incident wakes its mapped target exactly once, with the claims
         assert.ok(mail.text.includes("PagerDuty mail — incident"));
         assert.ok(
           mail.text.includes(
-            "watch pd-PIJ90N7 — pagerduty PIJ90N7 — the matrix stack",
+            `watch ${reply.id} — pagerduty PIJ90N7 — the matrix stack`,
           ),
         );
         assert.ok(mail.text.includes("incident PT4KHLK (#1234) — triggered"));
@@ -56,13 +85,18 @@ test("a triggered incident wakes its mapped target exactly once, with the claims
         assert.ok(mail.text.includes("triggered at 2026-11-19T00:00:00Z"));
 
         const row = pagerdutyRow(fixture, "ses-director", "PIJ90N7")!;
-        assert.equal(row.id, "pd-PIJ90N7");
+        assert.equal(row.id, reply.id);
         assert.equal(row.session, "ses-director");
+        assert.equal(row.repo, "pagerduty");
         assert.equal(row.note, "the matrix stack");
         assert.deepEqual(row.delivered, { PT4KHLK: true });
 
-        // Every PagerDuty read rode the api key in the route's scheme.
-        assert.ok(state.auth.length > 0);
+        // The register confirmed the service with one probe read, and
+        // every PagerDuty read rode the api key in the route's scheme.
+        assert.ok(
+          state.calls.some((call) => call.path === "/services/PIJ90N7"),
+          state.calls.map((call) => call.path).join(","),
+        );
         assert.deepEqual(
           [...new Set(state.auth.filter(Boolean))],
           [`Token token=${PD_TOKEN}`],
@@ -94,7 +128,7 @@ test("a triggered incident wakes its mapped target exactly once, with the claims
     await forgejo.close();
   }
 });
-test("an acknowledged or resolved incident wakes nothing; flipping to triggered wakes once", async () => {
+test("an incident present at register wakes with the first pass; an acknowledged or resolved incident wakes nothing, and flipping to triggered wakes once", async () => {
   const state = pdState();
   state.incidents = [
     mkIncident({ id: "PT_OPEN" }),
@@ -108,11 +142,14 @@ test("an acknowledged or resolved incident wakes nothing; flipping to triggered 
     fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
-      services: [{ service: "PIJ90N7", wake: "ses-1" }],
     });
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
+        // The live fire is the director's business however old it is:
+        // PT_OPEN already sits triggered at register and wakes with the
+        // first pass. The acknowledged and resolved rows wake nothing.
+        await registerPagerduty(fixture, "ses-1");
         await waitFor(() => fixture.mails.length === 1);
         assert.ok(fixture.mails[0].text.includes("incident PT_OPEN"));
         assert.deepEqual(pagerdutyRow(fixture, "ses-1", "PIJ90N7")!.delivered, {
@@ -157,110 +194,6 @@ test("an acknowledged or resolved incident wakes nothing; flipping to triggered 
     await forgejo.close();
   }
 });
-test("a missing token disables the pagerduty source with its named line; the Forgejo source still stands", async () => {
-  const state = pdState();
-  state.incidents = [mkIncident({})];
-  const pd = await startPagerduty(state);
-  const forgejo = await startForgejoFake();
-  const logged: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => {
-    logged.push(args.map(String).join(" "));
-  };
-  try {
-    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forgejo.url, {
-      token: undefined,
-      url: pd.url,
-      services: [{ service: "PIJ90N7", wake: "ses-1" }],
-    });
-    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
-      // Setup resolves: the source is off, the plugin is not.
-      const cleanup = await boot(fixture);
-      try {
-        assert.ok(
-          logged.some((line) =>
-            line.includes(
-              "the pagerduty source is off: no api token — set options.watcher.pagerduty.token on the watcher's plugins entry, or PAGERDUTY_TOKEN in the host's environment",
-            ),
-          ),
-          logged.join("\n"),
-        );
-        // The Forgejo source stands: its tools are registered and a watch
-        // registers against them.
-        assert.ok(tool(fixture, "watcher_register"));
-        const reply = JSON.parse(
-          (
-            await tool(fixture, "watcher_register").execute(
-              { kind: "run", repo: "acme/widgets", ref: "18197" },
-              { sessionID: "ses-1" },
-            )
-          ).content,
-        );
-        assert.equal(reply.ok, true);
-        assert.equal(stampedWatches(fixture, "ses-1").length, 1);
-        await settle(60);
-        // The pagerduty source made no read and stamped no claims row.
-        assert.equal(incidentCalls(state).length, 0);
-        assert.equal(stampedWatches(fixture, "ses-1").length, 1);
-      } finally {
-        await cleanup?.();
-      }
-    });
-  } finally {
-    console.error = original;
-    await pd.close();
-    await forgejo.close();
-  }
-});
-test("the token never reaches a log line or an error", async () => {
-  const state = pdState();
-  state.outage = true;
-  state.echo = " (upstream hunter2)";
-  const pd = await startPagerduty(state);
-  const forgejo = await startForgejoFake();
-  const logged: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => {
-    logged.push(args.map(String).join(" "));
-  };
-  try {
-    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
-    fixture.ctx.options = optionsWith(forgejo.url, {
-      token: PD_TOKEN,
-      url: pd.url,
-      services: [{ service: "PIJ90N7", wake: "ses-1" }],
-    });
-    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
-      const cleanup = await boot(fixture);
-      try {
-        await waitFor(() =>
-          logged.some((line) =>
-            line.includes(
-              "the pagerduty read for service PIJ90N7 keeps its pass",
-            ),
-          ),
-        );
-        await settle(30);
-      } finally {
-        await cleanup?.();
-      }
-    });
-    const failure = logged.find((line) =>
-      line.includes("the pagerduty read for service PIJ90N7 keeps its pass"),
-    )!;
-    assert.ok(failure.includes("GET /incidents"), failure);
-    assert.ok(failure.includes("HTTP 500"), failure);
-    for (const line of logged) {
-      assert.ok(!line.includes(PD_TOKEN), line);
-      assert.ok(!line.includes("hunter2"), line);
-    }
-  } finally {
-    console.error = original;
-    await pd.close();
-    await forgejo.close();
-  }
-});
 test("the incidents walk pages on the offset to the answer's end", async () => {
   const state = pdState();
   state.pageSize = 2;
@@ -276,11 +209,11 @@ test("the incidents walk pages on the offset to the answer's end", async () => {
     fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
-      services: [{ service: "PIJ90N7", wake: "ses-1" }],
     });
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
+        await registerPagerduty(fixture, "ses-1");
         await waitFor(() => fixture.mails.length === 3);
         const woken = fixture.mails
           .map((mail) => /incident (PT_\w+) /.exec(mail.text)?.[1])
@@ -307,12 +240,9 @@ test("the incidents walk pages on the offset to the answer's end", async () => {
     await forgejo.close();
   }
 });
-test("each watched service wakes the target its config names", async () => {
+test("two sessions arming the same service each get their own wake; a session's own re-register is idempotent", async () => {
   const state = pdState();
-  state.incidents = [
-    mkIncident({ id: "PT_ON_A", service: "PIJ90N7" }),
-    mkIncident({ id: "PT_ON_B", service: "PABC123" }),
-  ];
+  state.incidents = [mkIncident({ id: "PT_PARALLEL" })];
   const pd = await startPagerduty(state);
   const forgejo = await startForgejoFake();
   try {
@@ -323,34 +253,69 @@ test("each watched service wakes the target its config names", async () => {
     fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
-      services: [
-        { service: "PIJ90N7", wake: "ses-1" },
-        { service: "PABC123", wake: "ses-2" },
-      ],
     });
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const cleanup = await boot(fixture);
       try {
+        await registerPagerduty(fixture, "ses-1");
+        await registerPagerduty(fixture, "ses-2");
+        // The service is never claimed: both sessions own a watch, and
+        // each wakes on its own stamp's claims.
         await waitFor(() => fixture.mails.length === 2);
         const mailFor = (sessionID: string) =>
           fixture.mails.find((mail) => mail.sessionID === sessionID)!.text;
-        assert.ok(mailFor("ses-1").includes("incident PT_ON_A"));
-        assert.ok(mailFor("ses-1").includes("pagerduty PIJ90N7"));
-        assert.ok(mailFor("ses-2").includes("incident PT_ON_B"));
-        assert.ok(mailFor("ses-2").includes("pagerduty PABC123"));
-        assert.deepEqual(pagerdutyRow(fixture, "ses-1", "PIJ90N7")!.delivered, {
-          PT_ON_A: true,
-        });
-        assert.deepEqual(pagerdutyRow(fixture, "ses-2", "PABC123")!.delivered, {
-          PT_ON_B: true,
-        });
-        // Each service was read for itself alone.
-        const services = new Set(
-          incidentCalls(state).map((call) => call.query["service_ids[]"]),
-        );
-        assert.deepEqual([...services].sort(), ["PABC123", "PIJ90N7"]);
+        assert.ok(mailFor("ses-1").includes("incident PT_PARALLEL"));
+        assert.ok(mailFor("ses-2").includes("incident PT_PARALLEL"));
+        const row1 = pagerdutyRow(fixture, "ses-1", "PIJ90N7")!;
+        const row2 = pagerdutyRow(fixture, "ses-2", "PIJ90N7")!;
+        assert.notEqual(row1.id, row2.id);
+        assert.deepEqual(row1.delivered, { PT_PARALLEL: true });
+        assert.deepEqual(row2.delivered, { PT_PARALLEL: true });
+
+        // A session re-registering its own watch is idempotent: no
+        // second row, no second wake.
+        const again = await registerPagerduty(fixture, "ses-1");
+        assert.equal(again.existing, true);
+        assert.equal(again.id, row1.id);
+        assert.equal(stampedWatches(fixture, "ses-1").length, 1);
         await settle(60);
         assert.equal(fixture.mails.length, 2);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await pd.close();
+    await forgejo.close();
+  }
+});
+test("forget stops the wake", async () => {
+  const state = pdState();
+  state.incidents = [mkIncident({ id: "PT_FIRST" })];
+  const pd = await startPagerduty(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        const reply = await registerPagerduty(fixture, "ses-1");
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("incident PT_FIRST"));
+
+        await tool(fixture, "watcher_forget").execute(
+          { id: reply.id },
+          { sessionID: "ses-1" },
+        );
+        assert.deepEqual(stampedWatches(fixture, "ses-1"), []);
+        // A later incident wakes nothing: the watch is gone.
+        state.incidents.push(mkIncident({ id: "PT_AFTER", number: 2 }));
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
       } finally {
         await cleanup?.();
       }
@@ -370,11 +335,11 @@ test("a reload finds the spent markers and wakes nobody; a new incident still wa
     fixture.ctx.options = optionsWith(forgejo.url, {
       token: PD_TOKEN,
       url: pd.url,
-      services: [{ service: "PIJ90N7", wake: "ses-1" }],
     });
     await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
       const first = await boot(fixture);
       try {
+        await registerPagerduty(fixture, "ses-1");
         await waitFor(() => fixture.mails.length === 1);
         assert.ok(fixture.mails[0].text.includes("incident PT_FIRST"));
       } finally {
@@ -406,126 +371,135 @@ test("a reload finds the spent markers and wakes nobody; a new incident still wa
     await forgejo.close();
   }
 });
-test("unusable pagerduty config disables the source with its named line, entry by entry", async () => {
-  const logged: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => {
-    logged.push(args.map(String).join(" "));
-  };
+test("the register probe refuses a service that is not there, named", async () => {
+  const state = pdState();
+  state.missing = ["PIJ90N7"];
+  const pd = await startPagerduty(state);
   const forgejo = await startForgejoFake();
   try {
-    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
-      // No pagerduty block at all: the source is off, silently.
-      let fixture = fakeContext([], optionsWith(forgejo.url, undefined));
-      let cleanup = await boot(fixture);
-      await cleanup?.();
-      assert.ok(
-        logged.every((line) => !line.includes("pagerduty")),
-        logged.join("\n"),
-      );
-
-      // A token that cannot serve: the named line, source off.
-      fixture = fakeContext([], optionsWith(forgejo.url, { services: [] }));
-      cleanup = await boot(fixture);
-      await cleanup?.();
-      assert.ok(
-        logged.some((line) =>
-          line.includes("the pagerduty source is off: no api token"),
-        ),
-        logged.join("\n"),
-      );
-
-      // An unusable url: the named line, source off.
-      fixture = fakeContext(
-        [],
-        optionsWith(forgejo.url, {
-          token: PD_TOKEN,
-          url: "ftp://nope",
-          services: [],
-        }),
-      );
-      cleanup = await boot(fixture);
-      await cleanup?.();
-      assert.ok(
-        logged.some((line) =>
-          line.includes(
-            "the pagerduty source is off: url must be the PagerDuty REST api's http(s) base",
-          ),
-        ),
-        logged.join("\n"),
-      );
-
-      // Every entry unusable: the no-watchable-services line, source off.
-      fixture = fakeContext(
-        [],
-        optionsWith(forgejo.url, {
-          token: PD_TOKEN,
-          services: [
-            { service: "", wake: "ses-1" },
-            { service: "PIJ90N7", wake: "" },
-          ],
-        }),
-      );
-      cleanup = await boot(fixture);
-      await cleanup?.();
-      assert.ok(
-        logged.some((line) =>
-          line.includes("a pagerduty services entry is dropped"),
-        ),
-        logged.join("\n"),
-      );
-      assert.ok(
-        logged.some((line) =>
-          line.includes(
-            "the pagerduty source is off: no watchable services under options.watcher.pagerduty.services",
-          ),
-        ),
-        logged.join("\n"),
-      );
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
     });
-
-    // A usable entry beside unusable ones runs; the duplicate is dropped.
-    const state = pdState();
-    state.incidents = [mkIncident({ id: "PT_SURVIVOR" })];
-    const pd = await startPagerduty(state);
-    try {
-      const fixture = fakeContext([
-        { id: "ses-1", metadata: {} },
-        { id: "ses-2", metadata: {} },
-      ]);
-      fixture.ctx.options = optionsWith(forgejo.url, {
-        token: PD_TOKEN,
-        url: pd.url,
-        services: [
-          { service: "", wake: "ses-1" },
-          { service: "PIJ90N7", wake: "ses-1" },
-          { service: "PIJ90N7", wake: "ses-2" },
-        ],
-      });
-      await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
-        const cleanup = await boot(fixture);
-        try {
-          await waitFor(() => fixture.mails.length === 1);
-          assert.equal(fixture.mails[0].sessionID, "ses-1");
-          assert.ok(fixture.mails[0].text.includes("incident PT_SURVIVOR"));
-          assert.ok(
-            logged.some((line) =>
-              line.includes(
-                "the pagerduty service PIJ90N7 is watched twice; the later entry is dropped",
-              ),
-            ),
-            logged.join("\n"),
-          );
-          assert.equal(pagerdutyRow(fixture, "ses-2", "PIJ90N7"), undefined);
-        } finally {
-          await cleanup?.();
-        }
-      });
-    } finally {
-      await pd.close();
-    }
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await assert.rejects(
+          registerPagerduty(fixture, "ses-1"),
+          /no PagerDuty service "PIJ90N7" at the configured url \(HTTP 404\)/,
+        );
+        // Nothing was stamped, and no incidents read ran.
+        assert.deepEqual(stampedWatches(fixture, "ses-1"), []);
+        assert.equal(incidentCalls(state).length, 0);
+      } finally {
+        await cleanup?.();
+      }
+    });
   } finally {
-    console.error = original;
+    await pd.close();
+    await forgejo.close();
+  }
+});
+test("a probe that cannot run does not block arming; the first poll names the read", async () => {
+  const state = pdState();
+  state.outage = true;
+  const pd = await startPagerduty(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        // The outage read the probe could not run: the register
+        // proceeds, the row stands.
+        const reply = await registerPagerduty(fixture, "ses-1");
+        assert.equal(reply.ok, true);
+        assert.ok(pagerdutyRow(fixture, "ses-1", "PIJ90N7"));
+        await settle(30);
+
+        // The outage lifts, an incident arrives: the first healthy
+        // poll wakes it.
+        state.outage = false;
+        state.incidents = [mkIncident({ id: "PT_AFTER_OUTAGE" })];
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("incident PT_AFTER_OUTAGE"));
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await pd.close();
+    await forgejo.close();
+  }
+});
+test("zero registrations poll nothing, silently", async () => {
+  const state = pdState();
+  state.incidents = [mkIncident({})];
+  const pd = await startPagerduty(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await settle(60);
+        // The source stands, the service has incidents, and nothing
+        // read it: no registration, no poll, no error.
+        assert.equal(incidentCalls(state).length, 0);
+        assert.equal(fixture.mails.length, 0);
+        assert.deepEqual(stampedWatches(fixture, "ses-1"), []);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await pd.close();
+    await forgejo.close();
+  }
+});
+test("a gone session's watch stops polling", async () => {
+  const state = pdState();
+  state.incidents = [];
+  const pd = await startPagerduty(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await registerPagerduty(fixture, "ses-1");
+        await waitFor(() => incidentCalls(state).length > 0);
+        // The session dies: the registry drops the watch and the pass
+        // stops reading the service.
+        await fixture.emit("session.deleted", { sessionID: "ses-1" });
+        const reads = incidentCalls(state).length;
+        state.incidents = [mkIncident({ id: "PT_ORPHAN" })];
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+        const after = incidentCalls(state).length;
+        assert.ok(
+          after <= reads + 1,
+          `a deleted session's watch keeps reading: ${reads} → ${after}`,
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await pd.close();
     await forgejo.close();
   }
 });

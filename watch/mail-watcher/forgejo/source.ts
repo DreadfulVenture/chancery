@@ -65,10 +65,11 @@ const WATCH_KINDS = new Set([
   WAIT_REVIEW_KIND,
 ]);
 // The PagerDuty and Linear sources' claims rows (kinds "pagerduty" and
-// "linear") also ride the `chancery.watches` stamp — stamped on the
-// session the config names — but they are config-owned: the poll pass
-// re-ensures each of them from the config every pass, so adoption never
-// takes them into the registry, and the kinds above are all the
+// "linear") also ride the `chancery.watches` stamp — but only the
+// Linear rows are config-owned today: the poll pass re-ensures each of
+// them from the config every pass, so adoption never takes them into
+// the registry. The pagerduty rows register through the kernel since
+// DV-676 and adopt like any watch; the kinds above are all the
 // registry polls. No pass resets or rewrites the rows it does not
 // adopt — that is the claims row's at-most-once floor: adoption reads
 // without writing, every stamp write goes through the kernel's

@@ -95,8 +95,8 @@ export async function writeStamps(
 // session is gone (the stamp left with it). An unchanged array is still
 // an attempted write — the answer is then the array or false, never
 // null: a patch that finds its row already in the shape it wants returns
-// the array and lets the write commit (the pagerduty source's
-// failedWrites recovery re-attempts exactly that way).
+// the array and lets the write commit (the kernel's failedWrites
+// recovery re-attempts exactly that way).
 export async function patchStamps(
   ctx: KernelContext,
   debug: Debug,

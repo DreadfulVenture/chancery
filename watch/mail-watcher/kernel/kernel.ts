@@ -30,12 +30,14 @@
 //   is the source's own read, taken in prepare() BEFORE the stamp write
 //   — today's read-before-mark order, kept — and handed to render()
 //   opaque to the kernel.
-// - A not-yet-migrated source (PagerDuty this slice) rides as a legacy
-//   leg: it may write its own row family through the kernel's stamp
-//   machinery, exactly as it does today. The kernel never resets or
-//   rewrites the rows it does not adopt — a patch touches only the row
-//   it matched by id — so a legacy row's delivered markers stay its
-//   owner's, and nothing re-wakes.
+// - A source not yet on the contract (the Linear source this slice)
+//   rides as a legacy leg: it may write its own row family through the
+//   kernel's stamp machinery, exactly as it does today. The kernel never
+//   resets or rewrites the rows it does not adopt — a patch touches only
+//   the row it matched by id — so a legacy row's delivered markers stay
+//   its owner's, and nothing re-wakes. The PagerDuty source (DV-676)
+//   moved onto the contract; the rows its earlier config-mapped shape
+//   stamped adopt like any registration below, markers intact.
 //
 // The stamp is host-opaque and written back whole: a fresh read, the
 // watches subtree patched, the full record sent back — setMetadata

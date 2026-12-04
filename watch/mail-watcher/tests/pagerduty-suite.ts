@@ -6,21 +6,21 @@ import { patchStamps, readStamps } from "../index.ts";
 import { boot as harnessBoot } from "./watcher-harness.ts";
 import { PagerDutySource } from "../pagerduty/source.ts";
 
-// The PagerDuty source (PRJ-426) as the Forgejo watches' test file hosts
-// its side: setup() reads the operator's config — the Forgejo legs it
-// already carried, plus the pagerduty block (token, optional api url,
-// and the service-to-director mapping) — and polls the fake PagerDuty
-// REST server here on 127.0.0.1. The fake serves /incidents the way the
-// live route does: the service_ids[] filter is honored (each watched
-// service's read answers that service's incidents alone), the page size
-// clamps what the limit asked, and the `more` flag carries the walk's
-// end. The statuses[] filter is deliberately NOT honored — the fake
-// serves acknowledged and resolved rows beside triggered ones — so the
-// source's post-read filter is exercised too. The Forgejo legs the
-// watcher always runs beside this source answer from a loopback fake of
-// their own (startForgejoFake), so no test in this file dials DNS: every
-// fixture url is loopback, and no test leaves the loopback fakes or
-// writes outside tmpdir.
+// The PagerDuty source's test file hosts its side: a session registers
+// the watch through the real watcher_register tool (kind "pagerduty",
+// the service id as the ref) against the fake PagerDuty REST server
+// here on 127.0.0.1. The fake serves the routes the source reads the
+// way the live api does: /incidents honors the service_ids[] filter
+// (each service's read answers that service's incidents alone), the
+// page size clamps what the limit asked, the `more` flag carries the
+// walk's end; /services/{id} and /incidents/{id} answer the register
+// probe and the wake's detail read. The statuses[] filter is
+// deliberately NOT honored — the fake serves acknowledged and resolved
+// rows beside triggered ones — so the source's post-read filter is
+// exercised too. The Forgejo legs the watcher always runs beside this
+// source answer from a loopback fake of their own (startForgejoFake),
+// so no test in this file dials DNS: every fixture url is loopback, and
+// no test leaves the loopback fakes or writes outside tmpdir.
 
 type ToolDef = {
   name: string;
@@ -63,6 +63,8 @@ type PdState = {
   calls: Array<{ path: string; query: Record<string, string> }>;
   auth: string[];
   outage: boolean;
+  // Service ids the fake answers 404 for: the register probe's refusal.
+  missing: string[];
   // A status message the failures carry — the redaction test fills it.
   // It is the tripwire's channel (review 346's 16410): the client no
   // longer reads statusText, so the test's whole value is catching a
@@ -83,6 +85,7 @@ export function pdState(): PdState {
     calls: [],
     auth: [],
     outage: false,
+    missing: [],
     echo: "",
   };
 }
@@ -114,56 +117,76 @@ export async function startPagerduty(state: PdState) {
       path,
       query: Object.fromEntries(route.searchParams.entries()),
     });
-    if (path !== "/incidents") {
-      reject(404, "no such route");
+    if (path === "/incidents") {
+      const answer = () => {
+        // The service_ids[] filter rides the wire, honored like the live
+        // route; statuses[] is ignored so the watcher's post-read filter
+        // never leans on the wire's answer alone.
+        const service = route.searchParams.get("service_ids[]") ?? "";
+        const limit = Math.max(
+          1,
+          Math.min(
+            state.pageSize,
+            Number(route.searchParams.get("limit") ?? 100),
+          ),
+        );
+        const offset = Math.max(
+          0,
+          Number(route.searchParams.get("offset") ?? 0),
+        );
+        const matches = state.incidents.filter(
+          (row) => (row.service ?? "PIJ90N7") === service,
+        );
+        const windowed = matches.slice(offset, offset + limit);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            incidents: windowed.map(wireRow),
+            limit,
+            offset,
+            more: offset + limit < matches.length,
+          }),
+        );
+      };
+      if (state.delayMs) {
+        setTimeout(answer, state.delayMs);
+        return;
+      }
+      answer();
       return;
     }
-    const answer = () => {
-      // The service_ids[] filter rides the wire, honored like the live
-      // route; statuses[] is ignored so the watcher's post-read filter
-      // never leans on the wire's answer alone.
-      const service = route.searchParams.get("service_ids[]") ?? "";
-      const limit = Math.max(
-        1,
-        Math.min(
-          state.pageSize,
-          Number(route.searchParams.get("limit") ?? 100),
-        ),
+    const single = path.match(/^\/incidents\/([^/]+)$/);
+    if (single) {
+      const row = state.incidents.find(
+        (candidate) => candidate.id === single[1],
       );
-      const offset = Math.max(0, Number(route.searchParams.get("offset") ?? 0));
-      const matches = state.incidents.filter(
-        (row) => (row.service ?? "PIJ90N7") === service,
-      );
-      const windowed = matches.slice(offset, offset + limit);
+      if (!row) {
+        reject(404, "no such incident");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ incident: wireRow(row) }));
+      return;
+    }
+    const service = path.match(/^\/services\/([^/]+)$/);
+    if (service) {
+      if (state.missing.includes(service[1])) {
+        reject(404, "no such service");
+        return;
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          incidents: windowed.map((row) => ({
-            id: row.id,
-            ...(row.number !== undefined
-              ? { incident_number: row.number }
-              : {}),
-            ...(row.title !== undefined ? { title: row.title } : {}),
-            status: row.status ?? "triggered",
-            ...(row.createdAt ? { created_at: row.createdAt } : {}),
-            ...(row.url ? { html_url: row.url } : {}),
-            service: {
-              id: row.service ?? "PIJ90N7",
-              type: "service_reference",
-              summary: "watched service",
-            },
-          })),
-          limit,
-          offset,
-          more: offset + limit < matches.length,
+          service: {
+            id: service[1],
+            type: "service_reference",
+            summary: "watched service",
+          },
         }),
       );
-    };
-    if (state.delayMs) {
-      setTimeout(answer, state.delayMs);
       return;
     }
-    answer();
+    reject(404, "no such route");
   });
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const address = server.address() as { port: number };
@@ -179,7 +202,7 @@ export async function startPagerduty(state: PdState) {
 
 // The Forgejo legs' loopback fake: the watcher always runs its Forgejo side
 // beside the pagerduty one (the config throws without it), and every
-// pass polls it before the pagerduty leg. The answer here is an empty
+// pass polls it before the pagerduty source. The answer here is an empty
 // JSON array for every /api/v1 route — an empty open-PR list for the
 // projection's walk, an unnamable run record for a run watch — so no
 // watch of these tests ever reaches a verdict, and every read Forgejo
@@ -253,7 +276,10 @@ export function fakeContext(
         return structuredClone(row);
       },
       list: async (_input?: unknown) => ({
-        data: structuredClone(listRows),
+        // The live session list, not the fixture's original rows: a
+        // stamp written mid-life is visible to the reload adoption
+        // walk, exactly as the real host's list is.
+        data: [...sessions.values()].map((row) => structuredClone(row)),
         cursor: {},
       }),
       update: async (input: {
@@ -316,7 +342,9 @@ export const DB_PATH = join(
 );
 
 // The watcher's plugins entry: the Forgejo legs pointed at the loopback
-// fake every test starts, plus the pagerduty block under test.
+// fake every test starts, plus the pagerduty block under test — the
+// token and the api url, the deployment-stable half; what is watched
+// rides registrations now.
 export const optionsWith = (forgejoUrl: string, pagerduty: unknown) => ({
   watcher: {
     forgejoUrl,
@@ -396,6 +424,21 @@ export const pagerdutyRow = (
 
 export const incidentCalls = (state: PdState) =>
   state.calls.filter((call) => call.path === "/incidents");
+// The wire row the fake serves for a spec — the direct-poll tests read
+// through this shape, since the source reads the api's own answers.
+export const wireRow = (row: IncidentSpec) => ({
+  id: row.id,
+  ...(row.number !== undefined ? { incident_number: row.number } : {}),
+  ...(row.title !== undefined ? { title: row.title } : {}),
+  status: row.status ?? "triggered",
+  ...(row.createdAt ? { created_at: row.createdAt } : {}),
+  ...(row.url ? { html_url: row.url } : {}),
+  service: {
+    id: row.service ?? "PIJ90N7",
+    type: "service_reference",
+    summary: "watched service",
+  },
+});
 export { PagerDutySource };
 export { patchStamps };
 export { readStamps };

@@ -143,7 +143,7 @@ export const registerOf = (state: KernelState) => {
         `watcher_register: kind ${kind} arms through watcher_wait_reviews, not this tool`,
       );
     }
-    const seed = source.normalize(req);
+    const seed = await source.normalize(req);
     const claimed = claimedOutcome(state, source, seed);
     if (claimed) return claimed;
     const own = [...state.registry.values()].find(

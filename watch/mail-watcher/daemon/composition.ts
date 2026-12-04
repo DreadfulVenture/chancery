@@ -7,11 +7,13 @@
 // daemon's route, so no Forgejo credential ever needs to be in an
 // opencode process.
 //
-// The legacy legs ride here: the PagerDuty source (PRJ-426, pagerduty.ts)
-// and the Linear source (PRJ-475, linear.ts) poll the same pass through
-// the kernel's legacy legs — not yet migrated to the source contract
-// (later slices) — writing their own row families through the kernel's
-// stamp machinery, exactly as they did before the kernel existed.
+// The legacy legs ride here: the Linear source (PRJ-475, linear.ts)
+// polls the same pass through the kernel's legacy legs — not yet
+// migrated to the source contract (a later slice) — writing its own row
+// family through the kernel's stamp machinery, exactly as it did before
+// the kernel existed. The PagerDuty source (DV-676) left the legs for
+// the source contract beside the Slack and GitHub sources: its watches
+// register through watcher_register and ride the kernel's registry.
 
 import {
   createWatcherKernel,
@@ -48,8 +50,15 @@ import {
 import { GitHubSource } from "../github/source.ts";
 import type { Debug } from "../kernel/kernel.ts";
 import { createProjectionSync } from "../forgejo/projection/sync.ts";
-import { PagerDutySource } from "../pagerduty/source.ts";
 import { LinearSource } from "../linear/source.ts";
+// The PagerDuty source: the watcher's fourth source on the kernel's
+// source contract (DV-676) — a session registers a pagerduty watch (the
+// PD service id as the ref) and each watch's delivered markers — keyed
+// by incident id, on the registering session's stamp — are its cursor;
+// every triggered incident the claims have not seen wakes the
+// registering session once, whatever its age at register.
+import { pagerdutyReads, PagerDutySource } from "../pagerduty/source.ts";
+import { readConfig as readPagerdutyConfig } from "../pagerduty/config.ts";
 
 // The job-log read's byte budget: the client tails the lines it keeps
 // locally besides.
@@ -79,9 +88,9 @@ export const composeWatcher = async ({
     config,
     watcherOptions,
   );
-  // The legacy sources: built beside the Forgejo client, polling the same
-  // pass through the kernel's legacy legs. A config a source cannot
-  // serve reads null and the other watches carry on alone.
+  // The Linear source: built beside the Forgejo client, polling the
+  // same pass through its kernel leg. A config the source cannot serve
+  // reads null and the other watches carry on alone.
   legs.attach(ctx, debug, kernel);
   return {
     kernel,
@@ -226,13 +235,14 @@ const forgejoReads = (forgejo: ReturnType<typeof forgejoClient>) => ({
 });
 
 // The opt-in sources beside the Forgejo source: the Slack source when the
-// config's slack block is present (the linear leg's opt-in pattern — an
-// absent block is silent; a block that cannot be served has said why on
-// its named line, and the other sources carry on alone), and the GitHub
-// source when its block is present (a daemon without the block never
-// sees the source at all). Both register through the kernel's source
-// contract, so their watches ride the same registry and tool surface as
-// the Forgejo source's.
+// config's slack block is present, the GitHub source when its block is
+// present (a daemon without the block never sees the source at all), and
+// the PagerDuty source when its block is present (the same opt-in
+// pattern — an absent block is silent; a block that cannot be served has
+// said why on its named line, and the other sources carry on alone).
+// All of them register through the kernel's source contract, so their
+// watches ride the same registry and tool surface as the Forgejo
+// source's.
 const optInSources = (
   watcherOptions: Record<string, unknown>,
   debug: Debug,
@@ -244,10 +254,18 @@ const optInSources = (
   const githubSource = isRecord(watcherOptions.github)
     ? new GitHubSource({ debug: debug })
     : null;
+  const pagerdutyConfig = readPagerdutyConfig(watcherOptions);
+  const pagerdutySource = pagerdutyConfig
+    ? new PagerDutySource({
+        reads: pagerdutyReads(pagerdutyConfig),
+        debug: debug,
+      })
+    : null;
   return {
     sources: [
       ...(slackSource ? [slackSource] : []),
       ...(githubSource ? [githubSource] : []),
+      ...(pagerdutySource ? [pagerdutySource] : []),
     ],
   };
 };
@@ -297,8 +315,8 @@ const projectionFor = (
 
 // The kernel: the poll pass, the registry, the adoption walk, the
 // delivery discipline. The projection rides the pass's after-stage,
-// sharing the memo; the PagerDuty and Linear sources ride as legacy
-// legs until their migration onto the contract (a later slice).
+// sharing the memo; the Linear source rides as a legacy leg until its
+// migration onto the contract (a later slice).
 const kernelFor = (
   ctx: unknown,
   debug: Debug,
@@ -318,28 +336,6 @@ const kernelFor = (
     legs,
     afterPass: projectionSync.afterPass as never,
   });
-
-// The PagerDuty source built beside the Forgejo client, polling the same
-// pass through the kernel's legacy leg. Null when the config read
-// cannot serve the source (readConfig has already said why on its
-// named line).
-const pagerdutySourceOf = (
-  ctx: unknown,
-  debug: Debug,
-  kernel: { isStopped: () => boolean; failedWrites: Set<string> },
-): PagerDutySource | null => {
-  const config = PagerDutySource.readConfig(ctx);
-  if (!config) return null;
-  return new PagerDutySource({
-    config,
-    ctx,
-    debug,
-    patchStamps,
-    readStamps,
-    isStopped: kernel.isStopped,
-    failedWrites: kernel.failedWrites,
-  });
-};
 
 // The Linear source built beside the PagerDuty leg, same shape.
 const linearSourceOf = (
@@ -361,8 +357,8 @@ const linearSourceOf = (
 };
 
 // The legacy legs' poll closures, defined before the kernel exists so
-// they can ride the kernel's legs list; the sources attach after, when
-// the kernel's stamp machinery is handed to them.
+// they can ride the kernel's legs list; the source attaches after, when
+// the kernel's stamp machinery is handed to it.
 const legacyLegs = (): {
   legs: Array<{ id: string; poll: () => Promise<void> }>;
   attach: (
@@ -374,15 +370,8 @@ const legacyLegs = (): {
     },
   ) => void;
 } => {
-  let pagerduty: PagerDutySource | null = null;
   let linear: LinearSource | null = null;
   const legs = [
-    {
-      id: "pagerduty",
-      poll: async () => {
-        if (pagerduty) await pagerduty.poll();
-      },
-    },
     {
       id: "linear",
       poll: async () => {
@@ -395,9 +384,7 @@ const legacyLegs = (): {
     debug: Debug,
     kernel: { isStopped: () => boolean; failedWrites: Set<string> },
   ): void => {
-    const pagerdutySource = pagerdutySourceOf(ctx, debug, kernel);
-    if (pagerdutySource) pagerduty = pagerdutySource;
-    // The Linear source: built beside the PagerDuty leg, polling the
+    // The Linear source: built beside the Forgejo client, polling the
     // same pass through its kernel leg. A config the source cannot
     // serve reads null and the other sources carry on alone.
     const linearSource = linearSourceOf(ctx, debug, kernel);

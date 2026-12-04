@@ -11,7 +11,8 @@
 //   read, the REST client and the reads built over it, the Forgejo source
 //   (forgejo/source.ts) beside the slack and github sources, the
 //   projection's wiring (forgejo/projection/sync.ts), and the kernel
-//   (kernel.ts) with the legacy legs (pagerduty/source.ts, linear/source.ts);
+//   (kernel.ts) with the legacy legs (linear/source.ts); the pagerduty
+//   source registers on the contract beside slack and github (DV-676);
 // - daemon/daemon.ts + bin/watcher-daemon.ts — the standalone process:
 //   its own config file, its own secrets in the environment, its own
 //   route (daemon/route.ts) on loopback, and the host leg
@@ -49,6 +50,6 @@ export default {
 };
 
 // The stamp machinery, exposed for the tests that compose sources
-// directly against it (the pagerduty and linear leg-budget tests) — the
+// directly against it (the linear leg's tests) — the
 // kernel owns it; the host reads only the default export.
 export { patchStamps, readStamps } from "./kernel/kernel.ts";
