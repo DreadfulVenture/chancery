@@ -110,8 +110,10 @@ export function parseIncidentPage(
 }
 
 // The single incident read's answer (the prepare fetch): one incident
-// row under the api's own key, or null when the answer is not one —
-// the wake renders without the row's words rather than inventing them.
+// row under the api's own key. Null — the wake renders without the
+// row's words rather than inventing them — when the answer is not one,
+// names a row that is no longer triggered, or when the read answered
+// 404 and the source's prepare mapped the deletion here.
 export function parseIncidentAnswer(answer: unknown): ParsedIncident | null {
   const row = isRecord(answer) ? answer.incident : null;
   const parsed = parseIncidentRow(row);

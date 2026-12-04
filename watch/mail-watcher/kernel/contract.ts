@@ -3,6 +3,8 @@
 // source and leg adapters, and the kernel surface the tool definitions
 // call.
 
+import type { StampRow } from "./stamps.ts";
+
 export type Debug = (op: string, attrs?: Record<string, unknown>) => void;
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -251,6 +253,16 @@ export interface WatchSource {
    * sources whose events carry no detail.
    */
   prepare?(watch: AdoptedWatch, event: WatchEvent): Promise<unknown>;
+  /**
+   * The source's row hygiene, run inside the mark's stamp patch, after
+   * the event's delivered marker is set and before the write commits.
+   * The kernel owns every stamp write; the hook only shapes the
+   * source's own row — the PagerDuty source writes each marker's age
+   * (the key its prune reads) and drops the markers its read window
+   * has aged out, inside the very patch that grows the map. Absent for
+   * sources whose rows carry nothing beyond the markers.
+   */
+  annotate?(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void;
   /** The verdict: the wake text the kernel delivers verbatim. */
   render(watch: AdoptedWatch, event: WatchEvent, detail: unknown): string;
   /** The checkpoints' debug ops, source-named. Optional. */

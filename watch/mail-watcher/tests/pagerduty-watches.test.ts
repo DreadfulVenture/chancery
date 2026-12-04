@@ -466,6 +466,99 @@ test("zero registrations poll nothing, silently", async () => {
     await forgejo.close();
   }
 });
+test("an incident deleted between the page read and the detail read wakes wordless and marks once", async () => {
+  const state = pdState();
+  state.incidents = [mkIncident({ id: "PT_DOOMED" })];
+  // The fake's deleted-between-reads knob: the page still serves the
+  // id, the detail read 404s it — the deletion the live api would
+  // answer between the two reads.
+  state.goneFromDetail = ["PT_DOOMED"];
+  const pd = await startPagerduty(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await registerPagerduty(fixture, "ses-1");
+        // The wake lands, without the incident's words.
+        await waitFor(() => fixture.mails.length === 1);
+        const mail = fixture.mails[0];
+        assert.ok(mail.text.includes("PagerDuty mail — incident"));
+        assert.ok(mail.text.includes("incident PT_DOOMED — triggered"));
+        assert.ok(!mail.text.includes("title"), mail.text);
+        assert.ok(!mail.text.includes("triggered at"), mail.text);
+        // Marked once: the marker carries its age, and no later pass
+        // re-wakes the id the api will never serve again.
+        const row = pagerdutyRow(fixture, "ses-1", "PIJ90N7")!;
+        assert.deepEqual(row.delivered, { PT_DOOMED: true });
+        assert.equal(typeof row.markedAt?.PT_DOOMED, "string");
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await pd.close();
+    await forgejo.close();
+  }
+});
+test("the probe's not-found classification reads the status, not the ref", async () => {
+  const state = pdState();
+  // The ref embeds the classification's old grep: a message-matching
+  // probe would read any failure — an outage included — as not-found.
+  const service = "PIJ HTTP 404";
+  state.missing = [service];
+  const pd = await startPagerduty(state);
+  const forgejo = await startForgejoFake();
+  try {
+    let fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      let cleanup = await boot(fixture);
+      try {
+        // The genuinely missing service is refused named.
+        await assert.rejects(
+          registerPagerduty(fixture, "ses-1", { ref: service }),
+          /no PagerDuty service "PIJ HTTP 404" at the configured url \(HTTP 404\)/,
+        );
+        assert.deepEqual(stampedWatches(fixture, "ses-1"), []);
+      } finally {
+        await cleanup?.();
+      }
+
+      // The outage with the same ref is not a not-found: the probe
+      // cannot run, and the register proceeds — arming is not blocked.
+      state.outage = true;
+      fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+      fixture.ctx.options = optionsWith(forgejo.url, {
+        token: PD_TOKEN,
+        url: pd.url,
+      });
+      cleanup = await boot(fixture);
+      try {
+        const reply = await registerPagerduty(fixture, "ses-1", {
+          ref: service,
+        });
+        assert.equal(reply.ok, true);
+        assert.ok(pagerdutyRow(fixture, "ses-1", service));
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await pd.close();
+    await forgejo.close();
+  }
+});
 test("a gone session's watch stops polling", async () => {
   const state = pdState();
   state.incidents = [];

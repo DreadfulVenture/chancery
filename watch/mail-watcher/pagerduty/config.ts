@@ -100,6 +100,20 @@ export const readConfig = (watcherOptions: unknown): PagerDutyConfig | null => {
 // never the url's tail beyond the route and never the token. The
 // status text is kept out the way the linear client keeps it out:
 // server-controlled, and the redaction test's echo rides that channel.
+// The status rides structured on the error, beside the message: a
+// caller classifies by the status (the register probe's not-found, the
+// wake's deleted incident), never by grepping a message that embeds a
+// caller-supplied ref.
+export class PagerDutyHttpError extends Error {
+  status: number;
+
+  constructor(path: string, status: number) {
+    super(`GET ${path} → HTTP ${status}`);
+    this.name = "PagerDutyHttpError";
+    this.status = status;
+  }
+}
+
 export function pagerdutyClient(source: { token: string; url: string }) {
   const request = async (
     path: string,
@@ -123,7 +137,7 @@ export function pagerdutyClient(source: { token: string; url: string }) {
     }
     const text = await response.text().catch(() => "");
     if (!response.ok) {
-      throw new Error(`GET ${path} → HTTP ${response.status}`);
+      throw new PagerDutyHttpError(path, response.status);
     }
     try {
       return JSON.parse(text);

@@ -68,14 +68,19 @@ async function startPagerduty() {
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(
         JSON.stringify({
-          service: { id: service[1], type: "service_reference" },
+          service: {
+            id: decodeURIComponent(service[1]),
+            type: "service_reference",
+          },
         }),
       );
       return;
     }
     const single = url.pathname.match(/^\/incidents\/([^/]+)$/);
     if (single) {
-      const row = incidents.find((candidate) => candidate.id === single[1]);
+      const row = incidents.find(
+        (candidate) => candidate.id === decodeURIComponent(single[1]),
+      );
       if (!row) {
         response.writeHead(404, { "Content-Type": "application/json" });
         response.end("{}");

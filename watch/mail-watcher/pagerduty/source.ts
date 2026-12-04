@@ -39,20 +39,39 @@
 // are not event fields — the event is the privacy contract, pointer
 // data and machine status only — so the detail read in prepare() (one
 // GET /incidents/{id}, before the stamp write, today's read-before-mark
-// order) carries them, the slack source's message-body channel. A
-// deleted incident renders the wake without its words; a read that
-// fails leaves the marker unspent and the next pass retries — a retry
-// could still fetch what a loss line would have spent.
+// order) carries them, the slack source's message-body channel. An
+// incident the api no longer carries — the detail read's 404 — renders
+// the wake without its words and marks once: the id was the news, a
+// retry could not fetch it either, and holding the wake would wedge
+// the watch's tail behind an incident the api will never serve again.
+// A read that fails any other way (an outage, a timeout) throws: the
+// marker stays unspent and the next pass retries, where a healthy api
+// serves the words.
+//
+// The delivered markers age out: an id read at t was created inside
+// the window the wire pins, so no read can serve it again once t plus
+// the window has passed, and its marker is dead weight from there —
+// one entry per incident, rewritten whole with every patch. The
+// window-plus-skew cutoff prunes them, and the prune's home is the
+// kernel's mark patch, reached through the annotate hook: the source
+// never writes stamps under the contract, the math is this source's
+// own, and the patch that grows the map is the patch that shrinks it.
+// The prune rides the deliveries — a watch quiet past the window keeps
+// its stale tail until its next delivery prunes it; the growth stops
+// at the window's edge either way. A marker with no readable age — a
+// row written before the markers carried ages — is never pruned.
 
-import type {
-  AdoptedWatch,
-  Debug,
-  DeliverCheckpoint,
-  PassContext,
-  RegisterRequest,
-  WatchCursor,
-  WatchEvent,
-  WatchRowSeed,
+import {
+  isRecord,
+  type AdoptedWatch,
+  type Debug,
+  type DeliverCheckpoint,
+  type PassContext,
+  type RegisterRequest,
+  type StampRow,
+  type WatchCursor,
+  type WatchEvent,
+  type WatchRowSeed,
 } from "../kernel/kernel.ts";
 import { WatchSource } from "../kernel/source.ts";
 import {
@@ -62,7 +81,7 @@ import {
   parseServiceAnswer,
   type ParsedIncident,
 } from "./parse.ts";
-import { pagerdutyClient, readConfig } from "./config.ts";
+import { PagerDutyHttpError, pagerdutyClient, readConfig } from "./config.ts";
 
 const PD_KIND = "pagerduty";
 // The incidents read's page: the route's own maximum.
@@ -92,6 +111,15 @@ const PD_BUDGET_KEY = "pagerduty pass deadline";
 // A marker written at t was read under this window, so its incident's
 // creation sat inside it.
 const PD_READ_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+// The delivered markers' age limit: the window plus two days of slack
+// for clock skew between this host and PagerDuty. By construction —
+// the window rides the wire since pin — a marker written at t was for
+// an incident whose creation sat inside [t − window, t], and the id can
+// never reappear once t plus the window has passed; pruning at window
+// + slack therefore drops exactly the ids no future read can bring
+// back. Pruning on absence from a read is not the rule, because an
+// acknowledged incident can flip back to triggered inside the window.
+const PD_DELIVERED_TTL_MS = PD_READ_WINDOW_MS + 2 * 24 * 60 * 60 * 1000;
 
 // The reads the source polls and probes with, over the client (the
 // slack source's injected-reads shape): the incidents page, the single
@@ -119,8 +147,10 @@ export const pagerdutyReads = (config: {
         limit: opts.limit,
         offset: opts.offset,
       }),
-    incidentOf: (incidentId) => client.get(`/incidents/${incidentId}`),
-    serviceOf: (serviceId) => client.get(`/services/${serviceId}`),
+    incidentOf: (incidentId) =>
+      client.get(`/incidents/${encodeURIComponent(incidentId)}`),
+    serviceOf: (serviceId) =>
+      client.get(`/services/${encodeURIComponent(serviceId)}`),
   };
 };
 
@@ -229,13 +259,19 @@ export class PagerDutySource extends WatchSource {
     try {
       answer = await this.reads.serviceOf(ref);
     } catch (error) {
-      const message = String((error as Error)?.message ?? error);
-      if (/\bHTTP 404\b/.test(message)) {
+      if (error instanceof PagerDutyHttpError && error.status === 404) {
         throw new Error(
           `watcher_register: no PagerDuty service ${JSON.stringify(ref)} at the configured url (HTTP 404)`,
         );
       }
-      this.debug("register.probe.unread", { ref, error: message });
+      // The probe could not run (an outage, a rate limit): the register
+      // proceeds, the first poll names the read. The classification
+      // reads the status off the error — never a message that embeds
+      // the ref.
+      this.debug("register.probe.unread", {
+        ref,
+        error: String((error as Error)?.message ?? error),
+      });
       return seed;
     }
     if (!parseServiceAnswer(answer, ref)) {
@@ -384,18 +420,28 @@ export class PagerDutySource extends WatchSource {
 
   // The incident's words: one read before the stamp write (the kernel
   // calls prepare first). The detail is opaque to the kernel and rides
-  // to render. An incident the api no longer carries (deleted between
-  // the poll and the read) reads as null — the wake renders without its
-  // words and marks once, because a retry could not fetch it either.
-  // A read that fails (an outage, a timeout) throws instead of
-  // answering: the kernel's per-watch catch keeps the marker unspent,
-  // and the incident re-reads on the next pass — rendering a loss line
-  // would spend words a retry could still fetch.
+  // to render. A 404 — the incident the api no longer carries (deleted
+  // between the poll and the read) — maps to null: the wake renders
+  // without its words and marks once, because a retry could not fetch
+  // it either and the incident will never re-serve (it is gone from the
+  // triggered page too) — the wake would be silently lost otherwise.
+  // A read that fails any other way (an outage, a timeout) throws
+  // instead of answering: the kernel's per-watch catch keeps the marker
+  // unspent, and the incident re-reads on the next pass — rendering a
+  // loss line would spend words a retry could still fetch. The
+  // classification reads the status off the error, never a message.
   async prepare(watch: AdoptedWatch, event: WatchEvent) {
     let answer: unknown;
     try {
       answer = await this.reads.incidentOf(event.id);
     } catch (error) {
+      if (error instanceof PagerDutyHttpError && error.status === 404) {
+        this.debug("incident.absent", {
+          id: watch.id,
+          incident: event.id,
+        });
+        return { incident: null };
+      }
       this.debug("incident.unread", {
         id: watch.id,
         incident: event.id,
@@ -404,6 +450,34 @@ export class PagerDutySource extends WatchSource {
       throw error;
     }
     return { incident: parseIncidentAnswer(answer) };
+  }
+
+  // The row's hygiene inside the kernel's mark patch (the annotate
+  // hook): the fresh marker's age is written — the prune's key — and
+  // the markers the window has aged out are dropped, in the same patch
+  // that grew the map. The dropped ids are past the window-plus-skew
+  // cutoff by construction — no future read can bring them back and no
+  // future delivery can re-wake them. A marker with no readable age —
+  // a row written before the markers carried ages — stays. The
+  // mutations are the source's own row only; the stamp write is the
+  // kernel's, as the contract holds.
+  annotate(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
+    const markedAt: Record<string, string> = isRecord(row.markedAt)
+      ? ({ ...row.markedAt } as Record<string, string>)
+      : {};
+    const delivered: Record<string, boolean> = isRecord(row.delivered)
+      ? (row.delivered as Record<string, boolean>)
+      : {};
+    markedAt[event.id] = new Date().toISOString();
+    const cutoff = Date.now() - PD_DELIVERED_TTL_MS;
+    for (const incidentId of Object.keys(delivered)) {
+      const at = Date.parse(markedAt[incidentId] ?? "");
+      if (Number.isFinite(at) && at < cutoff) {
+        delete delivered[incidentId];
+        delete markedAt[incidentId];
+      }
+    }
+    row.markedAt = markedAt;
   }
 
   render(watch: AdoptedWatch, event: WatchEvent, detail: unknown): string {

@@ -2,7 +2,6 @@ import http from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { patchStamps, readStamps } from "../index.ts";
 import { boot as harnessBoot } from "./watcher-harness.ts";
 import { PagerDutySource } from "../pagerduty/source.ts";
 
@@ -65,6 +64,10 @@ type PdState = {
   outage: boolean;
   // Service ids the fake answers 404 for: the register probe's refusal.
   missing: string[];
+  // Incident ids the fake's detail read answers 404 for while the page
+  // still serves them — an incident deleted between the page read and
+  // the wake's detail read.
+  goneFromDetail: string[];
   // A status message the failures carry — the redaction test fills it.
   // It is the tripwire's channel (review 346's 16410): the client no
   // longer reads statusText, so the test's whole value is catching a
@@ -86,6 +89,7 @@ export function pdState(): PdState {
     auth: [],
     outage: false,
     missing: [],
+    goneFromDetail: [],
     echo: "",
   };
 }
@@ -157,10 +161,11 @@ export async function startPagerduty(state: PdState) {
     }
     const single = path.match(/^\/incidents\/([^/]+)$/);
     if (single) {
+      const incidentId = decodeURIComponent(single[1]);
       const row = state.incidents.find(
-        (candidate) => candidate.id === single[1],
+        (candidate) => candidate.id === incidentId,
       );
-      if (!row) {
+      if (!row || state.goneFromDetail.includes(incidentId)) {
         reject(404, "no such incident");
         return;
       }
@@ -170,7 +175,7 @@ export async function startPagerduty(state: PdState) {
     }
     const service = path.match(/^\/services\/([^/]+)$/);
     if (service) {
-      if (state.missing.includes(service[1])) {
+      if (state.missing.includes(decodeURIComponent(service[1]))) {
         reject(404, "no such service");
         return;
       }
@@ -178,7 +183,7 @@ export async function startPagerduty(state: PdState) {
       res.end(
         JSON.stringify({
           service: {
-            id: service[1],
+            id: decodeURIComponent(service[1]),
             type: "service_reference",
             summary: "watched service",
           },
@@ -440,5 +445,3 @@ export const wireRow = (row: IncidentSpec) => ({
   },
 });
 export { PagerDutySource };
-export { patchStamps };
-export { readStamps };

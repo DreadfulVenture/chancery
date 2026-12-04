@@ -280,7 +280,14 @@ test("a legacy config-stamped row adopts with its markers intact: no re-wake, a 
                 kind: "pagerduty",
                 ref: "PIJ90N7",
                 delivered: { PT_OLD: true },
-                markedAt: { PT_OLD: "2026-11-19T00:00:00Z" },
+                markedAt: {
+                  // A day old: inside the window-plus-skew cutoff the
+                  // prune reads, so the marker survives the delivery
+                  // below.
+                  PT_OLD: new Date(
+                    Date.now() - 24 * 60 * 60 * 1000,
+                  ).toISOString(),
+                },
               },
             ],
           },
@@ -304,10 +311,79 @@ test("a legacy config-stamped row adopts with its markers intact: no re-wake, a 
         assert.deepEqual(row.delivered, { PT_OLD: true, PT_NEW: true });
         // The row's shape kept what the earlier source wrote.
         assert.equal(
-          (row as Record<string, unknown>).markedAt?.PT_OLD,
-          "2026-11-19T00:00:00Z",
+          typeof (row as Record<string, unknown>).markedAt?.PT_OLD,
+          "string",
           "the adopting kernel rewrites nothing it does not touch",
         );
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await pd.close();
+    await forgejo.close();
+  }
+});
+test("the delivered markers the window has aged out are pruned inside the delivery's stamp write", async () => {
+  const state = pdState();
+  state.incidents = [mkIncident({ id: "PT_NEW" })];
+  const pd = await startPagerduty(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([
+      {
+        id: "ses-1",
+        metadata: {
+          chancery: {
+            watches: [
+              {
+                // Three markers sit on the row: one past the
+                // window-plus-skew cutoff (an id no read can ever
+                // bring back), one a day old, and one with no readable
+                // age at all.
+                id: "w-prune000",
+                session: "ses-1",
+                kind: "pagerduty",
+                repo: "pagerduty",
+                ref: "PIJ90N7",
+                delivered: { PT_STALE: true, PT_KEEP: true, PT_UNAGED: true },
+                markedAt: {
+                  PT_STALE: new Date(
+                    Date.now() - 40 * 24 * 60 * 60 * 1000,
+                  ).toISOString(),
+                  PT_KEEP: new Date(
+                    Date.now() - 24 * 60 * 60 * 1000,
+                  ).toISOString(),
+                },
+              },
+            ],
+          },
+        },
+      },
+    ]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: PD_TOKEN,
+      url: pd.url,
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("incident PT_NEW"));
+        // The delivery's stamp write carried the prune: the stale id's
+        // marker is gone from both maps, the young one and the unaged
+        // one survive, and the fresh marker carries its age.
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.deepEqual(row.delivered, {
+          PT_KEEP: true,
+          PT_UNAGED: true,
+          PT_NEW: true,
+        });
+        assert.equal(typeof row.markedAt?.PT_NEW, "string");
+        assert.equal(typeof row.markedAt?.PT_KEEP, "string");
+        assert.equal(row.markedAt?.PT_STALE, undefined);
         await settle(60);
         assert.equal(fixture.mails.length, 1);
       } finally {

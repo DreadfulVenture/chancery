@@ -417,6 +417,10 @@ const markDelivered = async (
         ...(isRecord(row.delivered) ? row.delivered : {}),
         [event.id]: true,
       };
+      // The source's own row hygiene, inside this patch: the write
+      // stays the kernel's, the source only shapes its row (the
+      // PagerDuty source's marker ages and their window prune).
+      source.annotate?.(watch, event, row);
       return rows;
     },
   );
