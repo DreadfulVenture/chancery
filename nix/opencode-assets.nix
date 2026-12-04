@@ -77,6 +77,10 @@ let
       cp -R ${root}/. "$out/share/skills.${host}/"
       chmod -R u+w "$out/share/skills.${host}"
       cp ${reviewPrFor host} "$out/share/skills.${host}/review-pr/SKILL.md"
+      # review-pr splices above through its own marker; its fragments strip
+      # from the shipped tree like the generic split's do below.
+      rm "$out/share/skills.${host}/review-pr/cursor.md" \
+        "$out/share/skills.${host}/review-pr/opencode.md"
       # The humanizer's SKILL.md directs the agent to read the house writing
       # source (writing.md) as the first act of its assessment, so the full
       # text ships beside SKILL.md and the writing rules exist twice on a
