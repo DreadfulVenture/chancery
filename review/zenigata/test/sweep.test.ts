@@ -401,6 +401,10 @@ describe("sweep steps (unit): idempotency and failure classification", () => {
     );
     expect(summary).toMatchObject({ disposed: 0, noops: 0, failed: 1 });
     expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+    // The teeth live here, not in a framework timeout an explicit
+    // it() timeout could silently override: a correct run takes ~50ms,
+    // a fall-back to the 15s constant trips this.
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 
   it("skips a candidate-shaped record with no comparable stamp instead of guessing its age", async () => {

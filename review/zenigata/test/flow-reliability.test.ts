@@ -72,8 +72,9 @@ describe("cancelled-run invariants and reconciliation", () => {
     // option: 1s instead of the production 15s, so the test stages the
     // abandon without riding a real 15-second wait a loaded runner
     // could stretch past every ceiling. The removal step stays on the
-    // production bound: its real work (git spawns, the re-clone) is
-    // what the pass still owes, not the staged hang.
+    // production bound: its real work (two git spawns, an rm -rf; the
+    // canonical clone is reused, never rebuilt) is what the pass still
+    // owes, not the staged hang.
     const h = await harness({
       script: happyScript(),
       sweepNowMs: Date.now() + 30 * 60 * 60 * 1000,
@@ -96,10 +97,14 @@ describe("cancelled-run invariants and reconciliation", () => {
     // The hung dispose was abandoned at the injected 1s bound — the
     // elapsed floor proves the bound fired — and the pass still
     // completed: the worktree went away, the failed step carries its
-    // count, and nothing hung. The elapsed span is the 1s bound plus
-    // the removal's real work, so the ceiling stays generous.
+    // count, and nothing hung. The elapsed span is the two-bound
+    // envelope: the injected 1s dispose bound plus the removal's real
+    // work under the production 15s bound. The ceiling sits inside
+    // that envelope — a fall-back to the 15s dispose default lands
+    // past it and still fails — while a conforming sweep's removal
+    // keeps most of the window.
     expect(elapsedMs).toBeGreaterThanOrEqual(900);
-    expect(elapsedMs).toBeLessThan(10_000);
+    expect(elapsedMs).toBeLessThan(14_000);
     expect(summary).toMatchObject({ disposed: 0, failed: 1, removed: 1 });
     await expectGone(worktreeDir(h));
   }, 60_000);

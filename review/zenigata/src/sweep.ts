@@ -19,9 +19,9 @@ import { journalPath, walkJournal, type JournalLine } from "./journal.js";
 import { withTimeout } from "./with-timeout.js";
 
 /**
- * Per-step bound, the same shape the settled run's cleanup used: a sweep
- * step abandons a hung session or worktree operation at this bound and
- * moves on to the next candidate.
+ * Per-step bound, the same shape the settled run's cleanup used: the
+ * worktree-removal step abandons at this bound, which is also the
+ * dispose step's default, and moves on to the next candidate.
  */
 export const SWEEP_STEP_TIMEOUT_MS = 15_000;
 
