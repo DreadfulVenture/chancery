@@ -195,11 +195,37 @@ export function fakeContext() {
   };
 }
 
+// The plugin's config read prefers the process env over client.json
+// (memory-core loadConfig), so a suite run on a deployed host — whose
+// shell exports MEMORY_DAEMON_URL and kin — would aim the plugin at
+// the live daemon and its queue. The boot takes the ambient MEMORY_*
+// values out of the environment, applies only the env a test passes
+// explicitly, and hands the ambient values back when the test ends.
+function takeMemoryEnv(): Record<string, string> {
+  const taken: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (name.startsWith("MEMORY_") && value !== undefined) {
+      taken[name] = value;
+      delete process.env[name];
+    }
+  }
+  return taken;
+}
+
+function restoreMemoryEnv(taken: Record<string, string>): void {
+  for (const name of Object.keys(process.env)) {
+    if (name.startsWith("MEMORY_")) delete process.env[name];
+  }
+  Object.assign(process.env, taken);
+}
+
 // Brings the plugin up against a fake daemon answering `reply`. The
 // connection rides client.json, the way a deployment writes it, so no
 // environment juggling leaks between tests; the sandbox default is
-// restored when the test ends.
-export async function withDaemon(reply, run, config = {}) {
+// restored when the test ends. `env` sets process-env values the boot
+// itself should carry: the sanctioned way to exercise the env-over-config
+// precedence, kept apart from whatever the host's shell exports.
+export async function withDaemon(reply, run, config = {}, env = {}) {
   const bodies: unknown[] = [];
   const server = createServer((req, res) => {
     let raw = "";
@@ -221,19 +247,25 @@ export async function withDaemon(reply, run, config = {}) {
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  // The plugin parses client.json once at setup, so per-test knobs ride
-  // the initial write; nothing mid-run can re-aim an already-built core.
-  writeClientConfig({
-    daemon_url: `http://127.0.0.1:${server.address().port}`,
-    ...config,
-  });
-  rmSync(QUEUE_DIR, { recursive: true, force: true });
-  const harness = fakeContext();
-  const cleanup = await plugin.setup(harness.ctx);
+  const ambient = takeMemoryEnv();
+  Object.assign(process.env, env);
   try {
-    await run({ ...harness, bodies });
+    // The plugin parses client.json once at setup, so per-test knobs ride
+    // the initial write; nothing mid-run can re-aim an already-built core.
+    writeClientConfig({
+      daemon_url: `http://127.0.0.1:${server.address().port}`,
+      ...config,
+    });
+    rmSync(QUEUE_DIR, { recursive: true, force: true });
+    const harness = fakeContext();
+    const cleanup = await plugin.setup(harness.ctx);
+    try {
+      await run({ ...harness, bodies });
+    } finally {
+      await cleanup?.();
+    }
   } finally {
-    await cleanup?.();
+    restoreMemoryEnv(ambient);
     writeClientConfig();
     await new Promise((resolve) => server.close(resolve));
   }

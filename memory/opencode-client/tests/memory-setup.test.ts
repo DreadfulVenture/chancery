@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { withDaemon, queued, SILENT } from "./harness.ts";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { withDaemon, queued, SILENT, HOME } from "./harness.ts";
 
 // The plugin as OpenCode 2 loads it: setup() registers hooks against the
 // domain objects, and each hook receives one mutable event.
@@ -41,17 +43,77 @@ test("a deployment declares its client identity", async () => {
 });
 
 test("MEMORY_APP overrides the client.json declaration", async () => {
-  process.env.MEMORY_APP = "zenigata";
+  // The env-over-config precedence is product behavior; the env rides
+  // the boot's explicit `env` argument, kept apart from whatever the
+  // host's shell exports (the boot scrubs the ambient MEMORY_* set).
+  await withDaemon(
+    () => SILENT,
+    async ({ mcp }) => {
+      assert.match(mcp.memory.url, /app=zenigata&/);
+    },
+    { app: "other-app" },
+    { MEMORY_APP: "zenigata" },
+  );
+});
+
+test("the harness boot ignores ambient MEMORY_* values", async () => {
+  // The config read prefers the process env over client.json, so a
+  // suite run on a deployed host once aimed the plugin at the live
+  // daemon: its shell exports MEMORY_DAEMON_URL and kin. The boot
+  // scrubs them. A fake daemon on another port stands in for the live
+  // one and must record nothing, whatever the environment carries.
+  const ambientBodies: unknown[] = [];
+  const ambient = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      ambientBodies.push({ path: req.url, body: JSON.parse(raw || "{}") });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(SILENT.json));
+    });
+  });
+  await new Promise((resolve) => ambient.listen(0, "127.0.0.1", resolve));
+  process.env.MEMORY_DAEMON_URL = `http://127.0.0.1:${ambient.address().port}`;
+  process.env.MEMORY_QUEUE_DIR = join(HOME, "ambient-queue");
+  process.env.MEMORY_APP = "ambient-app";
+  process.env.MEMORY_INITIATOR = "agent";
   try {
     await withDaemon(
       () => SILENT,
-      async ({ mcp }) => {
-        assert.match(mcp.memory.url, /app=zenigata&/);
+      async ({ fire, sessionHooks, sessions, bodies, mcp }) => {
+        // The registration declares the sandbox client, not the ambient
+        // env: app and initiator come from client.json's defaults.
+        assert.match(mcp.memory.url, /\/mcp\?app=opencode&initiator=human$/);
+        sessions.set("s-isolated", { metadata: {} });
+        await fire(sessionHooks, "prompt", {
+          sessionID: "s-isolated",
+          messageID: "um-1",
+          prompt: { text: "this is a long enough test prompt message" },
+        });
+        // The prompt's daemon fetches landed on the harness's daemon and
+        // the ambient one saw nothing; the capture row went to the
+        // sandbox queue under the sandbox declaration.
+        assert.deepEqual(
+          bodies.map((b) => b.path),
+          ["/session-open", "/compliance"],
+        );
+        assert.deepEqual(ambientBodies, []);
+        const user = queued().find(
+          (line) =>
+            line.role === "user" && line.conversation_id === "s-isolated",
+        );
+        assert.equal(user?.app, "opencode");
       },
-      { app: "other-app" },
     );
   } finally {
-    delete process.env.MEMORY_APP;
+    for (const name of [
+      "MEMORY_DAEMON_URL",
+      "MEMORY_QUEUE_DIR",
+      "MEMORY_APP",
+      "MEMORY_INITIATOR",
+    ])
+      delete process.env[name];
+    await new Promise((resolve) => ambient.close(resolve));
   }
 });
 

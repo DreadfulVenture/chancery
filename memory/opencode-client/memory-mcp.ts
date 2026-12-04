@@ -270,7 +270,11 @@ async function cycleRegistration(
 // not — the transform's own promise records its dispose whenever it
 // resolves, including after a timed-out wait whose registration may
 // still complete, so the state ends holding the newest registration's
-// handle and the next cycle can remove what this cycle created.
+// handle and the next cycle can remove what this cycle created. That
+// newest-handle outcome rests on the host's ordering: opencode v2.4.4
+// serializes every Mcp reconcile on one semaphore (core/src/mcp/index.ts),
+// so a later registration settles after an earlier one and the recorder
+// keeps the later handle.
 async function registerHealServer(
   state: McpHealState,
   surface: McpHealSurface,
