@@ -8,6 +8,7 @@ import type { AdoptedWatch, WatchEvent } from "../kernel/kernel.ts";
 import type {
   CiVerdict,
   ParsedComment,
+  ParsedNotification,
   ParsedRecord,
   ParsedReview,
 } from "./parse.ts";
@@ -39,6 +40,26 @@ export const commentEventOf = (comment: ParsedComment): WatchEvent => ({
     ...(comment.url
       ? [{ kind: "url", name: "comment-url", value: comment.url }]
       : []),
+  ],
+});
+
+// The review request's marker and event. The marker is the thread id
+// AND the updated_at together: the feed's rows re-serve pass after
+// pass — the read includes read threads, and the watcher never marks a
+// thread read — so an unchanged row must not re-wake, while a thread
+// whose updated_at bumps is a new marker and a new wake. The event's
+// type is the request's own, never a review variant: a request aimed
+// at the user is not a review.
+export const notificationMarkerOf = (row: ParsedNotification): string =>
+  `n${row.threadId}@${row.updatedAt}`;
+
+export const notificationEventOf = (row: ParsedNotification): WatchEvent => ({
+  id: notificationMarkerOf(row),
+  type: "review-request",
+  fields: [
+    { kind: "id", name: "thread", value: row.threadId },
+    { kind: "ref", name: "pr", value: `${row.repo}#${row.number}` },
+    ...(row.url ? [{ kind: "url", name: "pr-url", value: row.url }] : []),
   ],
 });
 
@@ -131,7 +152,9 @@ export const eventValue = (
 const watchTarget = (watch: AdoptedWatch) =>
   watch.kind === "github-branch"
     ? `${watch.repo} branch ${watch.ref}`
-    : `${watch.repo}#${watch.ref}`;
+    : watch.kind === "github-notifications"
+      ? `the ${watch.ref} feed`
+      : `${watch.repo}#${watch.ref}`;
 
 const watchHead = (watch: AdoptedWatch) =>
   `watch ${watch.id} — ${watch.kind} ${watchTarget(watch)}${watch.note ? ` — ${watch.note}` : ""}`;
@@ -175,6 +198,27 @@ export const changeMail = (watch: AdoptedWatch, event: WatchEvent): string => {
   if (eventValue(event, "draft") === "true") lines.push("draft");
   if (eventValue(event, "updated-at"))
     lines.push(`updated at ${eventValue(event, "updated-at")}`);
+  if (eventValue(event, "pr-url"))
+    lines.push(`url ${eventValue(event, "pr-url")}`);
+  return mailEnvelope(lines);
+};
+
+// The review request's mail: what it is — a request aimed at the user,
+// never a review. The line states the request, never its arrival: the
+// wake reads a bumped review_requested row, and the parser's comment
+// carries the reason-trust caveat. The subject url is the api row's
+// own pointer; the PR title the feed carries has nowhere to ride and
+// must not.
+export const reviewRequestMail = (
+  watch: AdoptedWatch,
+  event: WatchEvent,
+): string => {
+  const lines = [
+    "GitHub mail — review request",
+    watchHead(watch),
+    "",
+    `review request for you on ${eventValue(event, "pr")}`,
+  ];
   if (eventValue(event, "pr-url"))
     lines.push(`url ${eventValue(event, "pr-url")}`);
   return mailEnvelope(lines);

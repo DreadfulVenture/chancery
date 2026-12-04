@@ -54,6 +54,24 @@ const ZCommentRow = z.looseObject({
   html_url: z.string().nullish(),
 });
 
+// The notification row's boundary shape (GET /notifications). The
+// subject's title and the repository block ride the wire and stop here
+// — the parsed row carries none of them. The thread id is the api's
+// string id; a row that spells it numerically folds to the same string
+// form.
+const ZNotificationRow = z.looseObject({
+  id: z.union([z.string(), z.number()]),
+  reason: z.string(),
+  updated_at: z.string(),
+  subject: z
+    .looseObject({
+      title: z.string().nullish(),
+      url: z.string().nullish(),
+      type: z.string().nullish(),
+    })
+    .nullish(),
+});
+
 // The branch record's boundary shape (GET
 // /repos/{owner}/{repo}/branches/{branch}): the head commit's sha.
 const ZBranchRecord = z.looseObject({
@@ -144,6 +162,16 @@ export type ParsedComment = {
   id: number;
   createdAt: string;
   author?: string;
+  url?: string;
+};
+
+// One parsed notification row, as the kind wakes on it: the thread's
+// identity and its bump time, and the pull request the subject names.
+export type ParsedNotification = {
+  threadId: string;
+  updatedAt: string;
+  repo: string;
+  number: number;
   url?: string;
 };
 
@@ -246,6 +274,73 @@ export const parseCommentRows = (raw: unknown): ParsedComment[] | null => {
     });
   }
   return comments;
+};
+
+// The pull request a notification subject's url names: the api url's
+// own path — /repos/{owner}/{repo}/pulls/{number} — under whatever host
+// the api answers from. Null when the path names anything else.
+const pullRequestOfSubjectUrl = (
+  url: string,
+): { repo: string; number: number } | null => {
+  let path: string;
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    return null;
+  }
+  const match = /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)$/.exec(path);
+  if (!match) return null;
+  const number = Number(match[3]);
+  if (!Number.isInteger(number) || number <= 0) return null;
+  return { repo: `${match[1]}/${match[2]}`, number };
+};
+
+// One notifications page (GET /notifications), read down to the rows
+// the kind wakes on: a review request aimed at the token's own user, on
+// a pull request. A row with any other reason (a mention, an
+// authorship, a subscription) or any other subject type drops here —
+// the kind exists for review requests, and a row that can never wake
+// takes no marker. A row whose subject url does not name a pull request
+// drops with it.
+//
+// The reason is trusted not to survive unrelated bumps — unverified.
+// The wake reads a bumped review_requested row as a request arriving (a
+// first or a re-request), and nothing else reads the pull request's
+// requested-reviewers state, so if a thread's reason stayed
+// review_requested across later activity, another bump could wake the
+// kind without a request having arrived. The docs do not settle it:
+// docs.github.com's REST activity notifications page says a row's
+// reason corresponds to the activity that triggered the notification
+// and is picked by priority when several apply to one event, and says
+// nothing about a thread's reason across updates. The mail therefore
+// states the request, never its arrival.
+export const parseNotificationRows = (
+  raw: unknown,
+): ParsedNotification[] | null => {
+  if (!Array.isArray(raw)) return null;
+  const rows: ParsedNotification[] = [];
+  for (const row of raw) {
+    const parsed = ZNotificationRow.safeParse(row);
+    if (!parsed.success) continue;
+    const threadId = String(parsed.data.id).trim();
+    const updatedAt = parsed.data.updated_at.trim();
+    if (!threadId || !updatedAt) continue;
+    if (parsed.data.reason.trim() !== "review_requested") continue;
+    const subjectUrl = parsed.data.subject?.url?.trim();
+    if (parsed.data.subject?.type?.trim() !== "PullRequest" || !subjectUrl) {
+      continue;
+    }
+    const target = pullRequestOfSubjectUrl(subjectUrl);
+    if (!target) continue;
+    rows.push({
+      threadId,
+      updatedAt,
+      repo: target.repo,
+      number: target.number,
+      url: subjectUrl,
+    });
+  }
+  return rows;
 };
 
 export const parseBranchHead = (raw: unknown): string | null => {

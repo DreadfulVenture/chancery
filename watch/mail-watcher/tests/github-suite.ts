@@ -53,6 +53,12 @@ type GhState = {
   comments: Array<Record<string, unknown>>;
   // Branch name to head sha; a name absent here answers 404.
   branches: Record<string, string>;
+  // The token user's notifications feed (GET /notifications), the rows
+  // as the api carries them.
+  notifications: Array<Record<string, unknown>>;
+  // When true, the notifications route answers an object that is not a
+  // page of rows — the parse-null path's shape.
+  notificationsBad: boolean;
   // Per head sha: the workflow runs, the check runs, and the combined
   // status. A sha absent from one answers that surface empty
   // (total_count 0).
@@ -92,6 +98,8 @@ export function ghState(): GhState {
     reviews: [],
     comments: [],
     branches: {},
+    notifications: [],
+    notificationsBad: false,
     workflowRuns: {},
     checkRuns: {},
     statuses: {},
@@ -109,7 +117,9 @@ export function ghState(): GhState {
 export async function startGithub(state: GhState) {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
-    state.calls.push(`${url.pathname}${url.search}`);
+    // The method rides the record: a call is "GET /path?query" — the
+    // never-marks-read promise is assertable against it.
+    state.calls.push(`${req.method} ${url.pathname}${url.search}`);
     state.auth.push(String(req.headers.authorization ?? ""));
     const reply = (
       code: number,
@@ -141,6 +151,15 @@ export async function startGithub(state: GhState) {
     }
     if (state.outage) {
       reject(500, "github outage");
+      return;
+    }
+    if (url.pathname === "/notifications") {
+      reply(
+        200,
+        state.notificationsBad
+          ? { message: "not a page of rows" }
+          : state.notifications,
+      );
       return;
     }
     const branch = /^\/repos\/[^/]+\/[^/]+\/branches\/(.+)$/.exec(url.pathname);
@@ -488,6 +507,30 @@ export const mkComment = (
   user: { login: "grace" },
   html_url: `https://github.example.invalid/acme/widgets#comment-${id}`,
   body: "the body text the mail must never carry",
+  ...over,
+});
+
+// The subject url's api shape, under the api host the subject urls
+// carry: the path is what the parser reads the repo and number off.
+export const PR_SUBJECT_URL =
+  "https://api.github.example.invalid/repos/acme/widgets/pulls/12";
+
+// A notification row (GET /notifications): a review request aimed at
+// the token user unless the test says otherwise. The subject's title
+// stands in for the free text the mail must never carry.
+export const mkNotification = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id: String(id),
+  unread: true,
+  reason: "review_requested",
+  updated_at: new Date(Date.now() - 60_000).toISOString(),
+  subject: {
+    title: "the PR title the mail must never carry",
+    url: PR_SUBJECT_URL,
+    type: "PullRequest",
+  },
   ...over,
 });
 

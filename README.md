@@ -38,18 +38,22 @@ on). Code that works only against Forgejo says Forgejo; forge is kept for the ge
 Forgejo runs and wakes its session when a pull-request review arrives after the watch registers; the PagerDuty source
 turns PagerDuty incidents into mail the same way; the Linear source turns ticket changes on watched Linear projects into
 mail under the same temporal rule — a ticket's changes wake only from its registration cursor onward, never the
-pre-registration backlog. The GitHub source follows pull requests (`github-pr`), issues (`github-issue`), and pushed
-branches (`github-branch`) by polling the REST API. A `github-pr` or `github-branch` watch wakes once when its head
-commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that other apps post (a review
-bot, a security scanner), and the combined commit status, and holding while a workflow run or check run is still
-unfinished or a workflow run is awaiting a maintainer's approval. A new head pushed arms a fresh verdict. The director
-registers a `github-branch` watch at dispatch when a worktree's origin is on github.com, and the Forgejo `branch` watch
-for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each requested pull request's
-reviews once and answers per request immediately: a review request Forgejo still owes a verdict on — an unanswered
-REQUEST_REVIEW marker with no verdict after it — arms its own watch row that mails once when the requested reviewer's
-verdict lands and dissolves, while a pull request whose latest interaction is already a verdict (or that carries no
-reviews) answers nothing-pending in the tool result and creates no row, so the register-backlog spend never eats a
-review that is pending right now. All of the reading and every source token live in the standalone daemon
+pre-registration backlog. The GitHub source follows pull requests (`github-pr`), issues (`github-issue`), pushed
+branches (`github-branch`), and the token user's own notifications feed (`github-notifications`) by polling the REST
+API. A `github-notifications` watch wakes once per review request aimed at the token's user — a first request or a
+re-request; a mention or any other reason never wakes, the feed's review requests at register are the spent backlog, the
+read includes read threads (the api's `all=true`) so a request the user reads in their own GitHub ui still wakes, and
+the watcher never marks a thread read — the user's unread state stays theirs. A `github-pr` or `github-branch` watch
+wakes once when its head commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that
+other apps post (a review bot, a security scanner), and the combined commit status, and holding while a workflow run or
+check run is still unfinished or a workflow run is awaiting a maintainer's approval. A new head pushed arms a fresh
+verdict. The director registers a `github-branch` watch at dispatch when a worktree's origin is on github.com, and the
+Forgejo `branch` watch for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each
+requested pull request's reviews once and answers per request immediately: a review request Forgejo still owes a verdict
+on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms its own watch row that mails once when the
+requested reviewer's verdict lands and dissolves, while a pull request whose latest interaction is already a verdict (or
+that carries no reviews) answers nothing-pending in the tool result and creates no row, so the register-backlog spend
+never eats a review that is pending right now. All of the reading and every source token live in the standalone daemon
 (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and proxies the watch tools to the
 daemon's local route.
 
@@ -274,9 +278,9 @@ provides:
   `dbPath`, the slack, github, pagerduty, and linear blocks, and optionally `webhookUrl`). Keep tokens and the webhook
   secret out of it: each source reads its token from the environment first and the file wins per key, so a token in the
   file overrides the secret one, and a file in the nix store is world-readable. The GitHub kinds (`github-pr`,
-  `github-issue`, `github-branch`, and with them the director's GitHub CI watch at dispatch) work only when the file
-  carries the github block and a github token is set, in the block or `GITHUB_TOKEN` (the environment is the place for
-  it, as above); without them a register of a GitHub kind throws.
+  `github-issue`, `github-branch`, `github-notifications`, and with them the director's GitHub CI watch at dispatch)
+  work only when the file carries the github block and a github token is set, in the block or `GITHUB_TOKEN` (the
+  environment is the place for it, as above); without them a register of a GitHub kind throws.
 - The GitHub token has to be able to read check runs on every watched repository, because the CI verdict reads them. A
   gh CLI OAuth token (for example the output of `gh auth token`), a classic personal access token with `repo` scope, or
   a GitHub App token can. A fine-grained personal access token cannot: GitHub's docs for the check-runs route
@@ -284,8 +288,9 @@ provides:
   accept only GitHub App tokens among the fine-grained token types, and say OAuth app tokens and classic tokens need the
   `repo` scope on a private repository. On a fine-grained token every CI read fails, the watcher's debug log records
   GitHub's refusal on a `head.ci.unread` line, and no verdict arrives. Beyond check runs, the watcher reads branches,
-  pull requests and their reviews and comments, issues and their comments, Actions workflow runs, and commit statuses,
-  all read-only.
+  pull requests and their reviews and comments, issues and their comments, the token user's notifications feed, read
+  threads included (read only — it never marks a thread read), Actions workflow runs, and commit statuses, all
+  read-only.
 
 - The secrets in the environment, from a file the service manager reads: `FORGEJO_TOKEN` (the watcher is off without
   it), `SLACK_TOKEN`, `GITHUB_TOKEN`, `PAGERDUTY_TOKEN`, `LINEAR_TOKEN`, `WATCHER_WEBHOOK_SECRET` (empty or unset makes

@@ -10,6 +10,11 @@ import { lastPageOf } from "./parse.ts";
 const GH_REVIEWS_PER_READ = 100;
 // The comments page: the newest window, newest-first on the wire.
 const GH_COMMENTS_PER_READ = 50;
+// The notifications feed: one read per pass. The user feed's own page
+// ceiling is 50 (docs.github.com, REST activity notifications), and the
+// api answers it sorted by most recently updated — the single page is
+// the newest window.
+const GH_NOTIFICATIONS_PER_READ = 50;
 // The workflow-run, check-run, and status walks: per_page at the api's
 // maximum, and a page cap a head's rows never plausibly pass. A head
 // past the cap reads short of the api's total, and the verdict holds
@@ -112,6 +117,7 @@ export type GitHubReads = {
   ) => Promise<unknown>;
   reviews: (owner: string, repo: string, number: number) => Promise<unknown>;
   comments: (owner: string, repo: string, number: number) => Promise<unknown>;
+  notifications: () => Promise<unknown>;
   branch: (owner: string, repo: string, name: string) => Promise<unknown>;
   workflowRuns: (owner: string, repo: string, sha: string) => Promise<unknown>;
   checkRuns: (owner: string, repo: string, sha: string) => Promise<unknown>;
@@ -127,7 +133,19 @@ export const readsOf = (config: {
   url: string;
 }): GitHubReads => {
   const client = githubClient(config);
+  return {
+    ...recordReadsOf(client),
+    notifications: notificationsReadOf(client),
+    ...ciReadsOf(client),
+  };
+};
 
+// The per-record reads: the pull/issue record, its reviews pages, and
+// its comments page — the surfaces a github-pr or github-issue watch
+// polls, and the register-time baseline reads.
+const recordReadsOf = (
+  client: ReturnType<typeof githubClient>,
+): Pick<GitHubReads, "record" | "reviews" | "comments"> => {
   const record = async (
     owner: string,
     repo: string,
@@ -166,7 +184,26 @@ export const readsOf = (config: {
     return answer.body;
   };
 
-  return { record, reviews, comments, ...ciReadsOf(client) };
+  return { record, reviews, comments };
+};
+
+// The token user's notifications feed, one read per pass. The read
+// asks the api's all=true: the default answers the unread rows only,
+// and a request the token user reads in their own GitHub ui must not
+// leave the feed before the watcher's next poll sees it — read threads
+// stay in the answer. The watcher never marks a thread read; the
+// user's unread state stays theirs. The user feed's own page ceiling
+// is 50 (docs.github.com, REST activity notifications), and the api
+// answers it sorted by most recently updated — the single page is the
+// newest window.
+const notificationsReadOf = (client: ReturnType<typeof githubClient>) => {
+  return async () => {
+    const answer = await client.get("/notifications", {
+      all: "true",
+      per_page: GH_NOTIFICATIONS_PER_READ,
+    });
+    return answer.body;
+  };
 };
 
 const ciReadsOf = (
