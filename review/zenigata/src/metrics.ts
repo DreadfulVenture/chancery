@@ -32,7 +32,7 @@ const FAMILIES: Array<CounterDef | HistogramDef> = [
   {
     kind: "counter",
     name: "zenigata_degenerate_reviews_total",
-    help: "Runs settled failed over a contentless landed review, by repository.",
+    help: "Failed runs whose landed review carried no content, by repository.",
     labels: ["repo"],
   },
   {

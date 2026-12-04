@@ -459,11 +459,13 @@ review ends in a review or in a message.
 
 A review whose body is empty and which carries no inline comment is a broken run, not a thin record: the author has
 nothing to address, and a REQUEST_CHANGES one stands on the pull request as a merge-blocking verdict. When the
-bookkeeping lookup finds such a review, the run settles failed with the bookkeeping stage naming the degenerate post —
-the journal record carries the landed shape as evidence, the status row shows the failure (the status page reads it),
-the server log names it, and `zenigata_degenerate_reviews_total` counts it. The bot neither retries the run nor removes
-its own degenerate post: a retry would post a second review and leave the first standing, and the recovery is a
-re-request, whose review supersedes the empty one.
+bookkeeping lookup finds such a review, the run settles failed — the journal record carries the landed shape as
+evidence, the status row shows the failure (the status page reads it), and `zenigata_degenerate_reviews_total` counts
+it. When the guard refuses the run itself — the session reported posted over the contentless review — the failure
+message and the server log name the degenerate post; when the session reports failed over one the lookup found, those
+carry the session's report, and the record's landed shape carries the degenerate fact. The guard itself neither retries
+the run nor removes the bot's own degenerate post: a retry would post a second review and leave the first standing, and
+the recovery is a re-request, whose review supersedes the empty one.
 
 ## The adapter's expected-head duty
 
