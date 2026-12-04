@@ -262,6 +262,21 @@ export function loadConfig(): ConfigGetter {
   return getter;
 }
 
+// The optional backoff knobs' parse (env first, then the client.json
+// setting): a missing or empty value takes the fallback, a present
+// number rides as given — zero included, so a deployment that asks for
+// no backoff gets none — and an unreadable value falls back too.
+export function msKnob(
+  env: string | undefined,
+  setting: unknown,
+  fallback: number,
+): number {
+  const raw = env !== undefined && env !== "" ? env : setting;
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export const MAX_MEMORY_CHARACTERS = 1200;
 export const MEMORY_ELISION = "…[truncated]…";
 // Compliance-ladder delivery (PRD-179): the turn report is the ladder's only
@@ -284,11 +299,17 @@ export const SESSION_OPEN_BACKOFF_MS_DEFAULT = 30_000;
 export const TOOL_MOMENT_TIMEOUT_MS = 2000;
 export const TOOL_MOMENT_BACKOFF_MS = 30_000;
 
-// MCP live recovery: when the location's memory MCP server sits absent,
-// failed or disabled, the prompt hook cycles the plugin's registration.
-// A cycle that cannot confirm the connection backs off — a down daemon
+// MCP live recovery: when the location's memory MCP server sits absent
+// or failed, the prompt hook cycles the plugin's registration — a
+// disabled server stays down, the user's deliberate disconnect. A cycle
+// that cannot confirm the connection backs off — a down daemon
 // must not collect a dispose-and-re-register per prompt.
 export const MCP_HEAL_BACKOFF_MS_DEFAULT = 30_000;
+// The cycle's transform bound: the await resolves only after the host
+// has replaced the server and run its connection start, so a wedged
+// daemon must not hang the prompt hook on it. A timed-out cycle answers
+// unconfirmed and backs off.
+export const MCP_HEAL_TIMEOUT_MS = 5_000;
 
 // The memory MCP connection's URL (memory-mcp.ts registers and heals it
 // with this): the client name and the lineage initiator ride on the URL
@@ -429,6 +450,32 @@ export function requestWithTimeout(
     body: JSON.stringify(body),
     signal: controller.signal,
   }).finally(() => clearTimeout(timer));
+}
+
+// The bounded await for a host call that rides the daemon's round trip
+// without a fetch of its own (the heal's transform resolves only after
+// the host's connection start answers): the wait is timed like every
+// daemon-facing one, the rejection carries the operation's name, and the
+// call itself keeps running — only the wait gives up.
+export async function awaitWithTimeout<T>(
+  what: string,
+  timeoutMs: number,
+  run: Promise<T>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      run,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${what} timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // The session-start block (PRJ-176): the standing KB doc plus the opening

@@ -409,6 +409,31 @@ test("overlapping prompts fetch the block once", async () => {
   );
 });
 
+test("a numeric zero backoff is a value, not a missing one", async () => {
+  let calls = 0;
+  await withDaemon(
+    (body, url) => {
+      if (url !== "/session-open") return SILENT;
+      calls += 1;
+      return calls === 1 ? { crash: true } : OPEN;
+    },
+    async ({ fire, sessionHooks, synthetics }) => {
+      const turn = () =>
+        fire(sessionHooks, "prompt", {
+          sessionID: "s1",
+          prompt: { text: "fix the flaky kb test" },
+        });
+      await turn();
+      await turn();
+      assert.ok(
+        synthetics.some((s) => s.text.includes("Project knowledge:")),
+        "the numeric zero retried on the next prompt, not the 30s default",
+      );
+    },
+    { session_open_backoff_ms: 0 },
+  );
+});
+
 test("a failed fetch backs off before it retries", async () => {
   let calls = 0;
   await withDaemon(

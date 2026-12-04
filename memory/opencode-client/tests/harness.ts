@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { HOME, QUEUE_DIR, QUEUE_FILE, writeClientConfig } from "./sandbox.ts";
 import plugin from "../memory.ts";
 
@@ -27,6 +28,19 @@ export function fakeContext() {
   // dispose flag.
   const mcpServers = new Map<string, string>([["memory", "connected"]]);
   let mcpReachable = true;
+  // The pinned host's failure modes, off by default: the deep-equal
+  // skip (a set of an unchanged config is a no-op), a dispose that
+  // hangs or reports refusal after doing its work, a transform that
+  // never resolves, and a transform whose resolution waits for the
+  // test's release (the late resolution the heal's timeout must
+  // survive, deterministic where a timer would race). The heal's
+  // blockers lived exactly where the friendly default was silent
+  // about them.
+  let mcpDeepEqualSkip = false;
+  let mcpDisposeBehavior: "ok" | "hang" | "refuse" = "ok";
+  let mcpTransformHangs = false;
+  let mcpTransformHoldArmed = false;
+  let mcpTransformRelease: (() => void) | undefined;
   const mcpRegistrations: Array<{
     sets: Array<{ name: string; config: unknown }>;
     disposed: boolean;
@@ -57,6 +71,12 @@ export function fakeContext() {
         };
         callback({
           set: (name, config) => {
+            // The pinned host's reconcile: a set of an unchanged config
+            // is a no-op — the entry and its connection survive
+            // untouched. Modeled when enabled; the friendly default
+            // always applies the set.
+            if (mcpDeepEqualSkip && isDeepStrictEqual(mcp[name], config))
+              return;
             mcp[name] = config;
             registration.sets.push({ name, config });
             // A registration against a reachable daemon connects; the
@@ -67,9 +87,25 @@ export function fakeContext() {
           },
         });
         mcpRegistrations.push(registration);
+        // The set lands at call time, like the pinned host's; the
+        // resolution is what a hold or a hang pushes late — the
+        // eventual handle comes back only then.
+        if (mcpTransformHoldArmed)
+          await new Promise((resolve) => {
+            mcpTransformRelease = resolve;
+          });
+        if (mcpTransformHangs) return new Promise(() => {});
         return {
           dispose: async () => {
+            // The pinned host's dispose removes the registration's own
+            // sets — the closure is gone and the entry's config source
+            // with it. Refusal reports after the work, the way a
+            // dispose whose notify failed does.
+            if (mcpDisposeBehavior === "hang") return new Promise(() => {});
+            for (const { name } of registration.sets) delete mcp[name];
             registration.disposed = true;
+            if (mcpDisposeBehavior === "refuse")
+              throw new Error("dispose refused");
           },
         };
       },
@@ -123,6 +159,23 @@ export function fakeContext() {
     },
     setMcpReachable(reachable: boolean) {
       mcpReachable = reachable;
+    },
+    setMcpDeepEqualSkip(enabled: boolean) {
+      mcpDeepEqualSkip = enabled;
+    },
+    setMcpDisposeBehavior(behavior: "ok" | "hang" | "refuse") {
+      mcpDisposeBehavior = behavior;
+    },
+    setMcpTransformHeld(enabled: boolean) {
+      mcpTransformHoldArmed = enabled;
+    },
+    releaseMcpTransform() {
+      const release = mcpTransformRelease;
+      mcpTransformRelease = undefined;
+      release?.();
+    },
+    setMcpTransformHangs(hangs: boolean) {
+      mcpTransformHangs = hangs;
     },
     mcpRegistrations,
     async fire(map: Map<string, Function[]>, name: string, event: unknown) {

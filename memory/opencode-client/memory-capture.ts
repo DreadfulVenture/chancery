@@ -22,6 +22,7 @@ import {
   loadConfig,
   momentEvent,
   requestWithTimeout,
+  msKnob,
   configPath,
   mcpUrlOf,
   TOOLS_WITH_CWD,
@@ -414,16 +415,13 @@ export const adoptDrivenParent = (
 
 // The session-start block's backoff: the optional knob (client.json /
 // env) the tests shrink to exercise the retry; deployments get the 30s
-// default.
-const sessionOpenBackoffMs = (state: CoreState): number => {
-  const raw =
-    process.env.MEMORY_SESSION_OPEN_BACKOFF_MS ||
-    state.setting.settings.session_open_backoff_ms;
-  const parsed = raw ? Number(raw) : NaN;
-  return Number.isFinite(parsed) && parsed >= 0
-    ? parsed
-    : SESSION_OPEN_BACKOFF_MS_DEFAULT;
-};
+// default. A zero is a value — the deployment asked for no window.
+const sessionOpenBackoffMs = (state: CoreState): number =>
+  msKnob(
+    process.env.MEMORY_SESSION_OPEN_BACKOFF_MS,
+    state.setting.settings.session_open_backoff_ms,
+    SESSION_OPEN_BACKOFF_MS_DEFAULT,
+  );
 
 // Tool-moment delivery (PRJ-170): what the enrolled tool_rules say
 // when a bound tool is about to run. Deterministic on the daemon —
@@ -809,15 +807,6 @@ export function createCore({
     // against the same stamps the dispatch link reads.
     memoryWriteDenied: (sessionID: string) =>
       memoryWriteDeniedOf(state, sessionApi, sessionID),
-    // The client name and the lineage initiator ride on the URL rather
-    // than on each tool call: the daemon stamps writes from the first and
-    // gates them on the second, and one client cannot claim to be
-    // another by editing a payload.
-    // The client name and the lineage initiator ride on the URL rather
-    // than on each tool call: the daemon stamps writes from the first and
-    // gates them on the second, and one client cannot claim to be
-    // another by editing a payload. The builder lives in memory-core.ts;
-    // memory-mcp.ts heals the registration with the same URL.
     mcpUrl: mcpUrlOf(state),
     wantsCwd: (tool: string) => TOOLS_WITH_CWD.has(tool),
     ...momentSurface(state),

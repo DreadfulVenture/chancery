@@ -22,7 +22,7 @@ mkdirSync(join(serviceDir, "data"), { recursive: true });
 // daemon bring their own via withDaemon, which overrides per request.
 export const DEFAULT_DAEMON_URL = "http://127.0.0.1:1";
 
-export function writeClientConfig(overrides: Record<string, string> = {}) {
+export function writeClientConfig(overrides: Record<string, unknown> = {}) {
   writeFileSync(
     join(serviceDir, "client.json"),
     JSON.stringify({

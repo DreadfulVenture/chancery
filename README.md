@@ -210,8 +210,8 @@ every other skill is the same bytes in both trees.
   contract below; secrets such as `MEMORY_HUB_API_KEY` belong in a secret file the service manager reads, not in nix.
 - **`client.json`.** The clients run with whatever environment their editor was launched from, so they read the daemon's
   address from a file at `~/.local/services/memory/client.json`, or wherever `MEMORY_CLIENT_CONFIG` points in every
-  client. `daemon_url` and `queue_dir` are required; `log_level`, `initiator`, and `session_open_backoff_ms` are
-  optional. For the default daemon settings:
+  client. `daemon_url` and `queue_dir` are required; `log_level`, `initiator`, `session_open_backoff_ms`, and
+  `mcp_heal_backoff_ms` are optional. For the default daemon settings:
 
   ```json
   {
@@ -351,6 +351,7 @@ The environment contract, with the daemon's and the launcher's defaults:
 | `MEMORY_CONSOLIDATION_IDLE_SECS` | How quiet a session must be before its turns are summarized                                                                                                                                                                                                       | `600`                                 |
 | `MEMORY_SPAN_LOG`                | The daemon's span-log level: `debug`, `info`, or `error`                                                                                                                                                                                                          | `info`                                |
 | `MEMORY_TOOL_HOLDS`              | Whether a tool rule may refuse a bound tool's first call in a conversation; `0` makes every tool rule informational                                                                                                                                               | `1`                                   |
+| `MEMORY_MCP_HEAL_BACKOFF_MS`     | How long the OpenCode plugin waits before retrying an unconfirmed memory-server re-registration (`mcp_heal_backoff_ms` in `client.json`); `0` retries on the next prompt                                                                                          | `30000`                               |
 | `MEMORY_MACHINE_ID`              | The origin stamp on records; the hostname when unset                                                                                                                                                                                                              | unset                                 |
 | `MEMORY_HUB_API_KEY`             | The hub's credential — secret-file territory (agenix/sops), not cleartext config                                                                                                                                                                                  | empty                                 |
 | `MEMORY_FLOOR_RULE_PATH`         | Where the daemon renders the floor as an always-applied Cursor rule; empty renders none                                                                                                                                                                           | empty                                 |

@@ -1,6 +1,7 @@
 // The MCP live-recovery leg: the prompt hook's repair of the location's
 // memory MCP registration, and the one-time note when a repair cannot
-// be confirmed. Background, pinned to opencode v2.4.4:
+// be confirmed or the server sits deliberately disabled. Background,
+// pinned to opencode v2.4.4:
 //
 // The memory MCP server exists only because the plugin registered it
 // (memory.ts setup, ctx.mcp.transform), and that registration is scoped
@@ -16,9 +17,11 @@
 // still-connecting server a startup grace), so a heal here lands on
 // this same turn's tool list.
 //
-// The leg reads the memory row's status; absent, failed or disabled
-// cycles the registration — never pending, which is an attempt in
-// flight. opencode v2.4.4 resolves an awaited ctx.mcp.transform only
+// The leg reads the memory row's status; absent or failed cycles the
+// registration — never pending, which is an attempt in flight, and
+// never disabled, which is a deliberate disconnect: the user's choice
+// stays down, and the session that prompted takes the note instead.
+// opencode v2.4.4 resolves an awaited ctx.mcp.transform only
 // after the Mcp service has replaced the server and run its connection
 // start (core/src/state.ts State.transform awaits its notify;
 // core/src/mcp/index.ts replaceServer awaits entry.connection.start,
@@ -39,11 +42,14 @@
 
 import {
   MCP_HEAL_BACKOFF_MS_DEFAULT,
+  MCP_HEAL_TIMEOUT_MS,
+  awaitWithTimeout,
   debug,
   disposeOf,
   asRow,
   asString,
   mcpUrlOf,
+  msKnob,
   type ConfigGetter,
 } from "./memory-core.ts";
 
@@ -51,8 +57,9 @@ import {
 // handle setup stored, the in-flight guard and backoff window (one
 // slot, not a map — the registration is the location's, and
 // overlapping prompts of different sessions contend for the same
-// cycle), the sessions that received the note (once per session,
-// the way sessionOpenDone settles its block), and the tool-surface
+// cycle), the sessions that received the note (once per session per
+// outage episode — a connected observation with the tools back clears
+// the ledger, so a later outage warns again), and the tool-surface
 // record: whether the session's last model request actually carried
 // memory tools, and how many surface-driven cycles ran without the
 // record turning present again.
@@ -156,22 +163,26 @@ async function memoryServerStatus(surface: McpHealSurface): Promise<McpHealth> {
 }
 
 // The heal's backoff: the optional knob (client.json / env) the tests
-// shrink to exercise the retry; deployments get the 30s default.
-const mcpHealBackoffMs = (state: McpHealState): number => {
-  const raw =
-    process.env.MEMORY_MCP_HEAL_BACKOFF_MS ||
-    state.setting.settings.mcp_heal_backoff_ms;
-  const parsed = raw ? Number(raw) : NaN;
-  return Number.isFinite(parsed) && parsed >= 0
-    ? parsed
-    : MCP_HEAL_BACKOFF_MS_DEFAULT;
-};
+// shrink to exercise the retry; deployments get the 30s default. A zero
+// is a value — the deployment asked for no window.
+const mcpHealBackoffMs = (state: McpHealState): number =>
+  msKnob(
+    process.env.MEMORY_MCP_HEAL_BACKOFF_MS,
+    state.setting.settings.mcp_heal_backoff_ms,
+    MCP_HEAL_BACKOFF_MS_DEFAULT,
+  );
 
 // The one-time note a session reads when a cycle could not confirm the
 // connection: the condition, the attempt, the remedies, and the
 // discipline while the tools are gone.
 const MCP_UNCONFIRMED_NOTE =
   "The memory tools are unavailable in this session: the memory MCP server is not connected, and the plugin's re-registration could not confirm a connection. Later prompts retry the reconnection, and restarting OpenCode also restores it. Until the server connects, memory reads and writes fail — if memory matters to this task, say plainly that it is unavailable.";
+
+// The one-time note for a deliberately disconnected server: no cycle
+// runs against the user's choice, and the session still learns why its
+// memory tools are gone.
+const MCP_DISABLED_NOTE =
+  "The memory tools are unavailable in this session: the memory MCP server is disabled. The plugin treats a disabled server as a deliberate disconnect and does not re-register it; re-enabling the server restores the tools on a later prompt. Until then, memory reads and writes fail — if memory matters to this task, say plainly that it is unavailable.";
 
 // The one-time note when the tools dropped from the session's surface
 // while the server stayed connected — the failure a status check alone
@@ -190,8 +201,16 @@ const SURFACE_CYCLE_LIMIT = 2;
 
 // One heal's outcome. "surface" marks the connected-but-empty path: the
 // cycle ran and confirmed a connection, and the session still reads its
-// note, because the loss itself is the reportable event.
-type McpHealOutcome = "healthy" | "recovered" | "surface" | "unconfirmed";
+// note, because the loss itself is the reportable event. "busy" is the
+// guard's no-action (a heal still trying never notes), and "disabled"
+// is the deliberate disconnect (no cycle, but the note).
+type McpHealOutcome =
+  | "healthy"
+  | "recovered"
+  | "surface"
+  | "busy"
+  | "disabled"
+  | "unconfirmed";
 
 // The registration cycle both paths share: dispose the old handle (its
 // transform drops out and the Mcp service removes the entry), then
@@ -207,12 +226,25 @@ async function cycleRegistration(
   state.mcpHealBusy = true;
   try {
     const handle = state.mcpRegistration.current;
-    if (handle) await handle.dispose();
-    const registered = await surface.transform((editor) => {
-      editor.set("memory", memoryServerConfig(mcpUrlOf(state)));
-    });
-    const dispose = disposeOf(registered);
-    state.mcpRegistration.current = dispose ? { dispose } : undefined;
+    state.mcpRegistration.current = undefined;
+    // The dispose is bounded like every daemon-facing await: at
+    // opencode v2.4.4 a hung connection.start holds the per-name lock
+    // and this dispose queues on it, so an unbounded await hangs the
+    // leg and the prompt hook with it. A hung or refusing dispose is
+    // said, the cycle goes on, and the next cycle retries with
+    // whatever handle the state holds.
+    if (handle) {
+      try {
+        await awaitWithTimeout(
+          "mcp heal dispose",
+          MCP_HEAL_TIMEOUT_MS,
+          handle.dispose(),
+        );
+      } catch (error) {
+        console.error(`[memory] mcp heal dispose failed: ${error}`);
+      }
+    }
+    await registerHealServer(state, surface);
     const after = await memoryServerStatus(surface);
     if (after.row === "present" && after.status === "connected") {
       state.mcpHealBusyUntil = 0;
@@ -221,8 +253,9 @@ async function cycleRegistration(
     state.mcpHealBusyUntil = now + mcpHealBackoffMs(state);
     return "unconfirmed";
   } catch (error) {
-    // A cycle that threw — a refusing dispose, a failed re-register —
-    // answers unconfirmed and backs off like a failed fetch.
+    // A cycle that threw — a failed re-register, a transform that
+    // outlived its wait — answers unconfirmed and backs off like a
+    // failed fetch.
     state.mcpHealBusyUntil = now + mcpHealBackoffMs(state);
     console.error(`[memory] mcp heal failed: ${error}`);
     return "unconfirmed";
@@ -231,26 +264,53 @@ async function cycleRegistration(
   }
 }
 
+// The re-register: the same URL through a fresh transform, in the one
+// shared config (memoryServerConfig) setup and the heal both use. The
+// wait is bounded like every daemon-facing await; the handle capture is
+// not — the transform's own promise records its dispose whenever it
+// resolves, including after a timed-out wait whose registration may
+// still complete, so the state ends holding the newest registration's
+// handle and the next cycle can remove what this cycle created.
+async function registerHealServer(
+  state: McpHealState,
+  surface: McpHealSurface,
+): Promise<void> {
+  const registered = surface.transform((editor) => {
+    editor.set("memory", memoryServerConfig(mcpUrlOf(state)));
+  });
+  registered.then(
+    (value) => {
+      const dispose = disposeOf(value);
+      if (dispose) state.mcpRegistration.current = { dispose };
+    },
+    () => {},
+  );
+  await awaitWithTimeout("mcp heal transform", MCP_HEAL_TIMEOUT_MS, registered);
+}
+
 // The connected-but-empty path: the server reads connected while the
 // session's last request carried no memory tools. Cycle, within the
-// cap; a cycle the guard refuses or that cannot confirm answers
-// unconfirmed like any other.
+// cap; a cycle the guard refuses answers busy (a heal still trying
+// never notes), one that cannot confirm answers unconfirmed like any
+// other.
 async function surfaceLossHeal(
   state: McpHealState,
   surface: McpHealSurface,
 ): Promise<McpHealOutcome> {
   const now = Date.now();
-  if (state.mcpHealBusy || now < state.mcpHealBusyUntil) return "unconfirmed";
+  if (state.mcpHealBusy || now < state.mcpHealBusyUntil) return "busy";
   if (state.surfaceCycles >= SURFACE_CYCLE_LIMIT) return "unconfirmed";
   state.surfaceCycles++;
   const outcome = await cycleRegistration(state, surface, now);
   return outcome === "recovered" ? "surface" : "unconfirmed";
 }
 
-// One prompt's heal attempt: cycle at most once. The outcome folds the
-// no-action cases (connected with the tools present, pending, an
-// unreadable status) into "healthy": none of them cycles, and none of
-// them notes.
+// One prompt's heal attempt: cycle at most once. The no-action cases:
+// "healthy" (connected with the tools present, pending, an unreadable
+// status — none of them cycle, none of them note), "busy" (a cycle in
+// flight or inside its backoff window — a heal still trying is not a
+// failed one, so it never notes), and "disabled" (a deliberate
+// disconnect — no cycle, but the session takes the note).
 async function doMcpHeal(
   state: McpHealState,
   surface: McpHealSurface,
@@ -259,30 +319,41 @@ async function doMcpHeal(
   if (before.row === "present") {
     if (before.status === "connected") {
       state.mcpHealBusyUntil = 0;
-      // The connection lives; the last request's record decides. No
-      // record yet — a session that has made no request — claims
-      // nothing either way.
+      // The connection lives; the last request's record decides. A
+      // record not reading absent — the tools present, or no request
+      // yet to claim either way — ends the outage episode: the
+      // surface cap re-arms and the note ledger clears. An absent
+      // record is the surface loss, the connected-but-empty path
+      // below, and the session's note stays once.
       if (state.surface.current !== "absent") {
         state.surfaceCycles = 0;
+        state.mcpNoted.clear();
         return "healthy";
       }
       return surfaceLossHeal(state, surface);
     }
-    if (before.status !== "failed" && before.status !== "disabled")
-      return "healthy";
+    if (before.status === "disabled") return "disabled";
+    if (before.status !== "failed") return "healthy";
   }
   const now = Date.now();
-  if (state.mcpHealBusy || now < state.mcpHealBusyUntil) return "unconfirmed";
-  return cycleRegistration(state, surface, now);
+  if (state.mcpHealBusy || now < state.mcpHealBusyUntil) return "busy";
+  const outcome = await cycleRegistration(state, surface, now);
+  // The note ledger clears here, not in the shared cycle: a
+  // surface-driven cycle's recovery is not a connection recovery, and
+  // its session's note stays once.
+  if (outcome === "recovered") state.mcpNoted.clear();
+  return outcome;
 }
 
 // The prompt hook's entry: the heal plus the note's one-time discipline.
 // A host without the list surface takes the silent no-op. The note
 // marks its session even when the injection later fails — the next
 // prompt retries the cycle regardless, and a per-session note is once
-// per session. A surface loss notes too: the tools dropping while the
-// connection lives is the event the session should hear about, whether
-// or not the cycle that followed landed.
+// per session. A disabled server never cycles but still notes: the
+// session's memory tools are gone and it deserves to know why. A
+// surface loss notes too: the tools dropping while the connection
+// lives is the event the session should hear about, whether or not the
+// cycle that followed landed.
 export async function doMcpRecover(
   state: McpHealState,
   surface: McpHealSurface | undefined,
@@ -290,8 +361,15 @@ export async function doMcpRecover(
 ): Promise<string | undefined> {
   if (!surface) return undefined;
   const outcome = await doMcpHeal(state, surface);
-  if (outcome === "healthy" || outcome === "recovered") return undefined;
+  if (outcome === "healthy" || outcome === "recovered" || outcome === "busy")
+    return undefined;
+  const note =
+    outcome === "disabled"
+      ? MCP_DISABLED_NOTE
+      : outcome === "surface"
+        ? MCP_SURFACE_NOTE
+        : MCP_UNCONFIRMED_NOTE;
   if (state.mcpNoted.has(sessionID)) return undefined;
   state.mcpNoted.add(sessionID);
-  return outcome === "surface" ? MCP_SURFACE_NOTE : MCP_UNCONFIRMED_NOTE;
+  return note;
 }
