@@ -71,7 +71,7 @@ def record_payload(store, table: str, row_id: str) -> dict | None:
         "working_memory": (
             "id, content, source, timestamp, session_id, importance, "
             "metadata_json, veracity, author_id, author_type, kind, "
-            "repo, origin, app"
+            "repo, origin, app, captured_by"
         ),
         "episodic_memory": (
             "id, content, source, timestamp, session_id, importance, "

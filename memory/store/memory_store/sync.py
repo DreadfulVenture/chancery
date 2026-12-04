@@ -478,6 +478,13 @@ class SyncClient:
             # with; only captures default to the capture origin.
             default_origin = "deliberate" if kind == "memory" else "capture"
             _normalize_provenance(payload, default_app="opencode", default_origin=default_origin)
+            # A payload that names no host is attributed to the record's
+            # submitting daemon: the envelope's machine_id is the machine
+            # whose write created this record, so a replayed record lands
+            # owned instead of feeding the unowned pool (DV-210). A payload
+            # that carries captured_by — including a deliberate '' from a
+            # pre-stamp straggler edit — wins: the editor is not the origin.
+            payload.setdefault("captured_by", record.get("machine_id") or "")
             self.store.upsert_capture(payload, force=True)
             if kind == "capture":
                 self.store.record_capture_turn(payload)

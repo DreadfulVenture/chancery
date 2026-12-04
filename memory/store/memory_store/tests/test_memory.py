@@ -4,6 +4,7 @@ budget surfacing, and the in-place correction contract."""
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ import harness
 from memory_store.mcp_commands import ALL_COMMANDS
 from memory_store.mcp_commands.command import ToolError
 from memory_store.store import EMBEDDING_DIM, MAX_MEMORY_CHARS, Store
+from memory_store.sync import SyncClient
 
 
 def stub_repo(name):
@@ -403,6 +405,32 @@ class UpdateTests(unittest.TestCase):
     def test_rejects_unknown_row(self):
         with self.assertRaises(ToolError):
             self.h.call("memory_update", id="mffff000000000000", content="x")
+
+    def test_a_straggler_edit_ships_the_row_stamp(self):
+        # The straggler route edits working_memory and emits a memory
+        # record; the record carries the row's captured_by so a peer lands
+        # the row owned instead of feeding the unowned pool (DV-210).
+        self.store.conn.execute(
+            """INSERT INTO working_memory
+                   (id, content, source, timestamp, session_id, importance,
+                    veracity, kind, repo, origin, app, captured_by)
+               VALUES ('mT1', 'stamped straggler', 'insight', '2026-01-01T00:00:00Z',
+                       'default', 0.5, 'unknown', 'speech', 'example', 'deliberate',
+                       'opencode', 'doyle')"""
+        )
+        self.store.conn.commit()
+        queue_dir = Path(self.tmp) / "queue"
+        sync = SyncClient(
+            self.store,
+            hub_url="http://127.0.0.1:9",
+            machine_id="testbox",
+            queue_dir=str(queue_dir),
+        )
+        straggler = harness.Harness(self.store, "testbox", sync=sync)
+        straggler.call("memory_update", id="mT1", source="convention")
+        record = json.loads((queue_dir / "outbound.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(record["kind"], "memory")
+        self.assertEqual(record["payload"]["captured_by"], "doyle")
 
 
 if __name__ == "__main__":

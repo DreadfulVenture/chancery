@@ -666,6 +666,36 @@ class DeliberateMigrationTests(unittest.TestCase):
         forgets = [p for kind, p in seen if kind == "forget"]
         self.assertEqual({p["table"] for p in forgets}, {"working_memory"})
 
+    def test_a_stamped_straggler_migrates_under_its_own_machine(self):
+        # A deliberate row the wire stamped (the record's submitting
+        # daemon, DV-210) keeps its host: the copy anchors under that
+        # machine's placeholder, not the legacy one.
+        self.store.conn.execute(
+            """INSERT INTO working_memory
+                   (id, content, source, timestamp, session_id, importance,
+                    veracity, kind, repo, origin, app, captured_by)
+               VALUES ('mS1', 'stamped straggler', 'insight', '2026-01-01T00:00:00Z',
+                       'default', 0.5, 'unknown', 'speech', 'example', 'deliberate',
+                       'opencode', 'doyle')"""
+        )
+        self.store.conn.commit()
+        seen: list = []
+        moved = self.store.migrate_deliberate_rows(
+            emit=lambda kind, payload: seen.append((kind, payload))
+        )
+        self.assertEqual(moved, 1)
+        got = self.store.conn.execute(
+            """SELECT s.machine, s.client_conversation_id AS conversation
+               FROM agent_memory a JOIN session s ON a.session_id = s.id
+               WHERE a.id = 'mS1'"""
+        ).fetchone()
+        self.assertEqual(got["machine"], "doyle")
+        self.assertEqual(got["conversation"], "provenance-unrecorded")
+        # The shipped record names the same machine in its resolution
+        # triple, so peers anchor it identically.
+        payload = next(p for kind, p in seen if kind == "agent_memory")
+        self.assertEqual(payload["session"]["machine"], "doyle")
+
     def test_a_forgotten_migrated_row_never_returns(self):
         self._seed_legacy(1)
         self.store.migrate_deliberate_rows()
@@ -747,12 +777,15 @@ class DeliberateMigrationTests(unittest.TestCase):
         )
 
     def test_an_old_shape_memory_record_applies_as_deliberate(self):
+        # The applier's machine differs from the record's: the stamp has to
+        # read the envelope's machine_id, not the applier's own (DV-210
+        # review 1278, thread 23467).
         applier = SyncClient(self.store, hub_url="", machine_id="hal")
         applier.apply(
             {
                 "record_id": "r10",
                 "kind": "memory",
-                "machine_id": "hal",
+                "machine_id": "host-b",
                 "occurred_at": "2026-01-01T00:00:00Z",
                 "payload": {
                     "id": "mO1",
@@ -762,12 +795,63 @@ class DeliberateMigrationTests(unittest.TestCase):
             }
         )
         got = self.store.conn.execute(
-            "SELECT origin, source, repo, app FROM working_memory WHERE id = 'mO1'"
+            "SELECT origin, source, repo, app, captured_by FROM working_memory WHERE id = 'mO1'"
         ).fetchone()
         self.assertEqual(got["origin"], "deliberate")
         self.assertEqual(got["source"], "insight")
         self.assertEqual(got["repo"], "example")
         self.assertEqual(got["app"], "opencode")
+        # A payload that names no host is attributed to the record's
+        # submitting daemon (DV-210): the replayed write lands owned —
+        # from the envelope, never the applier's own machine.
+        self.assertEqual(got["captured_by"], "host-b")
+
+    def test_a_memory_record_that_names_a_host_keeps_it(self):
+        applier = SyncClient(self.store, hub_url="", machine_id="hal")
+        applier.apply(
+            {
+                "record_id": "r12",
+                "kind": "memory",
+                "machine_id": "hal",
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "payload": {
+                    "id": "mH1",
+                    "content": "write from another host",
+                    "source": "insight:example",
+                    "captured_by": "host-b",
+                },
+            }
+        )
+        got = self.store.conn.execute(
+            "SELECT captured_by FROM working_memory WHERE id = 'mH1'"
+        ).fetchone()
+        # The payload's stamp wins: the editor's machine is not the origin.
+        self.assertEqual(got["captured_by"], "host-b")
+
+    def test_a_stampless_capture_record_lands_owned_by_its_sender(self):
+        # Same source pin as the memory test above: the applier's machine
+        # differs from the record's, so a stamp from the applier would
+        # fail this (DV-210 review 1278, thread 23467).
+        applier = SyncClient(self.store, hub_url="", machine_id="hal")
+        applier.apply(
+            {
+                "record_id": "r13",
+                "kind": "capture",
+                "machine_id": "host-b",
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "payload": {
+                    "id": "capS1",
+                    "content": "[USER] old shape turn",
+                    "source": "cursor:example:ses_9",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "kind": "speech",
+                },
+            }
+        )
+        got = self.store.conn.execute(
+            "SELECT captured_by FROM working_memory WHERE id = 'capS1'"
+        ).fetchone()
+        self.assertEqual(got["captured_by"], "host-b")
 
     def test_a_replayed_old_shape_record_does_not_flip_a_deliberate_row(self):
         session = self.store.get_or_create_session("hal", "opencode", "ses_1")

@@ -203,7 +203,8 @@ echo "dev-key" > "${RUN_DIR}/api-key"
 MEMORY_DATA_DIR="${RUN_DIR}/hub-data" \
 MEMORY_API_KEY_FILE="${RUN_DIR}/api-key" \
 MEMORY_HUB_PORT="${MEMORY_HUB_PORT}" \
-python3 "${ROOT_DIR}/memory/store/memory_store/server/hub_server.py" \
+uv run --frozen --no-sync --project "${STORE_DIR}" \
+  "${ROOT_DIR}/memory/store/memory_store/server/hub_server.py" \
   >"${RUN_DIR}/hub.log" 2>&1 &
 HUB_PID=$!
 
@@ -413,11 +414,22 @@ for i in range(3):
                    0.6, 'unknown', 'speech', 'example', 'deliberate', 'opencode')""",
         (f"mL{i:x}", f"legacy rehearsal row {i}"),
     )
+# One stamped straggler (DV-210): a replayed memory record carries its
+# submitting daemon, so the pool the migration hoists is no longer all
+# unowned — this row anchors under its own machine, not the legacy one.
+connection.execute(
+    """INSERT INTO working_memory
+           (id, content, source, timestamp, session_id, importance,
+            veracity, kind, repo, origin, app, captured_by)
+       VALUES ('mS1', 'stamped rehearsal row', 'insight', '2026-01-01T00:00:00Z',
+               'default', 0.6, 'unknown', 'speech', 'example', 'deliberate',
+               'opencode', 'doyle')"""
+)
 connection.commit()
 before = connection.execute(
     "SELECT COUNT(*) FROM working_memory WHERE origin = 'deliberate'"
 ).fetchone()[0]
-assert before == 3, f"seeded {before} legacy rows, expected 3"
+assert before == 4, f"seeded {before} legacy rows, expected 4"
 connection.close()
 
 from memory_store.store import Store  # noqa: E402
@@ -425,7 +437,7 @@ from memory_store.store import Store  # noqa: E402
 store = Store(db)
 moved = store.migrate_deliberate_rows()
 store.close()
-assert moved == 3, f"the migration moved {moved} rows, expected 3"
+assert moved == 4, f"the migration moved {moved} rows, expected 4"
 
 connection = sqlite3.connect(db)
 connection.row_factory = sqlite3.Row
@@ -436,6 +448,13 @@ got = connection.execute(
          AND s.client_conversation_id = 'provenance-unrecorded'"""
 ).fetchone()["n"]
 assert got == 3, f"{got} migrated rows anchored to the opencode placeholder, expected 3"
+stamped = connection.execute(
+    """SELECT COUNT(*) AS n
+       FROM agent_memory a JOIN session s ON s.id = a.session_id
+       WHERE a.id = 'mS1' AND s.machine = 'doyle'
+         AND s.client_conversation_id = 'provenance-unrecorded'"""
+).fetchone()["n"]
+assert stamped == 1, "the stamped straggler did not anchor under its own machine"
 drained = connection.execute(
     "SELECT COUNT(*) AS n FROM working_memory WHERE origin = 'deliberate'"
 ).fetchone()["n"]
@@ -443,7 +462,7 @@ assert drained == 0, "the working pool did not drain"
 tombstones = connection.execute(
     "SELECT COUNT(*) AS n FROM forget_tombstones WHERE table_name = 'working_memory'"
 ).fetchone()["n"]
-assert tombstones == 3, f"{tombstones} working tombstones, expected 3"
+assert tombstones == 4, f"{tombstones} working tombstones, expected 4"
 # The move is idempotent: a second pass finds an empty pool.
 store = Store(db)
 assert store.migrate_deliberate_rows() == 0, "a second migration pass moved something"

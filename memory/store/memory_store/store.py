@@ -2138,12 +2138,15 @@ class Store:
     def migrate_deliberate_rows(self, emit=None) -> int:
         """Move the legacy deliberate pool into agent_memory.
 
-        Per row, in this order: anchor to the app's placeholder session
-        (the pre-registry pool's conversation provenance was never
-        recorded as registry data — the live pool reads all-'default'
-        session ids, and an old write path could pass an explicit id the
-        registry has no row for — so the placeholder, never a fabricated
-        history), copy, then tombstone-delete the working copy. Anchor
+        Per row, in this order: anchor to a provenance-unrecorded
+        placeholder session — under the row's own captured_by machine when
+        the wire stamped one (the record's submitting daemon, DV-210), the
+        legacy placeholder machine otherwise (the pre-registry pool's
+        conversation provenance was never recorded as registry data — the
+        live pool reads all-'default' session ids, and an old write path
+        could pass an explicit id the registry has no row for — so the
+        placeholder, never a fabricated history), copy, then
+        tombstone-delete the working copy. Anchor
         first: the copy's foreign key needs the session id.
         The copy carries created_at through: the pool keeps its true
         creation dates (the wire's copies date their own arrival — the
@@ -2202,7 +2205,7 @@ class Store:
             rows = self.conn.execute(
                 """SELECT id, content, source, timestamp, kind, importance,
                           metadata_json, veracity, author_id, author_type, repo, app,
-                          created_at
+                          created_at, captured_by
                    FROM working_memory
                    WHERE origin = 'deliberate'
                      AND id NOT IN (SELECT id FROM agent_memory)"""
@@ -2211,8 +2214,13 @@ class Store:
         moved = 0
         with self._lock, self.conn:
             for row in rows:
+                # A row the wire stamped carries its own machine (the
+                # record's submitting daemon, DV-210): anchor under that
+                # machine's provenance-unrecorded placeholder so the copy
+                # stays attributable. Only a row with no recoverable truth
+                # falls to the legacy placeholder machine.
                 anchor = self.get_or_create_session(
-                    machine=LEGACY_MACHINE,
+                    machine=row["captured_by"] or LEGACY_MACHINE,
                     tool=row["app"] or "opencode",
                     client_conversation_id=UNRECORDED_CONVERSATION,
                 )
