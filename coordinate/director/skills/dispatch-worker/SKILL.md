@@ -91,6 +91,8 @@ Worker contract, verbatim in every brief:
   State the conflict and your recommendation in the plan or turn.
 - Record design reasoning in the ticket or PR (or in commit and PR text you prepare) so review can see what was judged,
   not just what was built.
+- A turn report that names a pull request or a ticket carries its link: identifier, title, and status on one line, since
+  a bare number is unevaluable.
 - Stuck is a stated outcome: end the turn with `BLOCKED:` and the question verbatim. Do not guess, do not paper over, do
   not silently work around a blocker.
 - Done is never a claim: the worktree holds the change (`git status` and `git diff` show it, or the commits the brief

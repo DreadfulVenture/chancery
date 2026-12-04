@@ -3,8 +3,8 @@ name: orchestrate
 description: >-
   The coordinator's operating loop for a project: take an objective, slice it minimally, dispatch workers, supervise
   turn by turn, keep the run manifest updated, and report between workers: session id, branch state, and blocked
-  questions one at a time. Use when the operator hands this session an objective for this project and the work goes to
-  worker sessions instead of this session's own hands.
+  questions one at a time, with each named pull request or ticket carrying its link. Use when the operator hands this
+  session an objective for this project and the work goes to worker sessions instead of this session's own hands.
 ---
 
 # Orchestrate
@@ -65,13 +65,14 @@ restart it.
 6. **Report** to the operator between workers. Every communication raised to the operator is self-contained: it names
    the thing, states where it came from (which ticket, which ruling, and/or which session, as applicable), states what
    is being asked or reported and why now, and never assumes the operator read an earlier message. A ticket number is
-   never a substitute for naming the thing. Include the worker session id, branch and diff summary, and either the next
-   step or the next blocked question so the report carries the full context the operator needs in the message itself.
-   One question per message; wait for the answer before the next. A report's status is computed at send time from live
-   tool output; a status computed earlier in the conversation is stale and gets re-verified before it is repeated. Never
-   present an already-answered gate or a standing grant as still open. The run manifest exists for the coordinator's own
-   continuity across context loss. It is never a delivery surface: never present operator-relevant content by reference
-   to it ("recorded in the manifest", "see the run artifacts").
+   never a substitute for naming the thing, and a report that names a pull request or a ticket carries its link:
+   identifier, title, and status on one line, since a bare number is unevaluable. Include the worker session id, branch
+   and diff summary, and either the next step or the next blocked question so the report carries the full context the
+   operator needs in the message itself. One question per message; wait for the answer before the next. A report's
+   status is computed at send time from live tool output; a status computed earlier in the conversation is stale and
+   gets re-verified before it is repeated. Never present an already-answered gate or a standing grant as still open. The
+   run manifest exists for the coordinator's own continuity across context loss. It is never a delivery surface: never
+   present operator-relevant content by reference to it ("recorded in the manifest", "see the run artifacts").
 
 ## Thin state
 
