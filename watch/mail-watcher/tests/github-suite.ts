@@ -59,6 +59,15 @@ type GhState = {
   // When true, the notifications route answers an object that is not a
   // page of rows — the parse-null path's shape.
   notificationsBad: boolean;
+  // When true, the notifications route answers an array whose every
+  // row fails the row boundary — the drifted wire a healthy empty feed
+  // must never read as.
+  notificationsDrifted: boolean;
+  // When set, the pulls/issues record route answers 403: with the
+  // api's SSO challenge header ("sso" — the org's SAML enforcement
+  // refusing this token), without one ("plain" — every other
+  // forbidden).
+  record403?: "sso" | "plain";
   // Per head sha: the workflow runs, the check runs, and the combined
   // status. A sha absent from one answers that surface empty
   // (total_count 0).
@@ -100,6 +109,7 @@ export function ghState(): GhState {
     branches: {},
     notifications: [],
     notificationsBad: false,
+    notificationsDrifted: false,
     workflowRuns: {},
     checkRuns: {},
     statuses: {},
@@ -158,7 +168,9 @@ export async function startGithub(state: GhState) {
         200,
         state.notificationsBad
           ? { message: "not a page of rows" }
-          : state.notifications,
+          : state.notificationsDrifted
+            ? [{ gone: "a row the boundary cannot read" }]
+            : state.notifications,
       );
       return;
     }
@@ -235,6 +247,24 @@ export async function startGithub(state: GhState) {
     }
     const [, kind, , , sub] = route;
     if (!sub) {
+      if (state.record403) {
+        res.writeHead(403, "Forbidden", {
+          "content-type": "application/json",
+          "x-ratelimit-remaining": "4999",
+          ...(state.record403 === "sso"
+            ? {
+                "x-github-sso":
+                  "required; url=https://sso.example.invalid/sso_authorize",
+              }
+            : {}),
+        });
+        res.end(
+          JSON.stringify({
+            message: "Resource not accessible by personal access token",
+          }),
+        );
+        return;
+      }
       const record = kind === "pulls" ? state.pull : state.issue;
       if (record === null) {
         reply(404, { message: "no such row" });

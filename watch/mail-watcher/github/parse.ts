@@ -223,9 +223,11 @@ export const parseRecord = (raw: unknown, pr: boolean): ParsedRecord | null => {
 export const parseReviewRows = (raw: unknown): ParsedReview[] | null => {
   if (!Array.isArray(raw)) return null;
   const reviews: ParsedReview[] = [];
+  let readable = 0;
   for (const row of raw) {
     const parsed = ZReviewRow.safeParse(row);
     if (!parsed.success) continue;
+    readable += 1;
     const state = parsed.data.state.trim();
     const reviewer = parsed.data.user?.login;
     if (
@@ -249,15 +251,21 @@ export const parseReviewRows = (raw: unknown): ParsedReview[] | null => {
         : {}),
     });
   }
+  // A non-empty page no row cleared is a drifted wire: a failed read,
+  // never an empty one — an unparseable page must not spend a
+  // baseline-pending row.
+  if (raw.length > 0 && readable === 0) return null;
   return reviews;
 };
 
 export const parseCommentRows = (raw: unknown): ParsedComment[] | null => {
   if (!Array.isArray(raw)) return null;
   const comments: ParsedComment[] = [];
+  let readable = 0;
   for (const row of raw) {
     const parsed = ZCommentRow.safeParse(row);
     if (!parsed.success) continue;
+    readable += 1;
     if (!Number.isInteger(parsed.data.id) || !parsed.data.created_at.trim())
       continue;
     const author = parsed.data.user?.login;
@@ -273,6 +281,10 @@ export const parseCommentRows = (raw: unknown): ParsedComment[] | null => {
         : {}),
     });
   }
+  // A non-empty page no row cleared is a drifted wire: a failed read,
+  // never an empty one — an unparseable page must not spend a
+  // baseline-pending row.
+  if (raw.length > 0 && readable === 0) return null;
   return comments;
 };
 
@@ -295,13 +307,40 @@ const pullRequestOfSubjectUrl = (
   return { repo: `${match[1]}/${match[2]}`, number };
 };
 
+// A workflow name, a check-run name, or a status context is any CI
+// author's string, and it lands on one line of the verdict mail:
+// control characters, newlines, and invisible format characters (bidi
+// overrides, zero-width marks) fold to a space, and the label caps at
+// the register note's 200 characters, counted by code point so a
+// surrogate pair is never split. The fold is its own step because the
+// notification subject's url takes it without the cap — a capped url
+// is a broken pointer; a folded one is still one line.
+export const foldOf = (raw: string): string =>
+  raw.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+
+const LABEL_CAP = 200;
+
+const labelOf = (raw: string | null | undefined): string | undefined => {
+  const label = Array.from(foldOf(raw ?? ""))
+    .slice(0, LABEL_CAP)
+    .join("")
+    .trim();
+  return label || undefined;
+};
+
 // One notifications page (GET /notifications), read down to the rows
 // the kind wakes on: a review request aimed at the token's own user, on
 // a pull request. A row with any other reason (a mention, an
 // authorship, a subscription) or any other subject type drops here —
 // the kind exists for review requests, and a row that can never wake
 // takes no marker. A row whose subject url does not name a pull request
-// drops with it.
+// drops with it. The subject url the mail prints takes the CI labels'
+// control-character fold — the pull request it names is read off the
+// raw url first.
+//
+// A non-empty page whose every row fails the row shape is a drifted
+// wire, not a healthy empty feed: it answers null — a failed read — so
+// a baseline-pending row keeps its flag instead of spending on nothing.
 //
 // The reason is trusted not to survive unrelated bumps — unverified.
 // The wake reads a bumped review_requested row as a request arriving (a
@@ -319,9 +358,11 @@ export const parseNotificationRows = (
 ): ParsedNotification[] | null => {
   if (!Array.isArray(raw)) return null;
   const rows: ParsedNotification[] = [];
+  let readable = 0;
   for (const row of raw) {
     const parsed = ZNotificationRow.safeParse(row);
     if (!parsed.success) continue;
+    readable += 1;
     const threadId = String(parsed.data.id).trim();
     const updatedAt = parsed.data.updated_at.trim();
     if (!threadId || !updatedAt) continue;
@@ -332,14 +373,16 @@ export const parseNotificationRows = (
     }
     const target = pullRequestOfSubjectUrl(subjectUrl);
     if (!target) continue;
+    const url = foldOf(subjectUrl);
     rows.push({
       threadId,
       updatedAt,
       repo: target.repo,
       number: target.number,
-      url: subjectUrl,
+      ...(url ? { url } : {}),
     });
   }
+  if (raw.length > 0 && readable === 0) return null;
   return rows;
 };
 
@@ -359,20 +402,6 @@ export type ParsedWorkflowRun = {
   workflowId?: number;
   event?: string;
   createdAt?: number;
-};
-
-// A workflow name, a check-run name, or a status context is any CI
-// author's string, and it lands on one line of the verdict mail:
-// control characters, newlines, and invisible format characters (bidi
-// overrides, zero-width marks) fold to a space, and the label caps at
-// the register note's 200 characters, counted by code point so a
-// surrogate pair is never split.
-const LABEL_CAP = 200;
-
-const labelOf = (raw: string | null | undefined): string | undefined => {
-  const folded = (raw ?? "").replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
-  const label = Array.from(folded).slice(0, LABEL_CAP).join("").trim();
-  return label || undefined;
 };
 
 // One workflow-run page: the api's total across every page, how many

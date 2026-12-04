@@ -11,6 +11,7 @@ import type {
   WatchEvent,
   WatchRowSeed,
 } from "../kernel/kernel.ts";
+import { RegisterRefusalError } from "../kernel/kernel.ts";
 import { parseReviews, parsePullRecord, REVIEWS_PER_READ } from "./parse.ts";
 import { reviewDedupeId, type IngestEntry } from "./webhook.ts";
 import { reviewEventOf, baseMarkerOf } from "./mail.ts";
@@ -38,10 +39,33 @@ export type ReviewsPollHost = {
 // answer it (an outage, an answer that does not parse), the kernel
 // stamps the watch baseline-pending with the register time, and the
 // first poll pass that reads spends the reviews submitted up to that
-// time instead — the backlog never wakes, whatever the timing. (The
-// kind guard and the unread-to-pending mapping are the base class's
+// time instead — the backlog never wakes, whatever the timing. A 404
+// is not an unread page: the pull request is absent on the configured
+// forge host, and no pending row could ever read it, so the register
+// refuses named instead (the GitHub register's refusal). (The kind
+// guard and the unread-to-pending mapping are the base class's
 // baseline template.)
 export const readBaselineOf = async (
+  reads: ForgejoReads,
+  seed: WatchRowSeed,
+): Promise<Record<string, boolean> | null> => {
+  try {
+    return await backlogOf(reads, seed);
+  } catch (error) {
+    // The client marks the 404 (the forge's "no such row"). Every
+    // other failure — an outage, another status, an answer that does
+    // not parse — could clear on a later read and stays on the
+    // pending path.
+    if ((error as { status?: number } | null)?.status === 404) {
+      throw new RegisterRefusalError(
+        `watcher_register: ${seed.kind} ${seed.repo}#${seed.ref} — the register read answered HTTP 404: the pull request is absent on the configured forge host — it does not exist, or the token cannot see it. No watch was registered.`,
+      );
+    }
+    throw error;
+  }
+};
+
+const backlogOf = async (
   reads: ForgejoReads,
   seed: WatchRowSeed,
 ): Promise<Record<string, boolean> | null> => {

@@ -5,12 +5,13 @@
 
 import { mailEnvelope } from "../../../coordinate/director/director.ts";
 import type { AdoptedWatch, WatchEvent } from "../kernel/kernel.ts";
-import type {
-  CiVerdict,
-  ParsedComment,
-  ParsedNotification,
-  ParsedRecord,
-  ParsedReview,
+import {
+  foldOf,
+  type CiVerdict,
+  type ParsedComment,
+  type ParsedNotification,
+  type ParsedRecord,
+  type ParsedReview,
 } from "./parse.ts";
 
 // The events the source's poll answers: the poll's reads, laid onto the
@@ -208,7 +209,9 @@ export const changeMail = (watch: AdoptedWatch, event: WatchEvent): string => {
 // wake reads a bumped review_requested row, and the parser's comment
 // carries the reason-trust caveat. The subject url is the api row's
 // own pointer; the PR title the feed carries has nowhere to ride and
-// must not.
+// must not. The url and the repo name it carries ride the wire, so
+// both take the CI labels' control-character fold — one clean line
+// each, no smuggled line break.
 export const reviewRequestMail = (
   watch: AdoptedWatch,
   event: WatchEvent,
@@ -217,10 +220,10 @@ export const reviewRequestMail = (
     "GitHub mail — review request",
     watchHead(watch),
     "",
-    `review request for you on ${eventValue(event, "pr")}`,
+    `review request for you on ${foldOf(eventValue(event, "pr") ?? "")}`,
   ];
   if (eventValue(event, "pr-url"))
-    lines.push(`url ${eventValue(event, "pr-url")}`);
+    lines.push(`url ${foldOf(eventValue(event, "pr-url")!)}`);
   return mailEnvelope(lines);
 };
 

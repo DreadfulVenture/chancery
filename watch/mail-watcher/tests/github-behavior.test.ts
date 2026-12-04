@@ -578,6 +578,136 @@ test("a github register whose record read answers 404 refuses named and stamps n
     await forgejo.close();
   }
 });
+test("a github register whose record read answers 403 with the SSO challenge refuses named and stamps no row", async () => {
+  const state = ghState();
+  // The fake answers the record route 403 with the api's SSO challenge
+  // header — GitHub's answer for an org-enforced SAML repo this token
+  // cannot authorize. The refusal can only fire through the header: a
+  // plain 403 keeps the pending path (the next test).
+  state.record403 = "sso";
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await assert.rejects(
+          register(fixture, "ses-1", {
+            kind: "github-pr",
+            repo: REPO,
+            ref: "12",
+          }),
+          /the record read answered HTTP 403.*absent for this credential.*GitHub answers 404.*or 403 with an SSO challenge.*No watch was registered/s,
+        );
+        await settle(20);
+        assert.equal(
+          ghRow(fixture, "ses-1", "github-pr"),
+          undefined,
+          "no watch was registered",
+        );
+        assert.equal(fixture.mails.length, 0);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+});
+
+test("a github register whose record read answers a plain 403 stamps baseline-pending — the transient path", async () => {
+  const state = ghState();
+  // The same status without the SSO header — no rate-limit reset, no
+  // challenge — is not a terminal answer: the watch pends.
+  state.record403 = "plain";
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await register(fixture, "ses-1", {
+          kind: "github-pr",
+          repo: REPO,
+          ref: "12",
+        });
+        await waitFor(() => ghRow(fixture, "ses-1", "github-pr"));
+        const row = ghRow(fixture, "ses-1", "github-pr")!;
+        assert.equal(row.baseline, "pending");
+        assert.equal(typeof row.baselineAt, "number");
+        assert.deepEqual(row.delivered, {});
+        assert.equal(fixture.mails.length, 0);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+});
+
+test("a reviews or comments page whose every row fails the boundary is a failed read: the register pends, and the healed wire's backlog never wakes", async () => {
+  const state = ghState();
+  state.pull = mkPull();
+  state.reviews = [{ gone: "not a review" }];
+  state.comments = [{ gone: "not a comment" }];
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        // The record reads, the pages do not: the baseline read answers
+        // null and the row stamps pending.
+        await register(fixture, "ses-1", {
+          kind: "github-pr",
+          repo: REPO,
+          ref: "12",
+        });
+        await waitFor(() => ghRow(fixture, "ses-1", "github-pr"));
+        assert.equal(ghRow(fixture, "ses-1", "github-pr")!.baseline, "pending");
+        assert.equal(fixture.mails.length, 0);
+
+        // The wire heals with the pages' real backlog (older than the
+        // register): the split spends it without waking, and the record
+        // bump — no item accounts for it — wakes once as the change.
+        const later = new Date(Date.now() + 1000).toISOString();
+        state.reviews = [mkReview(101)];
+        state.comments = [mkComment(201)];
+        state.pull = mkPull({ updated_at: later });
+        await waitFor(
+          () => ghRow(fixture, "ses-1", "github-pr")!.baseline === undefined,
+        );
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(
+          fixture.mails[0].text.includes("— changed"),
+          fixture.mails[0],
+        );
+        await settle(60);
+        assert.equal(fixture.mails.length, 1, "the backlog never wakes");
+        assert.deepEqual(ghRow(fixture, "ses-1", "github-pr")!.delivered, {
+          r101: true,
+          c201: true,
+          [`chg@${later}`]: true,
+        });
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+});
+
 test("a github pending row stamped without a register time holds: nothing spends, nothing wakes, the remedy is said once", async () => {
   const later = new Date(Date.now() + 60_000).toISOString();
   const state = ghState();

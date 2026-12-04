@@ -1,19 +1,17 @@
 // The GitHub source: the watcher's second source on the kernel contract
-// (kernel/kernel.ts), beside the Forgejo
-// source in forgejo/source.ts and composed in composer.ts. Where the
-// PagerDuty and Linear sources are
+// (kernel/kernel.ts), beside the Forgejo source in forgejo/source.ts and
+// composed in composer.ts. Where the PagerDuty and Linear sources are
 // config-mapped (the operator maps each watched thing to a director
 // session), the GitHub kinds are tool-registered: a register request
 // carries the repo as owner/name and the number — the notifications
 // kind, the literal repo "github" and the feed's name instead — and the
-// watch rides the
-// registering session's stamp like any Forgejo watch. The kernel owns the
-// poll pass, the registry and its adoption walk, the stamp machinery
-// (the sole writer of the `chancery.watches` rows it adopts), the
-// delivery discipline, and per-source failure isolation; this module is
-// the source logic — the poll reads per watch kind, the config read, and
-// the verdict renders. The zod boundaries live in github-parse.ts and
-// the REST client in github-reads.ts.
+// watch rides the registering session's stamp like any Forgejo watch.
+// The kernel owns the poll pass, the registry and its adoption walk, the
+// stamp machinery (the sole writer of the `chancery.watches` rows it
+// adopts), the delivery discipline, and per-source failure isolation;
+// this module is the source logic — the poll reads per watch kind, the
+// config read, and the verdict renders. The zod boundaries live in
+// parse.ts and the REST client in reads.ts.
 //
 // Four kinds:
 //
@@ -26,8 +24,7 @@
 //   only as the record's updated_at bump), and the head's CI verdict
 //   (below). The close ends the watch: one terminal mail (merged, or
 //   closed unmerged), then the row dissolves and no forget is needed —
-//   the Forgejo pr watch's lifecycle, and a closed pull request runs
-//   nothing new. Reopening a dissolved watch
+//   the Forgejo pr watch's lifecycle — and reopening a dissolved watch
 //   takes a fresh register.
 //
 // - "github-issue" — one issue by number. The same comment and change
@@ -86,17 +83,16 @@
 // for a pull_request event report on the head sha in the base repo,
 // fork pull requests included, so they are read.
 //
-// The cursor is the kernel's stamp-carried delivered map — the brief's
-// "last seen item id/timestamp" lives in it, not beside it. The event id
+// The cursor is the kernel's stamp-carried delivered map. The event id
 // is the once-only marker key, prefixed so the id namespaces can never
 // collide inside one row (`r<id>` for reviews, `c<id>` for comments,
 // `chg@<updated_at>` for the record's change, `ci@<sha>` for a head's CI
-// verdict, the fixed `closed` for the terminal — a GitHub review id and
-// comment id come from two independent sequences). The register-time
+// verdict, `n<thread>@<updated_at>` for a notifications row, the fixed
+// `closed` for the terminal — a GitHub review id and comment id come
+// from two independent sequences). The register-time
 // baseline spends the backlog the watch already carries — the pages'
-// reviews and comments, plus the record's change marker — and never the
-// terminal: a watch registered after a fast pipeline reports the
-// finished result never spends a close.
+// reviews and comments, plus the record's change marker — and never
+// the terminal.
 // When the register-time read cannot run, the row stamps baseline-pending
 // with the register time, and the first poll pass that reads splits its
 // pages at that time: the reviews, comments, and record bump at or
@@ -280,11 +276,11 @@ const readConfigOf = (
   return { token: rawToken.trim(), url };
 };
 
-// The register's record read: a 404 is not an unread page — the record
-// is absent for this credential, and no pending row could ever read it.
-// The register refuses named — the two causes a GitHub 404 can honestly
-// name, since GitHub answers 404, not 403, for an unauthorized private
-// repo — instead of stamping a pending row.
+// The register's record read: a 404 — or a 403 carrying the SSO
+// challenge header — is not an unread page: the record is absent for
+// this credential, and no pending row could ever read it. The register
+// refuses named — the two answers GitHub gives for an unauthorized
+// private repo — instead of stamping a pending row.
 const registerRecordOf = async (
   reads: GitHubReads,
   seed: WatchRowSeed,
@@ -295,11 +291,12 @@ const registerRecordOf = async (
   try {
     return parseRecord(await reads.record(owner, repo, number, pr), pr);
   } catch (error) {
-    if ((error as GitHubError)?.status === 404) {
+    const status = (error as GitHubError)?.status;
+    if (status === 404 || (status === 403 && (error as GitHubError)?.sso)) {
       throw new RegisterRefusalError(
-        `watcher_register: ${seed.kind} ${seed.repo}#${seed.ref} — the record read answered HTTP 404: the ${
+        `watcher_register: ${seed.kind} ${seed.repo}#${seed.ref} — the record read answered HTTP ${status}: the ${
           pr ? "pull request" : "issue"
-        } is absent for this credential — it does not exist, or the token cannot see it (GitHub answers 404 for an unauthorized private repo; an org with SAML SSO enforcement needs the token's SSO authorization for the org). No watch was registered.`,
+        } is absent for this credential — it does not exist, or the token cannot see it (GitHub answers 404 for an unauthorized private repo, or 403 with an SSO challenge when the org enforces SAML SSO and the token lacks its SSO authorization). No watch was registered.`,
       );
     }
     throw error;
@@ -494,9 +491,10 @@ export class GitHubSource extends WatchSource {
   // on what arrives after it, never on the page it registered against,
   // and never on a close. When the api cannot answer, the kernel stamps
   // the watch baseline-pending and the first poll pass that reads spends
-  // what predates the register instead — except a 404 on the record
-  // read, which refuses the register named (registerRecordOf). The kind
-  // guard and the unread-to-pending mapping are the base's template.
+  // what predates the register instead — except the record read's
+  // terminal refusals (registerRecordOf): a 404, or a 403 carrying the
+  // SSO challenge. The kind guard and the unread-to-pending mapping are
+  // the base's template.
   protected baselineKinds(): readonly string[] {
     return [GH_KIND_PR, GH_KIND_ISSUE, GH_KIND_NOTIFICATIONS];
   }
@@ -602,7 +600,8 @@ export class GitHubSource extends WatchSource {
   // The baseline-pending pass's split at the register time: a review
   // request whose updated_at is past it arrived after the watch and
   // wakes; the rest is the backlog, spent and waking nobody. A row with
-  // no parseable time — or a stamp with no register time — is spent.
+  // no parseable time is spent; a stamp with no register time never
+  // reaches this split — the kernel holds it before polling.
   private notificationsSplit(
     rows: ParsedNotification[],
     baselineAt: number | null,

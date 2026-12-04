@@ -26,7 +26,15 @@ const GH_API_TIMEOUT_MS = 15_000;
 // The flat backoff when the answer carries no reset header at all.
 const GH_RATE_LIMIT_FALLBACK_MS = 60_000;
 
-export type GitHubError = Error & { rateLimitUntil?: number; status?: number };
+export type GitHubError = Error & {
+  rateLimitUntil?: number;
+  status?: number;
+  // A 403 that carried the api's SSO challenge header: the org's SAML
+  // enforcement refusing this token — a terminal answer the way a 404
+  // is, not a transient refusal. The client reads the header so the
+  // source never parses one.
+  sso?: boolean;
+};
 
 function githubClient(source: { token: string; url: string }) {
   return {
@@ -92,6 +100,9 @@ const githubRefusal = async (
     `GET ${path} → HTTP ${response.status}`,
   ) as GitHubError;
   error.status = response.status;
+  if (response.status === 403 && response.headers.has("x-github-sso")) {
+    error.sso = true;
+  }
   if (response.status === 403 || response.status === 429) {
     const remaining = response.headers.get("x-ratelimit-remaining");
     const resetHeader = response.headers.get("x-ratelimit-reset");
@@ -195,7 +206,9 @@ const recordReadsOf = (
 // user's unread state stays theirs. The user feed's own page ceiling
 // is 50 (docs.github.com, REST activity notifications), and the api
 // answers it sorted by most recently updated — the single page is the
-// newest window.
+// newest window, and the window has a miss cost: a burst past 50 can
+// push the oldest row past it before a poll sees that row, and it
+// never wakes.
 const notificationsReadOf = (client: ReturnType<typeof githubClient>) => {
   return async () => {
     const answer = await client.get("/notifications", {

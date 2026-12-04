@@ -323,3 +323,95 @@ test("a second register of the notifications feed returns the claimed watch", as
     );
   });
 });
+
+test("a feed page whose every row fails the boundary is a failed read: the pending flag stays, and the healed wire's backlog never wakes", async () => {
+  const state = ghState();
+  state.notificationsDrifted = true;
+  await withWatcher(state, async (fixture) => {
+    // The register's baseline read gets the drifted page: an array,
+    // but no row in it clears the boundary — a failed read, and the
+    // row stamps pending exactly as an outage would.
+    await register(fixture, "ses-1", REGISTER);
+    await waitFor(() => ghRow(fixture, "ses-1", "github-notifications"));
+    assert.equal(feedRow(fixture).baseline, "pending");
+
+    // Passes read the drift the same way: the flag never spends on it.
+    await passesOver(state, "/notifications", 3);
+    assert.equal(feedRow(fixture).baseline, "pending");
+    assert.equal(fixture.mails.length, 0);
+
+    // The wire heals with a backlog row older than the register and a
+    // request newer than it: the split runs at the register time — the
+    // backlog the drifted page carried never wakes, the request does.
+    const later = new Date(Date.now() + 1000).toISOString();
+    const backlog = mkNotification(901);
+    const request = mkNotification(910, { updated_at: later });
+    state.notificationsDrifted = false;
+    state.notifications = [backlog, request];
+    await waitFor(() => feedRow(fixture).baseline === undefined);
+    await waitFor(() => fixture.mails.length === 1);
+    assert.ok(
+      envelope(fixture.mails[0].text).includes(
+        "review request for you on acme/widgets#12",
+      ),
+      fixture.mails[0].text,
+    );
+    await settle(60);
+    assert.equal(fixture.mails.length, 1, "the backlog never wakes");
+    assert.deepEqual(feedRow(fixture).delivered, markersOf([backlog, request]));
+  });
+});
+
+test("the mail's subject url takes the control-character fold the CI labels take", async () => {
+  const state = ghState();
+  state.notifications = [];
+  await withWatcher(state, async (fixture) => {
+    await register(fixture, "ses-1", REGISTER);
+    await settle(40);
+    assert.equal(fixture.mails.length, 0);
+
+    // The subject url carries a bidi override and a vertical tab in
+    // the owner segment: enough to print, not enough to drop the row —
+    // the path still names the pull request.
+    state.notifications = [
+      mkNotification(911, {
+        updated_at: new Date().toISOString(),
+        subject: {
+          title: "the PR title the mail must never carry",
+          url: `https://api.github.example.invalid/repos/ac${"\u202E"}me${"\u000B"}/widgets/pulls/12`,
+          type: "PullRequest",
+        },
+      }),
+    ];
+    await waitFor(() => fixture.mails.length === 1);
+    const text = envelope(fixture.mails[0].text);
+    assert.ok(
+      text.includes(
+        "url https://api.github.example.invalid/repos/ac me /widgets/pulls/12",
+      ),
+      text,
+    );
+    assert.equal(
+      /[\p{Cc}\p{Cf}]/u.test(text.replaceAll("\n", "")),
+      false,
+      "the mail carries no control or format character beyond the envelope's newlines",
+    );
+    assert.ok(!text.includes("the PR title the mail must never carry"), text);
+  });
+});
+
+test("the notifications marker rides the n prefix the marker enumeration carries — a string thread id and a numeric one land under it", async () => {
+  const state = ghState();
+  // The api spells the thread id a string; the boundary folds a
+  // numeric spelling to the same form. Either way the marker is the
+  // n-prefixed thread id and updated_at together — never a bare id
+  // that could collide with another family's marker.
+  const rows = [mkNotification(903), mkNotification(904, { id: 904 })];
+  state.notifications = rows;
+  await withWatcher(state, async (fixture) => {
+    await register(fixture, "ses-1", REGISTER);
+    await settle(40);
+    assert.equal(fixture.mails.length, 0, "the register spends the backlog");
+    assert.deepEqual(feedRow(fixture).delivered, markersOf(rows));
+  });
+});

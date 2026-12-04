@@ -169,7 +169,11 @@ test("setup validates the watcher options; the Forgejo config rides options or t
   });
 });
 test("register stamps the requesting session and watcher_list reads it back", async () => {
-  const forgejo = await startForgejo(forgejoState());
+  const state = forgejoState();
+  // The record serves with no base sha, so the register's baseline
+  // read answers nothing to spend and the row is baseline-pending.
+  state.prHeads.set("43", "6ee1211ada380e55f6a580c7cc20ec673b7b320b");
+  const forgejo = await startForgejo(state);
   try {
     const fixture = fakeContext(
       [
@@ -222,8 +226,8 @@ test("register stamps the requesting session and watcher_list reads it back", as
             )
           ).content,
         );
-        // The fake serves no record for pr 43 (no head seeded), so the
-        // register's baseline read could not run and the row is
+        // The fake serves no base sha for pr 43, so the register's
+        // baseline read could not spend anything and the row is
         // baseline-pending — the list renders that state, the register
         // time's presence checked apart from its value.
         assert.deepEqual(
@@ -258,7 +262,9 @@ test("register stamps the requesting session and watcher_list reads it back", as
   }
 });
 test("a second register for a claimed pr returns the claim instead of a second owner", async () => {
-  const forgejo = await startForgejo(forgejoState());
+  const state = forgejoState();
+  state.prHeads.set("43", "6ee1211ada380e55f6a580c7cc20ec673b7b320b");
+  const forgejo = await startForgejo(state);
   try {
     const fixture = fakeContext(
       [
@@ -384,7 +390,9 @@ test("register validates kind, repo, and ref shape; a run watch is idempotent pe
   }
 });
 test("forget removes the caller's watch; a foreign claimed watch is its owner's to forget", async () => {
-  const forgejo = await startForgejo(forgejoState());
+  const state = forgejoState();
+  state.prHeads.set("43", "6ee1211ada380e55f6a580c7cc20ec673b7b320b");
+  const forgejo = await startForgejo(state);
   try {
     const fixture = fakeContext(
       [
@@ -426,6 +434,74 @@ test("forget removes the caller's watch; a foreign claimed watch is its owner's 
           forget.execute({ id: created.id }, { sessionID: "ses-1" }),
           /no such watch/,
         );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+test("a forge register whose pull request read answers 404 refuses named and stamps no row", async () => {
+  const state = forgejoState();
+  // The absent-record lever: the fake answers the pull request's
+  // record and reviews routes 404 — the api's own answer for a pull
+  // request the credential cannot see.
+  state.notFound.add("pulls/43");
+  const forgejo = await startForgejo(state);
+  try {
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        const register = tool(fixture, "watcher_register");
+        for (const kind of ["pr", "pr-reviews"]) {
+          await assert.rejects(
+            register.execute(
+              { kind, repo: "acme/widgets", ref: "43" },
+              { sessionID: "ses-1" },
+            ),
+            /the register read answered HTTP 404.*absent on the configured forge host.*No watch was registered/s,
+          );
+        }
+        assert.deepEqual(
+          stampedWatches(fixture, "ses-1"),
+          [],
+          "no watch was registered",
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+test("a forge register whose pull request read fails transiently stamps baseline-pending — the transient path", async () => {
+  const state = forgejoState();
+  // The per-route failure lever: the record read answers 500, not a
+  // 404 — a read that could not run, never a terminal answer.
+  state.fail.add("pulls/43");
+  const forgejo = await startForgejo(state);
+  try {
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(row.baseline, "pending");
+        assert.equal(typeof row.baselineAt, "number");
+        assert.deepEqual(row.delivered, {});
       } finally {
         await cleanup?.();
       }
