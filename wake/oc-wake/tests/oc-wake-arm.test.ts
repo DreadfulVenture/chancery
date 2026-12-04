@@ -261,6 +261,51 @@ test(
   { timeout: 15_000 },
 );
 test(
+  "an identity row that never completes fails the watcher named, with no verdict and no post",
+  async () => {
+    // DV-673: an incomplete row used to decide — a stat file caught
+    // mid-write parsed to starttime undefined, and the watcher took it for
+    // a foreign starttime. The row gate and the retry budget make an
+    // unreadable identity a named failure instead: no recycled-slug exit,
+    // no vanished-process wake, a failed outcome record as the receipt.
+    const host = await fakeHost();
+    const proc = makeProcRoot({});
+    const traces = tracePaths();
+    fs.mkdirSync(path.join(proc.root, "54"), { recursive: true });
+    fs.writeFileSync(
+      path.join(proc.root, "54", "stat"),
+      "54 (thief) Z 1 1 1 0",
+    );
+    const watcher = spawnWatcher({
+      OC_WAKE_WATCHER: "1",
+      OC_WAKE_PID: "54",
+      OC_WAKE_STARTTIME: "1000",
+      OC_WAKE_MESSAGE: "wake me",
+      OC_WAKE_NAME: "oc-wake on-exit 54",
+      OC_WAKE_SESSION: "ses_target",
+      OC_WAKE_PROC_ROOT: proc.root,
+      ...SEAM,
+      OC_WAKE_URL: host.url,
+      OC_WAKE_STATE_FILE: traces.state,
+      OC_WAKE_LOG_FILE: traces.log,
+    });
+    try {
+      const result = await collect(watcher);
+      assert.equal(result.exit, 1);
+      assert.match(result.stderr, /stayed incomplete across 5 attempts/);
+      await settle(100);
+      assert.equal(host.recorded().length, 0);
+      const lines = outcomeLines(traces.state);
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0].status, "failed");
+      assert.match(lines[0].why ?? "", /stayed incomplete/);
+    } finally {
+      await host.close();
+    }
+  },
+  { timeout: 15_000 },
+);
+test(
   "a vanished pid fires — the orphan of a backgrounded command included",
   async () => {
     const host = await fakeHost();

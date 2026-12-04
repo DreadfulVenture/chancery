@@ -121,16 +121,18 @@ export function killWatcher(pid: number): void {
   }
 }
 
-// The stat row the bin parses: the filler covers state..itrealvalue, the
-// starttime is field 22 (the twentieth token after the comm), the state
-// character leads.
+// The stat row the bin parses: all 52 fields as /proc renders them — the
+// state character (field 3) leads, the filler runs to field 52, and the
+// terminating newline closes the row — so a fake row passes the identity
+// read's completeness gate exactly as a real one would. The starttime is
+// field 22, the twentieth token after the comm.
 export function statRow(
   pid: string,
   starttime: string,
   comm = "node -e setTimeout (() => {}, 800)",
   state = "S",
 ): string {
-  return `${pid} (${comm}) ${state} 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${starttime} 9999999 100 0 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n`;
+  return `${pid} (${comm}) ${state} 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${starttime} 9999999 100 0 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n`;
 }
 
 type ProcEntry = {
@@ -178,13 +180,16 @@ type FakePs = {
 
 // A fake ps for the macOS identity path (OC_WAKE_PS): it answers the bin's
 // `-o lstart= -o stat= -p <pid>` from one file per pid, and exits 1 with no
-// output for a pid without one, as ps does for a missing process.
+// output for a pid without one, as ps does for a missing process. The
+// script leans on nothing outside itself — shell builtins only, its own
+// directory from ${0%/*} — so the watcher's environment can lack PATH and
+// the row lookup still lands where the fixture wrote it.
 export function makeFakePs(rows: Record<string, PsRow>): FakePs {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-wake-ps-"));
   const script = path.join(dir, "ps");
   fs.writeFileSync(
     script,
-    '#!/bin/sh\neval pid=\\${$#}\nrow="$(dirname "$0")/rows/$pid"\n[ -f "$row" ] || exit 1\ncat "$row"\n',
+    '#!/bin/sh\neval pid=\\${$#}\nrow="${0%/*}/rows/$pid"\n[ -f "$row" ] || exit 1\nwhile IFS= read -r line || [ -n "$line" ]; do printf \'%s\\n\' "$line"; done < "$row"\n',
     { mode: 0o755 },
   );
   fs.mkdirSync(path.join(dir, "rows"));
