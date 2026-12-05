@@ -173,10 +173,9 @@ export const loadStoreRows = (state: KernelState, dbPath: string): void => {
 // the store lost is re-armed across restarts.
 const ADOPTION_RETRY_MS_START = 2_000;
 const ADOPTION_RETRY_MS_CAP = 30_000;
-// The per-attempt page bound: a safety net against a pathological
-// session list spinning the walk forever, never a stop — an attempt
-// that hits it says so and resumes from the last cursor until the
-// host's list is exhausted.
+// The per-attempt page bound: pacing, not termination — an attempt
+// that hits it says so, pauses, and resumes from the last cursor,
+// repeating until the host's list is exhausted.
 const ADOPTION_PAGE_BOUND = 50;
 
 // The list answer's next cursor: the enveloped shape's cursor.next,
@@ -186,15 +185,17 @@ const nextCursorOf = (listed: unknown): unknown => {
   return (listed as { cursor?: { next?: unknown } })?.cursor?.next;
 };
 
-// One walk attempt: pages from `start` until the host's list is
-// exhausted (answers undefined) or the page bound is hit (answers the
-// cursor to resume from).
+// One walk attempt: pages from progress.cursor until the host's list
+// is exhausted (answers true) or the page bound is hit (answers
+// false). progress.cursor holds the cursor the next read continues
+// from — a failed attempt resumes from the last completed page, never
+// from page one.
 const adoptPages = async (
   state: KernelState,
-  start: unknown,
-): Promise<unknown> => {
-  let cursor: unknown = start;
+  progress: { cursor: unknown },
+): Promise<boolean> => {
   for (let page = 0; page < ADOPTION_PAGE_BOUND; page += 1) {
+    const cursor = progress.cursor;
     const listed = await state.ctx.session.list(
       cursor ? { cursor } : undefined,
     );
@@ -207,10 +208,11 @@ const adoptPages = async (
         adoptInto(state, record.id, record.metadata);
       }
     }
-    cursor = nextCursorOf(listed);
-    if (!cursor) return undefined;
+    const next = nextCursorOf(listed);
+    progress.cursor = next;
+    if (!next) return true;
   }
-  return cursor;
+  return false;
 };
 
 const sleepMs = (ms: number) =>
@@ -220,11 +222,11 @@ export function startReloadAdoption(state: KernelState): void {
   void (async () => {
     let delay = ADOPTION_RETRY_MS_START;
     let failures = 0;
-    let resumeCursor: unknown;
+    const progress = { cursor: undefined as unknown };
     while (!state.stopped) {
       try {
-        resumeCursor = await adoptPages(state, resumeCursor);
-        if (resumeCursor === undefined) return;
+        const exhausted = await adoptPages(state, progress);
+        if (exhausted) return;
         // Progress happened, so the next pause starts at the base wait
         // again; the bound is a pause, not a stop.
         delay = ADOPTION_RETRY_MS_START;

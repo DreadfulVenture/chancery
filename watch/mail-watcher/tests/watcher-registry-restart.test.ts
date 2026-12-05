@@ -181,6 +181,12 @@ async function startFakeHost(
   const eventStreams: Array<http.ServerResponse> = [];
   let listBroken = options.listFails ?? false;
   let getBroken = options.getFails ?? false;
+  // The paged walk's failure lever and its read record: failListAt
+  // makes every /api/session read at or past that page offset answer
+  // 500 until it is cleared, and pageReads records every offset the
+  // walk asked for — the no-re-read pin's evidence.
+  let listFailAt: number | null = null;
+  const pageReads: number[] = [];
   if (options.paged) {
     sessions.clear();
     pageOrder.length = 0;
@@ -203,6 +209,12 @@ async function startFakeHost(
         }
         if (options.paged) {
           const offset = Number(url.searchParams.get("cursor") ?? 0) || 0;
+          pageReads.push(offset);
+          if (listFailAt !== null && offset >= listFailAt) {
+            response.writeHead(500, { "Content-Type": "application/json" });
+            response.end("{}");
+            return;
+          }
           const id = pageOrder[offset];
           if (id === undefined) {
             answer({ data: [], cursor: {} });
@@ -298,6 +310,10 @@ async function startFakeHost(
     setGetBroken: (broken: boolean) => {
       getBroken = broken;
     },
+    failListAt: (page: number | null) => {
+      listFailAt = page;
+    },
+    pageReads: () => [...pageReads],
     // A session the paginated /api/session walk serves in order; the
     // plain shape ignores it.
     pageSession: (row: { id: string; metadata: Record<string, unknown> }) => {
@@ -859,6 +875,98 @@ test("a failed session read never presents as a confident empty list: the store'
     )) as { outcome?: string; id?: string };
     assert.equal(again.outcome, "existing");
     assert.equal(again.id, "w-blind");
+  } finally {
+    if (daemon) await daemon.stop();
+    await forgejo.close();
+    await host.close();
+    process.env.XDG_STATE_HOME = priorStateHome;
+    process.env.FORGEJO_TOKEN = priorToken;
+    rmSync(stateHome, { recursive: true, force: true });
+  }
+});
+
+// The retry's pin (DV-689 review 24142): a walk that fails mid-list
+// resumes from the last completed page's cursor when the host
+// recovers — the pages before the cursor are not read again. A
+// regression back to restart-from-page-one fails this: every
+// early-page offset would be served twice.
+test("a mid-walk failure resumes from the cursor: the pages before it are not re-read", async () => {
+  const forgejo = await startForgejo();
+  const host = await startFakeHost({ paged: true });
+  const stateHome = mkdtempSync(join(tmpdir(), "watcher-resume-"));
+  const boot: Boot = {
+    stateHome,
+    forgejoUrl: forgejo.url,
+    dbPath: join(stateHome, "pr-state.db"),
+    hostUrl: host.url,
+  };
+  const priorStateHome = process.env.XDG_STATE_HOME;
+  const priorToken = process.env.FORGEJO_TOKEN;
+  process.env.XDG_STATE_HOME = stateHome;
+  process.env.FORGEJO_TOKEN = TOKEN;
+
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  try {
+    writeFileOf(boot, host.url);
+    for (let i = 0; i < 51; i += 1) {
+      host.pageSession({ id: `ses-filler-${i}`, metadata: {} });
+    }
+    host.pageSession({
+      id: "ses-far",
+      metadata: {
+        chancery: {
+          watches: [
+            {
+              id: "w-far",
+              session: "ses-far",
+              kind: "pr-reviews",
+              repo: REPO,
+              ref: String(PR),
+              delivered: {},
+            },
+          ],
+        },
+      },
+    });
+    // The walk's read of page 30 fails until the host recovers a
+    // moment later; the retry then continues from the cursor.
+    host.failListAt(30);
+    setTimeout(() => host.failListAt(null), 500);
+    daemon = await startDaemon({
+      watcherBlock: bootBlock(boot),
+      port: 0,
+      webhookPort: 0,
+    });
+
+    // The adoption completed after the recovery: the row is the
+    // store's, and the route's list serves it.
+    await waitFor(() => {
+      const db = new DatabaseSync(boot.dbPath, { readOnly: true });
+      try {
+        const stored = db
+          .prepare("SELECT id, session FROM watch_registry")
+          .all() as Array<{ id: string; session: string }>;
+        return stored.length === 1 && stored[0].id === "w-far";
+      } finally {
+        db.close();
+      }
+    });
+    const client = routeClient(
+      routeConfig({ options: { watcher: { daemonUrl: daemon.route.url } } }),
+    );
+    const listed = (await client.list("ses-far")) as {
+      rows?: Array<Record<string, unknown>>;
+    };
+    assert.deepEqual(
+      (listed.rows ?? []).map((row) => row.id),
+      ["w-far"],
+    );
+
+    // Pages 0-29 were read exactly once: the retry continued from
+    // page 30's cursor instead of starting over. (Page 30 itself is
+    // read twice — the failed read, then the resume at it.)
+    const early = host.pageReads().filter((offset) => offset < 30);
+    assert.equal(early.length, 30, `pages before the cursor re-read: ${early}`);
   } finally {
     if (daemon) await daemon.stop();
     await forgejo.close();
