@@ -442,7 +442,6 @@ export const optionsWith = (forgejoUrl: string, github: unknown) => ({
   watcher: {
     forgejoUrl,
     forgejoToken: TOKEN,
-    dbPath: DB_PATH,
     ...(github !== undefined ? { github } : {}),
   },
 });

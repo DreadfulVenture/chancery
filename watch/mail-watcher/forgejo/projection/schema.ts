@@ -58,3 +58,16 @@ export const ciLog = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.repo, t.sha, t.context] })],
 );
+
+// The kernel's watch registry (DV-689 half one), consolidated into the
+// projection's database on the operator's ruling: the daemon's own
+// durable copy of the watch table, one row per registered watch keyed
+// by the watch's id, the stamp row verbatim as JSON — the row's shape
+// rides the stamp's, so no column drifts against it. The watch-store
+// entity reads and writes it beside the projection's own tables.
+export const watchRegistry = sqliteTable("watch_registry", {
+  id: text("id").primaryKey(),
+  session: text("session").notNull(),
+  row: text("row").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});

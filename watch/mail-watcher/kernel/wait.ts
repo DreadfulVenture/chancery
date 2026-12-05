@@ -26,6 +26,10 @@ import {
   type WatchRowSeed,
 } from "./contract.ts";
 import { patchStamps, stampRowOf } from "./stamps.ts";
+// The shared store write leg and the degraded refusal (DV-689 half
+// one; reviews 23631, 23644): one pair, one wording, the kernel-side
+// registry module's.
+import { degradedRefusal, storePut } from "./registry.ts";
 
 // The per-entry arm: validate through the source (its own message
 // prefix), answer an already-armed row as existing without a read, then
@@ -106,6 +110,7 @@ const stampWaitRow = async (
     );
   }
   state.registry.set(watch.id, { ...watch });
+  storePut(state, watch);
   state.debug("watch.registered", { id: watch.id, ref: seed.ref });
   return watch.id;
 };
@@ -117,6 +122,7 @@ export const waitReviewsOf = (state: KernelState) => {
     req: WaitBatchRequest,
     caller: string,
   ): Promise<WaitEntryOutcome[]> => {
+    if (state.degraded) throw degradedRefusal(state, "watcher_wait_reviews");
     const kind = String(req?.kind || "").trim();
     const source = state.sources.find((candidate) =>
       (candidate.waitKinds?.() ?? []).includes(kind),

@@ -12,7 +12,9 @@ import { z } from "zod";
 const ZWatcherBlock = z.strictObject({
   // The plugin half's only knob: the route address the tools proxy to.
   daemonUrl: z.unknown().optional(),
-  // The poll cadence's and the projection's keys (both halves).
+  // The poll cadence's and the projection's keys (both halves); the
+  // watch registry's table lives in the projection's file (DV-689 half
+  // one).
   pollSeconds: z.unknown().optional(),
   dbPath: z.unknown().optional(),
   // The Forgejo source's keys.

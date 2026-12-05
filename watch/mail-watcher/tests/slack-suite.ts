@@ -358,7 +358,6 @@ export const optionsWith = (forgejoUrl: string, slack: unknown) => ({
   watcher: {
     forgejoUrl,
     forgejoToken: TOKEN,
-    dbPath: DB_PATH,
     ...(slack !== undefined ? { slack } : {}),
   },
 });

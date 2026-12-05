@@ -51,9 +51,15 @@ import {
   verdictMail,
   lifecycleMail,
   baseMail,
+  LIFECYCLE,
 } from "./mail.ts";
+import {
+  webhookRunSpent,
+  webhookPrMarkerKey,
+  reviewDedupeId,
+} from "./webhook.ts";
 import { reviewsPollOf, readBaselineOf } from "./reviews.ts";
-import { pollRun, pollHead } from "./head.ts";
+import { pollRun, pollHead, pollComposite, COMPOSITE_KIND } from "./head.ts";
 import { prepareOf } from "./prepare.ts";
 import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
 
@@ -62,6 +68,7 @@ const WATCH_KINDS = new Set([
   "pr",
   "branch",
   "pr-reviews",
+  COMPOSITE_KIND,
   WAIT_REVIEW_KIND,
 ]);
 // The PagerDuty and Linear sources' claims rows (kinds "pagerduty" and
@@ -87,7 +94,12 @@ const WATCH_KINDS = new Set([
 // The Forgejo source: the contract's class shape over the domain's poll
 // modules beside it. A pr or branch watch shares one claim group — a
 // second register on the same repo+ref returns the claimed watch
-// instead of a second owner. The ingest queue (PRJ-542) rides in as the
+// instead of a second owner. The pr-ci composite joins no claim group
+// (DV-674): a second session's composite on the same pull request
+// registers in parallel, and the same session holding a pr watch and a
+// composite on the same pull request does not double-wake — the
+// kernel's per-session event dedup answers that, both watches riding
+// the same event ids. The ingest queue (PRJ-542) rides in as the
 // third wiring: the receiver's verified deliveries, drained at each
 // pass before the REST reads.
 export class ForgejoSource extends WatchSource {
@@ -154,11 +166,14 @@ export class ForgejoSource extends WatchSource {
   }
 
   // The register baselines: the pr-reviews watch spends the reviews the
-  // PR already carries, and the pr watch stamps the base sha it starts
-  // on — the base-move wake's first sighting, spent silently (DV-665).
+  // PR already carries, the pr watch stamps the base sha it starts on —
+  // the base-move wake's first sighting, spent silently (DV-665) — and
+  // the pr-ci composite spends both the reviews the PR already carries
+  // and the head's already-terminal runs; its head's in-flight run at
+  // register is followed, not spent (DV-674's backlog rule).
   // The kinds whose register reads one, and the read itself.
   protected baselineKinds(): readonly string[] {
-    return ["pr-reviews", "pr"];
+    return ["pr-reviews", "pr", COMPOSITE_KIND];
   }
 
   protected async readBaseline(
@@ -184,6 +199,9 @@ export class ForgejoSource extends WatchSource {
     const [owner, repo] = watch.repo.split("/");
     if (watch.kind === "pr-reviews") {
       return reviewsPollOf(this.host(), watch, cursor, pass, owner, repo);
+    }
+    if (watch.kind === COMPOSITE_KIND) {
+      return pollComposite(this.host(), watch, cursor, pass, owner, repo);
     }
     if (watch.kind === WAIT_REVIEW_KIND)
       return waitPollOf(this, watch, cursor, pass, owner, repo);
@@ -255,6 +273,44 @@ export class ForgejoSource extends WatchSource {
       eventValue(event, "how"),
       eventValue(event, "closed-at"),
     );
+  }
+
+  // The lane's second id form (reviews 23627, 23642): the run family's
+  // REST row reads String(run.id) where the webhook delivery rides
+  // run:<repo>:<runId>:<action>:<updated>, the close's REST word is the
+  // `closed` lifecycle marker where the webhook delivery rides
+  // pr:<repo>:<index>:closed:<updated>, and the review family's REST
+  // row reads String(review.id) where the webhook delivery rides
+  // pr-review:<repo>:<index>:<reviewId>. A lane-mate's delivered map
+  // carrying either form for this event answers spent — the exact-form
+  // match is the kernel's own check, and one watch taking the queue's
+  // entry ahead of the other's REST read decides which form each side
+  // holds.
+  laneSpent(
+    watch: AdoptedWatch,
+    event: WatchEvent,
+    delivered: Record<string, boolean>,
+  ): boolean {
+    const mapSpent = (id: string): boolean =>
+      Object.prototype.hasOwnProperty.call(delivered, id);
+    if (event.type === "run") {
+      const runId = String(eventValue(event, "run") ?? event.id);
+      return webhookRunSpent(delivered, watch.repo, runId) || mapSpent(runId);
+    }
+    if (event.type === "closed") {
+      return (
+        webhookPrMarkerKey(delivered, watch.repo, watch.ref) !== null ||
+        mapSpent(LIFECYCLE)
+      );
+    }
+    if (event.type === "review") {
+      const reviewId = String(eventValue(event, "review") ?? event.id);
+      return (
+        mapSpent(reviewDedupeId(watch.repo, Number(watch.ref), reviewId)) ||
+        mapSpent(reviewId)
+      );
+    }
+    return false;
   }
 
   // The delivery discipline's debug ops, named per family: verdict.* for

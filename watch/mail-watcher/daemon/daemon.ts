@@ -10,12 +10,12 @@
 //
 // - WATCHER_CONFIG (or --config <path>): the watcher block as JSON —
 //   the same shape the plugin's options.watcher carried before the
-//   split (forgejoUrl, pollSeconds, dbPath, the slack/github/pagerduty/
-//   linear blocks). The secrets are NOT this file's job: every source
-//   reads its token from the environment first (FORGEJO_TOKEN,
-//   SLACK_TOKEN, GITHUB_TOKEN, PAGERDUTY_TOKEN, the linear token), so
-//   the deployment's secrets file feeds the unit and the config file
-//   stays free of credentials.
+//   split (forgejoUrl, pollSeconds, dbPath, the slack/github/
+//   pagerduty/linear blocks). The secrets are NOT this
+//   file's job: every source reads its token from the environment first
+//   (FORGEJO_TOKEN, SLACK_TOKEN, GITHUB_TOKEN, PAGERDUTY_TOKEN, the
+//   linear token), so the deployment's secrets file feeds the unit and
+//   the config file stays free of credentials.
 // - WATCHER_ROUTE_PORT (or --port <n>): the local route's port
 //   (default 8473; the route binds 127.0.0.1 only).
 // - WATCHER_WEBHOOK_PORT (or --webhook-port <n>) and
@@ -32,6 +32,12 @@
 // - WATCHER_OPENCODE_URL / WATCHER_OPENCODE_PASSWORD (or the host's
 //   registration file, host-client.ts): the opencode server the
 //   daemon's stamps, mail, and event stream ride.
+// - WATCHER_DB_PATH (or the block's dbPath): the projection's sqlite
+//   file, whose watch_registry table is the daemon's durable copy of
+//   the watch table (DV-689 half one): a restart re-arms the watches it
+//   holds, markers intact, and a store that cannot open starts the
+//   daemon degraded — registration and the list refuse with the named
+//   reason until the file is repaired and the daemon restarted.
 //
 // A config the composition cannot serve exits named and non-zero: the
 // unit restarts and the failure is loud in systemd — the plugin's old
@@ -41,11 +47,11 @@ import { readFileSync } from "node:fs";
 import { resolveHost, hostContext } from "./host-client.ts";
 import { composeWatcher } from "./composition.ts";
 import { startRoute } from "./route.ts";
+import type { StampRow } from "../kernel/kernel.ts";
 import {
   startHookDiagnosis,
   startWebhookReceiver,
 } from "./webhook-receiver.ts";
-import { readStamps } from "../kernel/kernel.ts";
 
 const ROUTE_PORT_DEFAULT = 8473;
 const WEBHOOK_PORT_DEFAULT = 8474;
@@ -188,9 +194,24 @@ const statedWebhookUrl = (
 // kernel and stamps, plus the projection's board read. A database that
 // cannot open is the tool's ok:false answer today, not a thrown tool
 // error — the unavailable marker keeps that shape through the route.
+const routeKernelOf = (kernel: Record<string, unknown>) => ({
+  register: kernel.register as (r: unknown, c: string) => Promise<unknown>,
+  forget: kernel.forget as (i: string, c: string) => Promise<void>,
+  waitReviews: kernel.waitReviews as (
+    r: unknown,
+    c: string,
+  ) => Promise<unknown>,
+  list: kernel.list as unknown as (s: string) => Promise<StampRow[]>,
+});
+
 const startDaemonRoute = (
   composition: {
-    kernel: { register: unknown; forget: unknown; waitReviews: unknown };
+    kernel: {
+      register: unknown;
+      forget: unknown;
+      waitReviews: unknown;
+      list: unknown;
+    };
     debug: unknown;
     projectionSync: {
       projectionDb: () => { board: (repo: string | null) => unknown };
@@ -199,29 +220,13 @@ const startDaemonRoute = (
   ctx: { session: unknown; event: unknown },
   port: number,
 ) => {
+  const kernel = routeKernelOf(composition.kernel);
   return startRoute({
     port,
-    register: (req, caller) =>
-      (
-        composition.kernel.register as (
-          r: unknown,
-          c: string,
-        ) => Promise<unknown>
-      )(req, caller),
-    forget: (id, caller) =>
-      (composition.kernel.forget as (i: string, c: string) => Promise<void>)(
-        id,
-        caller,
-      ),
-    waitReviews: (req, caller) =>
-      (
-        composition.kernel.waitReviews as (
-          r: unknown,
-          c: string,
-        ) => Promise<unknown>
-      )(req, caller),
-    stampsOf: (sessionID) =>
-      readStamps(ctx as never, composition.debug as never, sessionID),
+    register: (req, caller) => kernel.register(req, caller),
+    forget: (id, caller) => kernel.forget(id, caller),
+    waitReviews: (req, caller) => kernel.waitReviews(req, caller),
+    stampsOf: (sessionID) => kernel.list(sessionID),
     stateOf: async (repo) => {
       try {
         const db = composition.projectionSync.projectionDb();

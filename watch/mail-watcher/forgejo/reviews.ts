@@ -12,7 +12,14 @@ import type {
   WatchRowSeed,
 } from "../kernel/kernel.ts";
 import { RegisterRefusalError } from "../kernel/kernel.ts";
-import { parseReviews, parsePullRecord, REVIEWS_PER_READ } from "./parse.ts";
+import {
+  parseReviews,
+  parsePullRecord,
+  parseRunRows,
+  runIsTerminal,
+  REVIEWS_PER_READ,
+} from "./parse.ts";
+import { COMPOSITE_KIND, RUNS_PER_HEAD } from "./head.ts";
 import { reviewDedupeId, type IngestEntry } from "./webhook.ts";
 import { reviewEventOf, baseMarkerOf } from "./mail.ts";
 import {
@@ -22,6 +29,11 @@ import {
   ownSpent,
 } from "./drain.ts";
 import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
+
+// The runs baseline's silent debug leg (runIsTerminal's unknown-status
+// word); the runs page's budget is head.ts's RUNS_PER_HEAD — the same
+// page the poll reads, one constant.
+const silentDebug: Debug = () => {};
 
 // The poll's host: the composition's reads, the queue, and the family's
 // debug surface (register.baseline.unread included).
@@ -65,6 +77,52 @@ export const readBaselineOf = async (
   }
 };
 
+// The pr-ci composite's register baseline (DV-674): the reviews the
+// PR already carries are spent, and so are the head's already-terminal
+// runs — the head's in-flight run at register is left unspent and is
+// followed to its verdict. The runs read that cannot run costs the map
+// only its run half (said; the pending pass's own rule takes over —
+// the kernel never spends a first-pass terminal event silently, so the
+// runs the pending window wakes are the window's price); the
+// pull-request read that answers 404 refuses the register named,
+// through the caller's mapping; every other failure rides the pending
+// row.
+const compositeBaselineOf = async (
+  reads: ForgejoReads,
+  seed: WatchRowSeed,
+): Promise<Record<string, boolean> | null> => {
+  const [owner, repo] = seed.repo.split("/");
+  const pull = parsePullRecord(
+    await reads.prRecord(owner, repo, Number(seed.ref)),
+  );
+  if (!pull) return null;
+  const spent: Record<string, boolean> = {};
+  const sha = pull.head?.sha;
+  if (typeof sha === "string" && sha) {
+    try {
+      const runs = parseRunRows(
+        await reads.runsOfHead(owner, repo, sha, RUNS_PER_HEAD),
+      );
+      if (runs) {
+        for (const run of runs) {
+          if (runIsTerminal(run, silentDebug)) spent[String(run.id)] = true;
+        }
+      }
+    } catch (error) {
+      console.error(
+        `[forgejo-watcher] the register baseline's runs read for ${seed.repo}#${seed.ref} failed: ${error} — the runs' backlog is left to the first pass`,
+      );
+    }
+  }
+  const reviews = parseReviews(
+    await reads.reviewsOf(owner, repo, Number(seed.ref), REVIEWS_PER_READ),
+  );
+  if (reviews) {
+    for (const review of reviews) spent[String(review.id)] = true;
+  }
+  return spent;
+};
+
 const backlogOf = async (
   reads: ForgejoReads,
   seed: WatchRowSeed,
@@ -81,6 +139,9 @@ const backlogOf = async (
     const sha = pull.base?.sha;
     if (typeof sha !== "string" || !sha) return null;
     return { [baseMarkerOf(sha)]: true };
+  }
+  if (seed.kind === COMPOSITE_KIND) {
+    return compositeBaselineOf(reads, seed);
   }
   const [owner, repo] = seed.repo.split("/");
   const data = await reads.reviewsOf(

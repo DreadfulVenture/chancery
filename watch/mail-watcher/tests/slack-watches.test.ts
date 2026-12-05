@@ -704,7 +704,7 @@ test("a slack block without a token disables the slack source with its named lin
               { kind: "slack-channel", repo: "slack", ref: CHANNEL_ID },
               { sessionID: "ses-1" },
             ),
-            /kind must be one of run, pr, branch, pr-reviews \(got "slack-channel"\)/,
+            /kind must be one of run, pr, branch, pr-reviews, pr-ci \(got "slack-channel"\)/,
           );
           await settle(60);
           // The slack source made no read and stamped no watch row.

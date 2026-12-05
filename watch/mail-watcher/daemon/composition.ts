@@ -145,8 +145,7 @@ const composeKernel = (
     projectionSync,
   );
   return { ingest, kernel, reads, projectionSync, legs };
-};
-// The Forgejo source's config first: a missing base url or token, or a
+}; // The Forgejo source's config first: a missing base url or token, or a
 // bad poll cadence, is fatal here — the daemon main exits named, the
 // unit says so, and the session-side tools answer that the daemon is
 // off. (The source's ready says the same without throwing; the
@@ -320,7 +319,7 @@ const projectionFor = (
 const kernelFor = (
   ctx: unknown,
   debug: Debug,
-  config: { pollMs: number },
+  config: { pollMs: number; dbPath?: string },
   watcherOptions: Record<string, unknown>,
   source: ForgejoSource,
   sources: unknown[],
@@ -332,6 +331,7 @@ const kernelFor = (
     debug,
     pollMs: config.pollMs,
     config: watcherOptions,
+    dbPath: config.dbPath,
     sources: [source, ...sources] as never,
     legs,
     afterPass: projectionSync.afterPass as never,

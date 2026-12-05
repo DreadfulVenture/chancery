@@ -112,6 +112,28 @@ import {
 // The kernel factory binds all three to its state.
 import { forgetOf, registerOf } from "./access.ts";
 import { waitReviewsOf } from "./wait.ts";
+// The lane dedup (DV-674, review 23627): the per-session event match
+// across the families' two id forms, and the settled record the close's
+// dissolve needs.
+import {
+  laneSettledEvent,
+  ownedDelivered,
+  recordLaneSettled,
+  twinDelivered,
+} from "./lane.ts";
+// The registry's durable store and its kernel-side machinery (DV-689
+// half one): the write legs, the degraded refusal, the adoption walk,
+// and the list merge — the kernel is the sole writer, and these are the
+// pieces of that writing.
+import {
+  adoptInto,
+  listOf,
+  loadStoreRows,
+  openRegistryStore,
+  startReloadAdoption,
+  storeDel,
+  storePut,
+} from "./registry.ts";
 export { patchStamps, readStamps, stampOf, writeStamps };
 export type { StampRow };
 
@@ -162,14 +184,6 @@ const eventWhy = (event: unknown): string | null => {
   return null;
 };
 
-// The delivered map's reads go through the object's own keys only: an
-// event id that shadows a prototype member ("toString", "__proto__")
-// must neither read as spent (a silent drop) nor write into the
-// prototype. The writes are computed-key defines — own properties, safe
-// for any id.
-const ownedDelivered = (delivered: unknown, id: string): boolean =>
-  isRecord(delivered) && Object.prototype.hasOwnProperty.call(delivered, id);
-
 // The kernel's shared mutable state (the type lives with the contract,
 // kernel-contract.ts — the registration arms beside the poll walk all
 // take the same state object): the fields the factory's closures held,
@@ -212,100 +226,16 @@ function sourceKindMap(sources: WatchSource[]): Map<string, WatchSource> {
   return sourceOfKind;
 }
 
-// A register whose own baseline read could not run leaves the baseline
-// to the first poll pass; the marker and the register time ride the
-// stamp so a reload does not turn the backlog into a wake, nor a
-// post-register message into backlog. A pending row without a time gets
-// none guessed for it — the poll pass holds such a row (the
-// hold's own line below), because with no register time there is no
-// honest split point and spending the page would eat real post-register
-// events.
-const pendingOf = (
-  row: StampRow,
-): Pick<AdoptedWatch, "baseline" | "baselineAt"> => {
-  if (row.baseline !== "pending") return {};
-  return typeof row.baselineAt === "number" && Number.isFinite(row.baselineAt)
-    ? { baseline: "pending", baselineAt: row.baselineAt }
-    : { baseline: "pending" };
-};
-
-// Adoption reads without writing: a row whose kind sits outside the
-// registered kinds (a legacy leg's own row family) keeps its delivered
-// markers exactly as its owner wrote them; nothing rebuilds it.
-function adoptInto(
-  state: KernelState,
-  sessionID: string,
-  metadata: unknown,
-): void {
-  const rows = stampOf(metadata);
-  if (!rows) return;
-  for (const row of rows) {
-    if (!isRecord(row) || typeof row.id !== "string" || !row.id) continue;
-    const source = state.sourceOfKind.get(String(row.kind));
-    if (!source) continue;
-    if (state.registry.has(row.id)) continue;
-    const session =
-      typeof row.session === "string" && row.session ? row.session : sessionID;
-    const watch: AdoptedWatch = {
-      source: source.id,
-      id: row.id,
-      session,
-      kind: String(row.kind),
-      repo: typeof row.repo === "string" ? row.repo : "",
-      ref: typeof row.ref === "string" ? row.ref : "",
-      delivered: isRecord(row.delivered)
-        ? ({ ...row.delivered } as Record<string, boolean>)
-        : {},
-      ...pendingOf(row),
-      ...(row.claimedBy && typeof row.claimedBy === "string"
-        ? { claimedBy: row.claimedBy }
-        : {}),
-      ...(row.note && typeof row.note === "string" ? { note: row.note } : {}),
-      ...(Array.isArray(row.reviewers)
-        ? { reviewers: row.reviewers.filter((r) => typeof r === "string") }
-        : {}),
-    };
-    state.registry.set(row.id, watch);
-    state.debug("watch.adopted", {
-      id: watch.id,
-      session: watch.session,
-      kind: watch.kind,
-    });
-  }
-}
-
 // Reload adoption: watches stamped on live sessions carry
 // `chancery.watches` in durable metadata, so an activation that starts
 // late re-adopts them from a cross-directory walk instead of losing
-// their verdicts. The paging cap keeps a pathological session list from
-// spinning the loop (the module's walk shape).
-function startReloadAdoption(state: KernelState): void {
-  void (async () => {
-    try {
-      let cursor: unknown;
-      for (let page = 0; page < 10; page += 1) {
-        const listed = await state.ctx.session.list(
-          cursor ? { cursor } : undefined,
-        );
-        const rows = Array.isArray(listed)
-          ? listed
-          : ((listed as { data?: unknown[] })?.data ?? []);
-        for (const row of rows) {
-          const record = row as { id?: unknown; metadata?: unknown };
-          if (record && typeof record.id === "string") {
-            adoptInto(state, record.id, record.metadata);
-          }
-        }
-        cursor = Array.isArray(listed)
-          ? undefined
-          : (listed as { cursor?: { next?: unknown } })?.cursor?.next;
-        if (!cursor) break;
-      }
-    } catch (error) {
-      console.error(`[forgejo-watcher] reload adoption failed: ${error}`);
-    }
-  })();
-}
+// their verdicts. The walk retries with backoff — a host that is not
+// answering at this daemon's boot (a deploy wave restarting both, the
+// daemon first) must not leave the registry silently empty for the
+// process's lifetime (the 2026-12-04 incident's shape) — and the paging
+// cap keeps a pathological session list from spinning the loop. A walk
+// that stops at the cap with pages unread says so: the sessions beyond
+// it were never read.
 
 // The baseline-pending row whose register time is missing: a row stamped
 // by a build before the time rode the stamp. Without the time there is
@@ -375,6 +305,7 @@ const dissolveWatch = async (state: KernelState, watch: AdoptedWatch) => {
     return;
   }
   state.registry.delete(watch.id);
+  storeDel(state, watch.id);
   state.debug("watch.dissolved", { id: watch.id });
 };
 
@@ -453,6 +384,41 @@ const markDelivered = async (
   return { spent, next, detail, stopped: false };
 };
 
+// The stamp write's four answers, the delivery's shared front half:
+// the forgotten row (the forget is verified, the store row goes), the
+// gone session (the runtime drops the watch, and the store row goes
+// with it — a session-gone watch must not ride boot adoption as a
+// zombie), and the failed write (the marker may not have landed, the
+// mail waits for the next pass's re-attempt).
+const stampAnswerOf = (
+  state: KernelState,
+  source: WatchSource,
+  watch: AdoptedWatch,
+  event: WatchEvent,
+  next: unknown,
+): boolean => {
+  if (next === null) {
+    state.registry.delete(watch.id);
+    storeDel(state, watch.id);
+    state.debug("watch.forgotten", { id: watch.id, [event.type]: event.id });
+    return true;
+  }
+  if (next === undefined) {
+    state.registry.delete(watch.id);
+    storeDel(state, watch.id);
+    state.debug("watch.inert", { id: watch.id, [event.type]: event.id });
+    return true;
+  }
+  if (next === false) {
+    // The stamp write failed: the verdict may not be marked, and the
+    // next pass re-attempts and mails. Sending the mail now would
+    // double-deliver on the next pass.
+    state.failedWrites.add(`${watch.id} ${event.id}`);
+    return true;
+  }
+  return false;
+};
+
 // Mark first, deliver second: a verdict is delivered once, ever — the
 // stamp write makes the event's verdict spent even if the mail leg then
 // fails, and that miss is said, not retried (the module's mail rule).
@@ -475,28 +441,21 @@ const deliver = async (
   }
   if (spent) {
     watch.delivered[event.id] = true;
+    storePut(state, watch);
     opsOf(state, source, watch, event, "already");
     return;
   }
-  if (next === null) {
-    state.registry.delete(watch.id);
-    state.debug("watch.forgotten", { id: watch.id, [event.type]: event.id });
-    return;
-  }
-  if (next === undefined) {
-    state.registry.delete(watch.id);
-    state.debug("watch.inert", { id: watch.id, [event.type]: event.id });
-    return;
-  }
-  if (next === false) {
-    // The stamp write failed: the verdict may not be marked, and the
-    // next pass re-attempts and mails. Sending the mail now would
-    // double-deliver on the next pass.
-    state.failedWrites.add(`${watch.id} ${event.id}`);
-    return;
-  }
+  if (stampAnswerOf(state, source, watch, event, next)) return;
   state.failedWrites.delete(`${watch.id} ${event.id}`);
   watch.delivered[event.id] = true;
+  storePut(state, watch);
+  // One wake per event per session: a same-session watch that already
+  // carried this event's mail ends the delivery here, its own marker
+  // spent (the dedup's mark, never a second mail).
+  if (twinDelivered(state, watch, event)) {
+    opsOf(state, source, watch, event, "deduped");
+    return;
+  }
   const mail = source.render(watch, event, detail);
   await sendVerdictMail(state, watch, mail);
   opsOf(state, source, watch, event, "delivered");
@@ -535,6 +494,55 @@ const markTerminal = async (
   return { spentOrOwed, next };
 };
 
+// The dissolved row's legs: the registry drops it, the store's row goes
+// with it — the removal's one word, named once.
+const dropDissolvedRow = (state: KernelState, watch: AdoptedWatch): void => {
+  state.registry.delete(watch.id);
+  storeDel(state, watch.id);
+  state.debug("watch.dissolved", { id: watch.id });
+};
+
+// The forgotten row's legs: a verified forget (the fresh stamp read
+// succeeded and lacked the row) drops the registry entry and the store
+// row — the same legs the gone-session exit runs, because a
+// session-gone watch must not ride boot adoption as a zombie.
+const dropForgottenRow = (state: KernelState, watch: AdoptedWatch): void => {
+  state.registry.delete(watch.id);
+  storeDel(state, watch.id);
+  state.debug("watch.forgotten", { id: watch.id });
+};
+
+// The stamp write's answers on the terminal path, before the mail
+// decision: the gone session (the runtime drops the watch), the
+// verified forget, and the failed write (the marker may have applied —
+// the next pass re-reads it and mails it as its own failed write).
+const terminalAnswerOf = (
+  state: KernelState,
+  source: WatchSource,
+  watch: AdoptedWatch,
+  event: WatchEvent,
+  spentOrOwed: boolean,
+  next: unknown,
+): boolean => {
+  if (next === undefined) {
+    state.registry.delete(watch.id);
+    storeDel(state, watch.id);
+    state.debug("watch.inert", { id: watch.id });
+    return true;
+  }
+  if (next === null) {
+    dropForgottenRow(state, watch);
+    return true;
+  }
+  if (next === false) {
+    if (spentOrOwed) return true;
+    state.failedWrites.add(`${watch.id} ${event.id}`);
+    opsOf(state, source, watch, event, "unstamped");
+    return true;
+  }
+  return false;
+};
+
 // A terminal event's one mail, before the watch dissolves: the stamp
 // discipline is the verdict's, staged — mark the close on the row,
 // mail, then remove the row. The marker is the once-only record, so a
@@ -549,28 +557,14 @@ const settleTerminal = async (
   if (state.stopped) return;
   const attempt = `${watch.id} ${event.id}`;
   const { spentOrOwed, next } = await markTerminal(state, watch, event);
-  if (next === undefined) {
-    state.registry.delete(watch.id);
-    state.debug("watch.inert", { id: watch.id });
-    return;
-  }
-  if (next === null) {
-    state.registry.delete(watch.id);
-    state.debug("watch.forgotten", { id: watch.id });
-    return;
-  }
-  if (next === false) {
-    if (spentOrOwed) return;
-    // The mark may have applied: the next pass re-reads, finds the
-    // marker, and mails it as its own failed write.
-    state.failedWrites.add(attempt);
-    opsOf(state, source, watch, event, "unstamped");
+  if (terminalAnswerOf(state, source, watch, event, spentOrOwed, next)) {
     return;
   }
   if (spentOrOwed && !state.failedWrites.has(attempt)) {
     // Another pass or instance marked the close and holds the mail:
     // the removal (committed above) is this pass's whole job.
     state.registry.delete(watch.id);
+    storeDel(state, watch.id);
     opsOf(state, source, watch, event, "already");
     return;
   }
@@ -578,16 +572,45 @@ const settleTerminal = async (
   // fresh mark carries the mail.
   state.failedWrites.delete(attempt);
   if (!spentOrOwed) watch.delivered[event.id] = true;
+  // One wake per event per session: a same-session watch that already
+  // carried this close's mail ends here — no second mail, the row still
+  // dissolving on its own terminal marker. The lane's settled record
+  // answers where the lane-mate dissolved with its markers: whichever
+  // watch took the queue's close delivery mails it, the other's REST
+  // word reads the record and stays silent (review 23627).
+  if (
+    twinDelivered(state, watch, event) ||
+    laneSettledEvent(state, watch, event)
+  ) {
+    if (spentOrOwed) dropDissolvedRow(state, watch);
+    else await dissolveWatch(state, watch);
+    recordLaneSettled(state, watch, event);
+    opsOf(state, source, watch, event, "deduped");
+    return;
+  }
+  await settleMailOf(state, source, watch, event, spentOrOwed);
+};
+
+// The settle's tail: the close's mail, the lane record (the next watch
+// of the lane reads it silent), and the dissolved row — the stamps
+// removal riding the mark's write or the dissolve's own.
+const settleMailOf = async (
+  state: KernelState,
+  source: WatchSource,
+  watch: AdoptedWatch,
+  event: WatchEvent,
+  spentOrOwed: boolean,
+) => {
   const mail = source.render(watch, event, undefined);
   await sendVerdictMail(state, watch, mail);
   opsOf(state, source, watch, event, "delivered");
+  recordLaneSettled(state, watch, event);
   if (!spentOrOwed) {
     await dissolveWatch(state, watch);
     return;
   }
   // Owed mail, retired above: the removal rode the same committed write.
-  state.registry.delete(watch.id);
-  state.debug("watch.dissolved", { id: watch.id });
+  dropDissolvedRow(state, watch);
 };
 
 // The baseline spend: a register whose own baseline read could not run
@@ -624,11 +647,13 @@ const spendBaseline = async (
   );
   if (spent === null) {
     state.registry.delete(watch.id);
+    storeDel(state, watch.id);
     state.debug("watch.forgotten", { id: watch.id });
     return false;
   }
   if (spent === undefined) {
     state.registry.delete(watch.id);
+    storeDel(state, watch.id);
     state.debug("watch.inert", { id: watch.id });
     return false;
   }
@@ -636,6 +661,7 @@ const spendBaseline = async (
   watch.baseline = undefined;
   watch.baselineAt = undefined;
   for (const id of ids) watch.delivered[id] = true;
+  storePut(state, watch);
   // The family's historical op name for the spend — the Forgejo source's
   // pr-reviews is the spender this slice — kept so the MEMORY_SPAN_LOG
   // debug surface reads exactly as before.
@@ -823,8 +849,10 @@ function startEventPump(state: KernelState): AbortController {
               break;
             case "session.deleted": {
               for (const watch of state.registry.values()) {
-                if (watch.session === data.sessionID)
+                if (watch.session === data.sessionID) {
                   state.registry.delete(watch.id);
+                  storeDel(state, watch.id);
+                }
               }
               break;
             }
@@ -844,29 +872,62 @@ function startEventPump(state: KernelState): AbortController {
   return controller;
 }
 
+// The kernel's state over a ready source set: the registry, the pass's
+// flags, and the durable store the boot opened (null without a
+// dbPath, or after a failed one — the degraded reason rides).
+const kernelStateOf = (
+  options: KernelOptions,
+  sources: WatchSource[],
+  legs: WatchLeg[],
+  store: WatchStore | null,
+  degraded: string | null,
+): KernelState => ({
+  ctx: options.ctx,
+  debug: options.debug,
+  sources,
+  legs,
+  registry: new Map(),
+  failedWrites: new Set(),
+  baselineHolds: new Set(),
+  sourceOfKind: sourceKindMap(sources),
+  polling: false,
+  stopped: false,
+  pass: Promise.resolve(),
+  wakeQueued: false,
+  wakeScheduled: false,
+  afterPass: options.afterPass,
+  store,
+  degraded,
+  laneSettled: new Map(),
+});
+
 export function createWatcherKernel(options: KernelOptions): WatcherKernel {
   const { sources, legs } = readySources(options);
-  const state: KernelState = {
-    ctx: options.ctx,
-    debug: options.debug,
-    sources,
-    legs,
-    registry: new Map(),
-    failedWrites: new Set(),
-    baselineHolds: new Set(),
-    sourceOfKind: sourceKindMap(sources),
-    polling: false,
-    stopped: false,
-    pass: Promise.resolve(),
-    wakeQueued: false,
-    wakeScheduled: false,
-    afterPass: options.afterPass,
-  };
+  // The registry's durable store (DV-689 half one): opened once, its
+  // rows loaded into the registry before the first poll. An open that
+  // fails starts the kernel degraded: the reason is named once, and
+  // every registration and the list refuse with it — the daemon serves,
+  // but nothing answers an empty list as if nothing was ever registered.
+  const { store, degraded } = openRegistryStore(options);
+  const state = kernelStateOf(options, sources, legs, store, degraded);
+  // The store's rows into the registry, before the adoption walk and
+  // the first poll: a restart re-arms what the last process registered,
+  // markers intact. A row the stamps have since rewritten (adoption)
+  // keeps its registry presence — first one wins, the walk merges
+  // nothing into an existing row.
+  loadStoreRows(state, options.dbPath ?? "");
   startReloadAdoption(state);
   const timer = setInterval(() => {
-    if (!state.polling) state.pass = pollOnce(state);
+    // The lane's settled record spans one delivery burst: cleared when a
+    // timer pass starts, so every wake-chained pass of the burst shares
+    // the record and a later burst reads none of it.
+    if (!state.polling) {
+      state.laneSettled.clear();
+      state.pass = pollOnce(state);
+    }
   }, options.pollMs);
   const controller = startEventPump(state);
+  const cleanup = kernelCleanupOf(state, timer, controller);
   return {
     register: registerOf(state),
     forget: forgetOf(state),
@@ -875,25 +936,43 @@ export function createWatcherKernel(options: KernelOptions): WatcherKernel {
     isStopped: () => state.stopped,
     failedWrites: state.failedWrites,
     wake: wakeOf(state),
+    // The session's list answer, the registry's rows laid over the
+    // session's stamps (DV-689 half one); degraded throws the named
+    // reason, never an empty list.
+    list: (session: string): Promise<StampRow[]> => listOf(state, session),
     // OpenCode awaits the returned cleanup (packages/plugin/src/promise/
     // adapter.ts, v2.0.29). Each step runs even when the one before
     // throws; the composer appends its own steps after these.
-    cleanup: async () => {
-      await step("timer", () => clearInterval(timer));
-      await step("event subscription", () => controller.abort());
-      await step("poll pass", () => {
-        let waited: ReturnType<typeof setTimeout>;
-        return Promise.race([
-          state.pass,
-          new Promise((resolve) => {
-            waited = setTimeout(resolve, CLEANUP_POLL_WAIT_MS);
-          }),
-        ]).finally(() => clearTimeout(waited));
-      });
-      state.stopped = true;
-    },
+    cleanup,
   };
 }
+
+// The kernel's shutdown, in the pre-split step order: the timer, the
+// event subscription, the poll-pass wait — each step even when the one
+// before throws — then the stopped flag, then the registry's store
+// file. The store's rows are already durable; the close just frees the
+// handle.
+const kernelCleanupOf =
+  (
+    state: KernelState,
+    timer: ReturnType<typeof setInterval>,
+    controller: { abort: () => void },
+  ): (() => Promise<void>) =>
+  async () => {
+    await step("timer", () => clearInterval(timer));
+    await step("event subscription", () => controller.abort());
+    await step("poll pass", () => {
+      let waited: ReturnType<typeof setTimeout>;
+      return Promise.race([
+        state.pass,
+        new Promise((resolve) => {
+          waited = setTimeout(resolve, CLEANUP_POLL_WAIT_MS);
+        }),
+      ]).finally(() => clearTimeout(waited));
+    });
+    state.stopped = true;
+    if (state.store) state.store.close();
+  };
 
 const step = async (name: string, fn: () => unknown) => {
   try {

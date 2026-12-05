@@ -153,7 +153,7 @@ test("a fresh state dir boots full-shape and the projection serves", async () =>
       // subsequent opens re-run nothing.
       assert.equal(
         reader.rows("select count(*) as n from __drizzle_migrations")[0].n,
-        3,
+        4,
       );
     } finally {
       await cleanup();
@@ -212,7 +212,7 @@ test("a pre-migrator file at the pre-merged_at flavor opens, keeps its rows, and
       new DatabaseSync(dbPath)
         .prepare("select count(*) as n from __drizzle_migrations")
         .get().n,
-      3,
+      4,
     );
   } finally {
     projection.close();

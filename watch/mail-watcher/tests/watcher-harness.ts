@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import plugin from "../index.ts";
 import { composeWatcher } from "../daemon/composition.ts";
 import { startRoute } from "../daemon/route.ts";
@@ -32,7 +35,10 @@ import { debugOf } from "../forgejo/config.ts";
 
 export const boot = async (
   ctx: any,
-  hooks?: { withKernel?: (kernel: { wake: () => void }) => void },
+  hooks?: {
+    withKernel?: (kernel: { wake: () => void }) => void;
+    withIngest?: (ingest: unknown) => void;
+  },
 ) => {
   if (!ctx || typeof ctx !== "object")
     throw new Error("boot: the fixture carried no ctx");
@@ -44,6 +50,18 @@ export const boot = async (
   ) {
     ctx.options.watcher = {};
   }
+  // The state files the composition touches — the projection's sqlite
+  // file, whose watch_registry table is the registry's durable store
+  // (its open is eager: the kernel loads at construction) — scratch to
+  // this boot when the fixture named none: a test boot must never open
+  // the operator's real state dir.
+  const stateHome = mkdtempSync(join(tmpdir(), "watcher-harness-"));
+  const scratch = (name: string, file: string) => {
+    if (!ctx.options.watcher[name]) {
+      ctx.options.watcher[name] = join(stateHome, file);
+    }
+  };
+  scratch("dbPath", "pr-state.db");
   // The plugin's dispose rides inside the composition's cleanup, in the
   // pre-split step order; the closure is filled in after the plugin's
   // tools register.
@@ -85,9 +103,14 @@ export const boot = async (
     done = true;
     await composition.cleanup();
     await route.close();
+    rmSync(stateHome, { recursive: true, force: true });
   };
   // The kernel hook lands while the composition stands; the return
-  // stays the cleanup function, every caller's contract unchanged.
+  // stays the cleanup function, every caller's contract unchanged. The
+  // ingest queue rides its own hook: a test that drives the webhook
+  // half pushes its verified deliveries the way the receiver does (the
+  // queue's own push wakes the kernel).
   hooks?.withKernel?.(composition.kernel);
+  hooks?.withIngest?.(composition.ingest);
   return stop;
 };

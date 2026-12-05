@@ -180,16 +180,52 @@ export type KernelState = {
   wakeQueued: boolean;
   wakeScheduled: boolean;
   afterPass?: (memo: PassMemo) => Promise<void> | void;
+  /** The durable store (DV-689 half one); null without a dbPath. */
+  store: WatchStore | null;
+  /**
+   * The named reason a degraded kernel refuses registration and the
+   * list with — the registry's store failed to open. Null serves.
+   */
+  degraded: string | null;
+  /**
+   * The lane's terminal events settled this burst (review 23627): a
+   * close whose lane-mate dissolved with its markers still owes the
+   * lane one wake, and the second watch's REST word must read the
+   * first's webhook-form settle. The map lives from a settle until the
+   * next timer tick starts a pass — every wake-chained pass of the
+   * burst shares it — and its key is the lane.
+   */
+  laneSettled: Map<string, Record<string, boolean>>;
+};
+
+// The durable store the kernel writes the registry through (DV-689 half
+// one): the daemon's own sqlite copy of the stamp rows, opened over
+// dbPath. Null when no path was handed in (an in-process composer
+// without one) — the stamps alone are today's record — or as a failed
+// open, when `degraded` carries the named reason and every registry
+// mutation refuses instead of serving a half-tracked registry.
+export type WatchStore = {
+  loadAll(): StampRow[];
+  put(row: StampRow): void;
+  del(id: string): void;
+  close(): void;
 };
 
 export type ReadyResult<C> =
   | { ok: true; config: C }
   | { ok: false; reason: string };
 
-// The debug ops the kernel emits at the delivery discipline's
+// The checkpoints' debug ops the kernel emits at the delivery discipline's
 // checkpoints. The ops are the source's to name (the id namespaces the
-// log lines); a source that says nothing gets generic ones.
-export type DeliverCheckpoint = "unstamped" | "already" | "delivered";
+// log lines); a source that says nothing gets generic ones. "deduped"
+// marks the one wake per event a session's watches answer: another
+// watch of the same session already carried the event's mail, so this
+// watch marks it spent silently (DV-674's dedup).
+export type DeliverCheckpoint =
+  | "unstamped"
+  | "already"
+  | "delivered"
+  | "deduped";
 
 // A source adapter. ready() receives the watcher's options block and
 // reads its own namespace within it (the Forgejo source's keys are the
@@ -270,6 +306,20 @@ export interface WatchSource {
    */
   prepare?(watch: AdoptedWatch, event: WatchEvent): Promise<unknown>;
   /**
+   * The event family's second id form (DV-689 review 23627): the
+   * families whose events two watch kinds share in one lane carry ids
+   * in two forms — the REST read's plain id and the webhook delivery's
+   * content-derived id name the same event. The kernel's lane dedup
+   * asks the source whether a lane-mate's delivered map already holds
+   * this event under either form; the exact-form match is the kernel's
+   * own check. Absent for sources whose ids have one form.
+   */
+  laneSpent?(
+    watch: AdoptedWatch,
+    event: WatchEvent,
+    delivered: Record<string, boolean>,
+  ): boolean;
+  /**
    * The source's row hygiene, run inside the mark's stamp patch, after
    * the event's delivered marker is set and before the write commits.
    * The kernel owns every stamp write; the hook only shapes the
@@ -311,6 +361,15 @@ export type KernelOptions = {
   legs?: WatchLeg[];
   /** The composer's own after-stage (the projection sync this slice). */
   afterPass?: (memo: PassMemo) => Promise<void>;
+  /**
+   * The watch registry's durable store's home (DV-689 half one): the
+   * projection database's sqlite file, whose watch_registry table the
+   * kernel opens, loads at boot, and writes every registry mutation
+   * through. Omitted: the stamps alone are the record, today's shape.
+   * Present but unopenable: the kernel starts degraded (the `degraded`
+   * reason) and registration refuses named.
+   */
+  dbPath?: string;
 };
 
 export type RegisterOutcome =
@@ -350,4 +409,13 @@ export type WatcherKernel = {
    * rule the timer runs under, and no new stamp write or delivery path.
    */
   wake(): void;
+  /**
+   * The session's watches, the registry's rows for the session laid over
+   * its stamp rows (DV-689 half one): the registry wins by id, the
+   * stamp-only rows (a legacy leg's own family) ride as-is. The route's
+   * list serves this, so an answer reflects the watches that will poll,
+   * not only what a host metadata write survived. A degraded kernel
+   * throws the named reason instead of answering an empty list.
+   */
+  list(session: string): Promise<StampRow[]>;
 };

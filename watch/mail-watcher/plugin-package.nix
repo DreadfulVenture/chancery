@@ -96,10 +96,15 @@ let
       ./kernel/wait.ts
       ./kernel/stamps.ts
       ./kernel/block.ts
+      ./kernel/registry.ts
+      ./kernel/lane.ts
+      ./kernel/watch-store.ts
       ./forgejo/wait.ts
       ./forgejo/parse.ts
       ./forgejo/mail.ts
       ./forgejo/webhook.ts
+      ./forgejo/projection/schema.ts
+      ./forgejo/projection/migrations
     ];
   };
   # The director module family (PRJ-582): the same set the daemon

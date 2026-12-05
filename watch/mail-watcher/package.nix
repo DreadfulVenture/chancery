@@ -57,9 +57,10 @@ let
   };
   # The runtime modules: every .ts/.js file of the package, never the
   # tests (they carry their own fixture fakes) or the packaging files,
-  # plus the migration chain the projection runs at open (projection.ts
-  # resolves migrations/ from its own module url). The drizzle config is
-  # dev-time only: it generates the chain, the runtime never reads it.
+  # plus the projection's migration chain the opens run (projection.ts
+  # and watch-store.ts resolve migrations/ from their own module urls —
+  # one chain, the projection's). The drizzle config is dev-time only:
+  # it generates the chain, the runtime never reads it.
   watcherRuntime = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [

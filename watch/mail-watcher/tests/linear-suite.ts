@@ -348,7 +348,6 @@ export const optionsWith = (forgejoUrl: string, linear: unknown) => ({
   watcher: {
     forgejoUrl,
     forgejoToken: TOKEN,
-    dbPath: DB_PATH,
     ...(linear !== undefined ? { linear } : {}),
   },
 });

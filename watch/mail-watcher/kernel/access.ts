@@ -14,6 +14,12 @@ import {
   type WatchSource,
 } from "./contract.ts";
 import { patchStamps, readStamps, stampRowOf, writeStamps } from "./stamps.ts";
+// The store's write legs (DV-689 half one): the shared pair in
+// registry.ts — the stamps stay the runtime's marker of record, the
+// store is the restart record, and a failed write is said and left to
+// the next mutation, never a second definition of the failure
+// semantics. The degraded refusal rides the same module (review 23644).
+import { degradedRefusal, storeDel, storePut } from "./registry.ts";
 
 // One reviewer-owner per claim group: a second register on the same
 // repo+ref returns the claimed watch instead of creating a second
@@ -101,6 +107,7 @@ const stampRegister = async (
     );
   }
   state.registry.set(watch.id, { ...watch });
+  storePut(state, watch);
   state.debug("watch.registered", { id: watch.id, ref: seed.ref });
   return {
     outcome: "registered",
@@ -123,6 +130,21 @@ const registerKindsOf = (state: KernelState): string =>
     )
     .join(", ");
 
+// The register's own duplicate: the same session already holds this
+// kind on this repo+ref.
+const ownWatchOf = (
+  state: KernelState,
+  seed: WatchRowSeed,
+  caller: string,
+): AdoptedWatch | undefined =>
+  [...state.registry.values()].find(
+    (watch) =>
+      watch.session === caller &&
+      watch.kind === seed.kind &&
+      watch.repo === seed.repo &&
+      watch.ref === seed.ref,
+  );
+
 // The family tool surface calls these; the tool definitions and their
 // schemas stay with the composer.
 export const registerOf = (state: KernelState) => {
@@ -130,6 +152,7 @@ export const registerOf = (state: KernelState) => {
     rawReq: RegisterRequest,
     caller: string,
   ): Promise<RegisterOutcome> => {
+    if (state.degraded) throw degradedRefusal(state, "watcher_register");
     const req: RegisterRequest = rawReq ?? {};
     const kind = String(req.kind || "").trim();
     const source = state.sources.find((candidate) =>
@@ -151,13 +174,7 @@ export const registerOf = (state: KernelState) => {
     const seed = await source.normalize(req);
     const claimed = claimedOutcome(state, source, seed);
     if (claimed) return claimed;
-    const own = [...state.registry.values()].find(
-      (watch) =>
-        watch.session === caller &&
-        watch.kind === seed.kind &&
-        watch.repo === seed.repo &&
-        watch.ref === seed.ref,
-    );
+    const own = ownWatchOf(state, seed, caller);
     if (own) return { outcome: "existing", id: own.id };
     const { spentMap, pending } = await baselineOf(source, seed);
     const claimGroup = source.claimGroupOf(seed.kind);
@@ -176,6 +193,7 @@ export const registerOf = (state: KernelState) => {
 
 export const forgetOf = (state: KernelState) => {
   return async (id: string, caller: string) => {
+    if (state.degraded) throw degradedRefusal(state, "watcher_forget");
     const held = state.registry.get(id);
     if (!held) throw new Error(`watcher_forget: no such watch ${id}`);
     if (held.session !== caller) {
@@ -192,6 +210,9 @@ export const forgetOf = (state: KernelState) => {
       );
     }
     state.registry.delete(id);
+    // The fresh stamp read succeeded and lacked the row: the forget is
+    // verified, the store row goes with it.
+    storeDel(state, id);
     state.debug("watch.forgotten", { id });
   };
 };

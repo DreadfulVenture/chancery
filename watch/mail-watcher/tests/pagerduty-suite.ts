@@ -354,7 +354,6 @@ export const optionsWith = (forgejoUrl: string, pagerduty: unknown) => ({
   watcher: {
     forgejoUrl,
     forgejoToken: TOKEN,
-    dbPath: DB_PATH,
     ...(pagerduty !== undefined ? { pagerduty } : {}),
   },
 });

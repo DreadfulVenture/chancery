@@ -128,13 +128,17 @@ test("forgejo_state serves the board in one call and says what staleness means",
     await forgejo.close();
   }
 });
-test("an unopenable projection file costs the sync and the tool, never the watches", async () => {
+test("an unopenable projection file degrades the registry with it: the register refuses named, the state tool answers unavailable", async () => {
   const state = mcpState();
   state.repos.set("acme/widgets", [makePr({ index: 43 })]);
   const forgejo = await startForgejo(state);
   try {
-    // A directory's path that is already a file: the projection's parent
-    // mkdir fails immediately (ENOTDIR), on every host.
+    // A directory's path that is already a file: the parent mkdir fails
+    // immediately (ENOTDIR), on every host. The projection and the
+    // watch registry share the file now, so the store's eager open
+    // fails the same way the projection's would: the kernel starts
+    // degraded, the register refuses with the named reason, and the
+    // state tool keeps its unavailable answer.
     const blocker = join(
       mkdtempSync(join(tmpdir(), "forgejo-projection-")),
       "not-a-dir",
@@ -152,27 +156,16 @@ test("an unopenable projection file costs the sync and the tool, never the watch
     let cleanup: (() => Promise<void>) | undefined;
     try {
       cleanup = await boot(fixture);
-      await fixture.tools
-        .get("watcher_register")!
-        .execute(
-          { kind: "pr-reviews", repo: "acme/widgets", ref: "43" },
-          { sessionID: "ses-1" },
-        );
-      // The watch still wakes: the projection's failure is its own.
-      state.repos.set("acme/widgets", [
-        makePr({
-          index: 43,
-          reviews: [
-            {
-              id: 163,
-              reviewer: "zenigata",
-              state: "APPROVED",
-              submittedAt: "2026-11-18T01:00:00Z",
-            },
-          ],
-        }),
-      ]);
-      await waitFor(() => fixture.mails.length === 1);
+      await assert.rejects(
+        fixture.tools
+          .get("watcher_register")!
+          .execute(
+            { kind: "pr-reviews", repo: "acme/widgets", ref: "43" },
+            { sessionID: "ses-1" },
+          ),
+        /the watch registry is degraded.*failed to open/s,
+      );
+      assert.equal(fixture.mails.length, 0);
       const answer = JSON.parse(
         (
           await fixture.tools
@@ -182,17 +175,14 @@ test("an unopenable projection file costs the sync and the tool, never the watch
       );
       assert.equal(answer.ok, false);
       assert.ok(answer.error.includes("unavailable"));
-      // The failing pass says its reason once; the wake's mail may have
-      // resolved the waitFor mid-pass, so the line waits too.
+      // The degraded reason is said once, on the boot's own line.
       await waitFor(() =>
-        logged.some((line) =>
-          line.includes("the pr-state projection for acme/widgets"),
+        logged.some(
+          (line) =>
+            line.includes("the watch registry table in") &&
+            line.includes("failed to open"),
         ),
       );
-      const lines = logged.filter((line) =>
-        line.includes("the pr-state projection for acme/widgets"),
-      );
-      assert.equal(lines.length, 1, logged.join("\n"));
     } finally {
       console.error = original;
       await cleanup?.();

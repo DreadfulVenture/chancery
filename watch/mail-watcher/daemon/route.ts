@@ -45,7 +45,6 @@ import type {
   WaitBatchRequest,
   WaitEntryOutcome,
 } from "../kernel/kernel.ts";
-
 export type RouteDeps = {
   register: (
     req: Record<string, unknown>,

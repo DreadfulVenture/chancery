@@ -1,14 +1,19 @@
 // The projection composer (PRJ-406): the SQLite file the sync writes
 // through the entities, opened on first use and retried each pass when
-// the file cannot be opened — a projection failure costs the sync,
-// never the watches. The three entities (pr-state, review-log, ci-log)
-// share the drizzle handle; the per-repo transaction wraps their
-// applies. The file's schema is the migration chain's (migrations/,
-// generated from schema.ts): the chain runs on every open, so a fresh
-// file is full-shape before its first write and a file born under the
-// hand-rolled DDL is brought forward — the chain's initial migration
-// is IF NOT EXISTS against its tables, and the repair leg adds the
-// columns its flavor may lack.
+// the file cannot be opened — a projection write failure costs the
+// sync, never the watches. The watch registry's table (watch_registry,
+// DV-689 half one) shares this file, so a file that cannot OPEN or
+// LOAD costs more than the sync: the kernel's store opens it first,
+// and its failure starts the kernel degraded — the reason is named
+// once, registration and the list refuse, and the projection's
+// per-pass retry carries on beside it. The three entities (pr-state,
+// review-log, ci-log) plus the registry share the drizzle handle; the
+// per-repo transaction wraps the entities' applies. The file's schema
+// is the migration chain's (migrations/, generated from schema.ts):
+// the chain runs on every open, so a fresh file is full-shape before
+// its first write and a file born under the hand-rolled DDL is brought
+// forward — the chain's initial migration is IF NOT EXISTS against its
+// tables, and the repair leg adds the columns its flavor may lack.
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -30,9 +35,11 @@ const migrationsFolder = fileURLToPath(
  * Opens the projection's SQLite file (created when missing, parent
  * directory included), runs the migration chain and the repair leg,
  * and returns its sync, stale, board and close. Throws to the caller
- * when the file cannot be opened — the watcher treats that as a
- * per-pass failure and retries, and the forgejo_state tool says the
- * projection is unavailable.
+ * when the file cannot be opened — the sync treats that as a per-pass
+ * failure and retries, the forgejo_state tool says the projection is
+ * unavailable, and the watch registry's store (which opens the same
+ * file, DV-689 half one) starts the kernel degraded on its own answer
+ * at boot.
  */
 export function openProjectionDb(path) {
   mkdirSync(dirname(path), { recursive: true });

@@ -544,7 +544,7 @@ test("the pr-reviews kind validates at register and is idempotent per session; a
             { kind: "pr-review", repo: "acme/widgets", ref: "83" },
             { sessionID: "ses-1" },
           ),
-          /kind must be one of run, pr, branch, pr-reviews/,
+          /kind must be one of run, pr, branch, pr-reviews, pr-ci/,
         );
         await assert.rejects(
           register.execute(

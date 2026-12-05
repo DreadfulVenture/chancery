@@ -458,7 +458,7 @@ export const DB_PATH = join(
   "pr-state.db",
 );
 export const serverOptions = (url: string) => ({
-  watcher: { forgejoUrl: url, forgejoToken: TOKEN, dbPath: DB_PATH },
+  watcher: { forgejoUrl: url, forgejoToken: TOKEN },
 });
 
 // The watcher's plugins entry with just the environment legs overridden
@@ -504,6 +504,13 @@ export async function boot(fixture: ReturnType<typeof fakeContext>) {
   const cleanup = await harnessBoot(fixture.ctx, {
     withKernel: (kernel) => {
       (fixture as { kernel?: { wake: () => void } }).kernel = kernel;
+    },
+    withIngest: (ingest) => {
+      (
+        fixture as { ingest?: { push: (repo: string, entry: unknown) => void } }
+      ).ingest = ingest as {
+        push: (repo: string, entry: unknown) => void;
+      };
     },
   });
   return cleanup;

@@ -2,6 +2,9 @@
 // each pass, so a later push presents new runs of the same watch; the
 // close rides first; the queue's deliveries answer ahead of the REST
 // reads (PRJ-542) and even keep the pass alive across a failing read.
+// The pr-ci composite's poll rides beside them: the pr watch's close
+// and head-CI legs plus the pr-reviews watch's review leg, one watch
+// per pull request (DV-689 half two).
 
 import type {
   AdoptedWatch,
@@ -29,6 +32,13 @@ import {
 } from "./webhook.ts";
 import { takeIngest, drainedRuns, ingestEvents, ownSpent } from "./drain.ts";
 import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
+import { reviewsPollOf } from "./reviews.ts";
+import type { PassContext } from "../kernel/kernel.ts";
+
+// The composite kind's name (DV-674/DV-689 half two): one watch per
+// pull request carrying the review wakes and the head's CI verdicts
+// the pr and pr-reviews kinds carry apart.
+export const COMPOSITE_KIND = "pr-ci";
 
 // The poll's host: the composition's reads, the queue, and the debug
 // surface (the polls' head/record/list debug ops included).
@@ -38,7 +48,9 @@ export type HeadPollHost = {
   ingest: ForgejoIngest | null;
 };
 
-const RUNS_PER_HEAD = 20;
+// The runs listing's page: the composite's baseline spends the same
+// page its poll reads (reviews.ts imports the constant).
+export const RUNS_PER_HEAD = 20;
 const BRANCH_PAGES = 10;
 const BRANCH_PAGE_SIZE = 100;
 
@@ -148,7 +160,9 @@ const restRunEvent = (
 // silently instead. A watch stamped before the feature carried no
 // marker: its first pass wakes on the base it already carries, and
 // that wake is its baseline — the watcher cannot know a prior it
-// never saw.
+// never saw. The pr-ci composite carries no base leg (its register
+// passes baseMoves false): a base move under a CI watch's PR is the pr
+// watch's lane, not the composite's.
 const baseEventsOf = (
   cursor: WatchCursor,
   pull: ReturnType<typeof parsePullRecord>,
@@ -176,6 +190,7 @@ const prHead = async (
   closed: IngestEntry[],
   owner: string,
   repo: string,
+  { baseMoves = true }: { baseMoves?: boolean } = {},
 ): Promise<
   | { events: WatchEvent[] | null; sha?: undefined; baseline?: undefined }
   | { events?: undefined; sha: string; baseline?: WatchEvent[] }
@@ -203,7 +218,7 @@ const prHead = async (
   }
   const life = prLifecycle(pull, host.debug);
   if (life) return { events: closeEvents(watch, cursor, drainedCloses, life) };
-  const wake = baseEventsOf(cursor, pull);
+  const wake = baseMoves ? baseEventsOf(cursor, pull) : [];
   if (wake.length > 0 && wake[0].baseline !== true) return { events: wake };
   const baseline = wake.filter((event) => event.baseline === true);
   const sha = pull?.head?.sha;
@@ -329,7 +344,7 @@ const closedOf = (
   cursor: WatchCursor,
   ingest: ForgejoIngest | null,
 ): IngestEntry[] =>
-  watch.kind === "pr"
+  watch.kind === "pr" || watch.kind === COMPOSITE_KIND
     ? takeIngest(
         ingest,
         watch,
@@ -388,4 +403,69 @@ export const pollHead = async (
       ? extra
       : null
     : [...extra, ...read.events];
+};
+
+// The pr-ci composite's poll read (DV-689 half two): the close rides
+// first (the pr watch's lifecycle leg), the head resolves, the head's
+// CI verdicts build (the pr watch's runs leg, queue ahead of REST), and
+// the PR's fresh reviews ride beside them (the pr-reviews leg). Each
+// leg answers on its own: a reviews read that failed costs the
+// composite its review leg this pass — said, and the CI events it did
+// read still wake, never starved behind the other leg's outage.
+//
+// The verdicts per head are per run: one wake per terminal run bound to
+// the head, each carrying the run's number and status, the job states,
+// and the failing job's log tail. A repo with one workflow per head
+// gets exactly one CI verdict wake per head push; a repo with several
+// gets one per run — the runs list cannot bound a head's full run set
+// (the API findings), so a single aggregated verdict per head would
+// need a completeness fact the reads cannot give, and the per-run wake
+// never silently drops a failing workflow.
+export const pollComposite = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  pass: PassContext,
+  owner: string,
+  repo: string,
+): Promise<WatchEvent[] | null> => {
+  const closed = closedOf(watch, cursor, host.ingest);
+  const head = await prHead(host, watch, cursor, closed, owner, repo, {
+    baseMoves: false,
+  });
+  if (head.events !== undefined) return head.events;
+  const { sha } = head;
+  if (typeof sha !== "string" || !sha) {
+    host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+    return null;
+  }
+  const headRuns = takeIngest(
+    host.ingest,
+    watch,
+    cursor,
+    (entry) => entry.family === "run" && entry.headSha === sha,
+  );
+  const read = await headRunEvents(
+    host,
+    watch,
+    cursor,
+    headRuns,
+    owner,
+    repo,
+    sha,
+  );
+  if (read.kind === "failed") throw read.error;
+  const ci = read.events ?? [];
+  let reviews: WatchEvent[] | null = null;
+  try {
+    reviews = await reviewsPollOf(host, watch, cursor, pass, owner, repo);
+  } catch (error) {
+    host.debug("composite.reviews.unread", {
+      id: watch.id,
+      pr: watch.ref,
+      error: String(error),
+    });
+  }
+  const events = [...ci, ...(reviews ?? [])];
+  return events.length > 0 ? events : null;
 };

@@ -305,7 +305,7 @@ test("a missing token disables the github source with its named line; the Forgej
             repo: REPO,
             ref: "12",
           }),
-          /kind must be one of run, pr, branch, pr-reviews/,
+          /kind must be one of run, pr, branch, pr-reviews, pr-ci/,
         );
         const forgejoReply = await register(fixture, "ses-1", {
           kind: "run",
@@ -337,7 +337,7 @@ test("a missing token disables the github source with its named line; the Forgej
           repo: REPO,
           ref: "7",
         }),
-        /kind must be one of run, pr, branch, pr-reviews/,
+        /kind must be one of run, pr, branch, pr-reviews, pr-ci/,
       );
       await settle(40);
       assert.equal(state.calls.length, 0);
