@@ -104,6 +104,11 @@ STATE_DIR = os.path.join(QUEUE_DIR, "cursor-sessions")
 DEBUG_LOG = os.path.join(QUEUE_DIR, "cursor-hook.log")
 
 DAEMON_URL = _setting("daemon_url", "MEMORY_DAEMON_URL")
+# Write auth (DV-268): the deployment's credential, read at the point of
+# use from the process environment and never carried in module state — a
+# constant a hook hands around is how a credential leaks.
+# Optional: the daemon refuses writes without it and keeps reads open, so
+# a deployment that has not wired the secret yet degrades to reads.
 SESSION_OPEN_URL = f"{DAEMON_URL}/session-open"
 SESSION_OPEN_TIMEOUT = float(os.environ.get("MEMORY_SESSION_OPEN_CLIENT_TIMEOUT", "5.0"))
 # A failed session-open is retried on a later prompt, but not on every one:
@@ -360,10 +365,16 @@ def _locked_state(path):
 
 
 def _post(url, body, timeout):
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("MEMORY_DAEMON_TOKEN")
+    if token:
+        # Write auth (DV-268): the deployment's credential on every POST,
+        # read here at the request point from its own source.
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -591,6 +602,13 @@ def tool_input_with_stamps(arguments, tool, cwd, conversation_id):
 
 def enqueue(record):
     try:
+        token = os.environ.get("MEMORY_DAEMON_TOKEN")
+        if token:
+            # Write auth (DV-268): the queue file is the one surface a
+            # same-user process can append to directly, so every line
+            # carries the deployment's credential, read here at the write
+            # point from its own source, for the drain to check.
+            record = {**record, "token": token}
         os.makedirs(QUEUE_DIR, exist_ok=True)
         with open(QUEUE_FILE, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")

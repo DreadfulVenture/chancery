@@ -148,6 +148,16 @@ export type CaptureRecord = {
   [key: string]: unknown;
 };
 
+// The deployment's write credential (DV-268), read at the point of use
+// from the process environment and never carried through the plugin's
+// state: a settings struct gets serialized, logged, and passed around,
+// which is how a credential leaks. The value rides to the
+// daemon as the Authorization header on the POST routes and the token
+// parameter on the MCP connection's URL.
+export function daemonToken(): string {
+  return process.env.MEMORY_DAEMON_TOKEN || "";
+}
+
 // The config getter loadConfig() returns: an indexed lookup with the
 // raw settings object riding along for the optional keys.
 export type ConfigGetter = {
@@ -315,13 +325,17 @@ export const MCP_HEAL_TIMEOUT_MS = 5_000;
 // with this): the client name and the lineage initiator ride on the URL
 // rather than on each tool call — the daemon stamps writes from the
 // first and gates them on the second, and one client cannot claim to be
-// another by editing a payload.
+// another by editing a payload. The write credential rides the same URL
+// (DV-268), read here at the composition point from its own source and
+// percent-encoded, since the deployment's secret may hold & = % # and
+// kin, and the daemon reads the decoded value back off the query string.
 export const mcpUrlOf = (input: {
   daemonUrl: string;
   declaredApp: string;
   declaredInitiator: string;
 }): string =>
-  `${input.daemonUrl}/mcp?app=${input.declaredApp}&initiator=${input.declaredInitiator}`;
+  `${input.daemonUrl}/mcp?app=${input.declaredApp}&initiator=${input.declaredInitiator}` +
+  (daemonToken() ? `&token=${encodeURIComponent(daemonToken())}` : "");
 // MCP tool names this daemon serves, as opencode decorates them: every
 // tool of a server named `memory` carries the `memory_` prefix (the
 // canonical name rides behind it — memory_tool_rule_add is
@@ -423,9 +437,15 @@ export const TOOLS_WITH_SESSION = new Set(
 export function enqueue(queueDir: string, record: CaptureRecord): void {
   try {
     mkdirSync(queueDir, { recursive: true });
+    // The deployment's write credential on every line (DV-268), read here
+    // at the write point from its own source: the queue file is the one
+    // surface a same-user process can append to directly, so the drain
+    // accepts only lines that carry it.
+    const token = daemonToken();
+    const stamped = token ? { ...record, token } : record;
     appendFileSync(
       join(queueDir, "capture.jsonl"),
-      `${JSON.stringify(record)}\n`,
+      `${JSON.stringify(stamped)}\n`,
     );
     debug("capture.queued", {
       kind: record.kind || record.role,
@@ -444,9 +464,17 @@ export function requestWithTimeout(
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // The write credential rides the header on the plain POST routes
+  // (DV-268), read here at the request point from its own source; the
+  // MCP connection carries its own in the URL.
+  const token = daemonToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
   return fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
     signal: controller.signal,
   }).finally(() => clearTimeout(timer));

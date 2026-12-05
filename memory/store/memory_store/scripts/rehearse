@@ -214,6 +214,7 @@ MEMORY_QUEUE_DIR="${RUN_DIR}/memory/queue" \
 MEMORY_MCP_PORT="${MEMORY_MCP_PORT}" \
 MEMORY_HUB_URL="http://127.0.0.1:${MEMORY_HUB_PORT}" \
 MEMORY_HUB_API_KEY="dev-key" \
+MEMORY_DAEMON_TOKEN="dev-token" \
 MEMORY_MACHINE_ID="rehearsal" \
 MEMORY_SYNC_INTERVAL=2 \
 MEMORY_DRAIN_INTERVAL=1 \
@@ -286,6 +287,7 @@ run_client_in() {
       OPENCODE_CONFIG="${OPENCODE_CONFIG}" \
       OPENCODE_DISABLE_PROJECT_CONFIG=1 \
       MEMORY_CLIENT_CONFIG="${MEMORY_CLIENT_CONFIG}" \
+      MEMORY_DAEMON_TOKEN="dev-token" \
       MEMORY_SPAN_LOG=debug \
       "${OPENCODE_BIN}" run "$1" )
 }
@@ -519,6 +521,8 @@ request = urllib.request.Request(
     headers={
         "content-type": "application/json",
         "accept": "application/json, text/event-stream",
+        # The write leg carries the deployment credential (DV-268).
+        "authorization": "Bearer dev-token",
     },
 )
 with urllib.request.urlopen(request, timeout=30) as response:
@@ -646,6 +650,9 @@ def mcp(name, arguments):
         headers={
             "content-type": "application/json",
             "accept": "application/json, text/event-stream",
+            # Writes through this helper carry the credential (DV-268);
+            # reads tolerate the header the same way.
+            "authorization": "Bearer dev-token",
         },
     )
     with urllib.request.urlopen(request, timeout=30) as response:
@@ -1002,7 +1009,7 @@ async def refused(session, name, arguments):
 
 
 async def main():
-    async with streamable_http_client(f"{DAEMON}/mcp?app=opencode") as (read, write):
+    async with streamable_http_client(f"{DAEMON}/mcp?app=opencode&token=dev-token") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             lookup = await call(

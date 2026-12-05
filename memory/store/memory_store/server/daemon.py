@@ -13,6 +13,10 @@ sync client as separate services) with one process:
   - A capture-drain timer: the plugin writes raw turns to a queue file;
     the daemon classifies them (speech|exhibit|fork_summary), upserts,
     and enqueues capture records.
+  - Write authentication (DV-268): the state-changing surfaces — the
+    write tools on /mcp, /session-open, and the capture queue's lines —
+    require the deployment's bearer token, carried in the environment as
+    MEMORY_DAEMON_TOKEN; reads stay open.
   - A sync timer: one push+pull cycle per interval against the hub.
   - Floor render on sync when a floor-changing record applied.
 
@@ -25,6 +29,7 @@ MCP-request and timer threads.
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import os
 import re
@@ -71,6 +76,12 @@ from memory_store.mcp_commands import ALL_COMMANDS
 from memory_store.mcp_commands.command import ToolContext, ToolError
 
 MCP_PORT = int(os.environ.get("MEMORY_MCP_PORT", "17173"))
+# Write auth (DV-268): the deployment's bearer token. The deployment owns
+# the secret's materialization (agenix env, like MEMORY_HUB_API_KEY); the
+# daemon only reads it. Empty means no credential is configured, and every
+# write stays refused — fail-secure, not open — until the deployment sets
+# one.
+MEMORY_DAEMON_TOKEN = os.environ.get("MEMORY_DAEMON_TOKEN", "")
 DATA_DIR = os.environ.get("MEMORY_DATA_DIR", os.path.expanduser("~/.local/services/memory/data"))
 QUEUE_DIR = os.environ.get("MEMORY_QUEUE_DIR", os.path.expanduser("~/.local/services/memory/queue"))
 HUB_URL = os.environ.get("MEMORY_HUB_URL", "")
@@ -479,8 +490,11 @@ TOOLS_WITH_APP = frozenset(
 # counters — the counters the rule engine's confidence read uses, and
 # they ship over the sync, so a grading storm can suppress a rule beyond
 # this host. The operator's 2026-12-04 ruling ("grading should be allowed
-# regardless") accepts that channel: grading is how a session reports
-# whether a rule applied, and the gate stays open.
+# regardless") accepts that channel for the LINEAGE gate: grading is how
+# a session reports whether a rule applied, and the gate stays open. The
+# token gate answers a different question — deployment membership — and
+# it does cover rule_feedback (AUTH_WRITE_TOOLS below), so the two gates
+# layer, they do not contradict.
 # entity_observe stays out on purpose: it is the
 # entity directory's observation write (PRD 20261023), and an observation
 # is dated, stamped with the session that wrote it, and never folds into
@@ -519,6 +533,44 @@ WRITE_TOOLS = frozenset(
 # demotes the conversation for good.
 ENTITY_WRITE_TOOLS = frozenset({"entity_save", "entity_merge", "entity_observe", "entity_forget"})
 
+# The token-authenticated write surface (DV-268): every tool that changes
+# stored state, on /mcp. Same membership test as the lineage gate's write
+# set plus the observation write, because both decide "this call mutates
+# the store" — the credential decides deployment membership, the lineage
+# gate decides who the deployment vouches for, and a tokenless caller is
+# no one the deployment vouches for even through the observation grant.
+# rule_feedback rides here on purpose, layered across the two gates: the
+# lineage gate stays open to it (a grade needs no conversation, and
+# grading is how a session reports whether a rule applied), but the grade
+# writes a counter and ships over the sync, so a tokenless caller forging
+# grades would reshape rule confidence on every peer. Deployment
+# membership is the credential's question, and it answers no.
+# tool-recall is a read and stays open; tool-moment and compliance stay
+# open too, on purpose: their writes are fail-open telemetry (tool-fire
+# and ladder journals), not stored memory, rules, or lineage, and the
+# ticket scopes this slice's provenance routes to /session-open and the
+# capture queue's drain inputs.
+AUTH_WRITE_TOOLS = frozenset(set(WRITE_TOOLS) | set(ENTITY_WRITE_TOOLS) | {"rule_feedback"})
+
+UNCONFIGURED_TOKEN_MESSAGE = (
+    "refused: the daemon has no MEMORY_DAEMON_TOKEN configured, so write "
+    "access is off until the deployment sets its credential (DV-268). "
+    "Reads stay open."
+)
+
+UNAUTHENTICATED_WRITE_MESSAGE = (
+    "refused: write access needs the deployment's credential (DV-268) — the "
+    "Authorization: Bearer header, or the token query parameter the "
+    "deployment writes into the MCP URL. Reads stay open."
+)
+
+UNAUTHENTICATED_SESSION_OPEN_MESSAGE = (
+    "refused: session registration needs the deployment's credential "
+    "(DV-268) — the Authorization: Bearer header, or the token query "
+    "parameter. The session-start block itself is a read, but the lineage "
+    "registration it carries is a write."
+)
+
 # memory_remember labels an unanchored caller may use: checkable claims
 # about the world. The steering labels (rule, preference, convention,
 # correction, stated) are how a poisoned write becomes standing conduct,
@@ -555,6 +607,7 @@ def drain_captures(
     queue_dir: str = QUEUE_DIR,
     machine_id: str = "local",
     consolidator=None,
+    write_token: str | None = None,
 ) -> dict:
     """Classify queued raw turns, upsert speech, enqueue capture records.
     The queue file is the plugin's append-only JSONL; rename-then-process
@@ -563,7 +616,14 @@ def drain_captures(
     a retried line re-upserts under a fresh id, so the worst case is a
     duplicate capture row — and its duplicate session_history mirror — the
     old behavior unlinked the processing file on any exception and silently
-    dropped the undrained tail."""
+    dropped the undrained tail.
+
+    Write auth (DV-268): every line carries the deployment's token, and a
+    line that does not is refused named — the queue file is the one
+    surface a same-user process can append to directly, so an uncredentialed
+    line lands as nothing rather than as speech. The expected token rides
+    the environment the same way the daemon's other settings do."""
+    expected_token = MEMORY_DAEMON_TOKEN if write_token is None else write_token
     pattern = os.path.join(queue_dir, "capture.jsonl")
     if not os.path.exists(pattern):
         return {"drained": 0}
@@ -582,6 +642,20 @@ def drain_captures(
             try:
                 turn = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            line_token = str(turn.get("token") or "")
+            if not expected_token:
+                print(
+                    "capture dropped: daemon has no MEMORY_DAEMON_TOKEN configured, "
+                    "so queued lines are refused (DV-268)",
+                    flush=True,
+                )
+                continue
+            if not hmac.compare_digest(line_token.encode("utf-8"), expected_token.encode("utf-8")):
+                print(
+                    "capture dropped: line carries no deployment credential (DV-268)",
+                    flush=True,
+                )
                 continue
             content = (turn.get("text") or "").strip()
             if turn.get("kind") == "compaction":
@@ -824,10 +898,15 @@ class DaemonState:
         floor_rule_path: str | None = None,
         cursor_hooks_path: str | None = None,
         cursor_hook_command: str = "",
+        write_token: str | None = None,
     ):
         self.store = store
         self.sync = sync
         self.machine_id = machine_id
+        # Write auth (DV-268): the expected credential. None reads the
+        # environment's value; empty means unconfigured, and every
+        # state-changing call refuses named.
+        self.write_token = MEMORY_DAEMON_TOKEN if write_token is None else write_token
         # Per-instance so a caller holding a store somewhere else renders
         # beside it. The module default is a deployed machine's real data
         # directory, and a test store rendering into that overwrites the
@@ -866,6 +945,27 @@ class DaemonState:
 
     def _emit(self, kind: str, payload: dict, record_id: str | None = None) -> bool:
         return emit_record(self.sync, kind, payload, record_id)
+
+    @staticmethod
+    def request_credential(request) -> str:
+        """The credential a request carries: the Authorization Bearer
+        header, else the token query parameter on the URL — Cursor's MCP
+        entry is a plain URL and cannot add a header, so the deployment
+        writes the token into that URL (DV-268)."""
+        header = (request.headers.get("authorization") or "").strip()
+        if header.lower().startswith("bearer "):
+            return header[len("bearer ") :].strip()
+        return (request.query_params.get("token") or "").strip()
+
+    def authorized(self, request) -> bool:
+        """Whether this request carries the deployment's write credential.
+        No configured token is never authorized (fail-secure), and a
+        request with no request object — a caller the transport cannot
+        interrogate — is unauthorized by the same rule."""
+        if not self.write_token or request is None:
+            return False
+        provided = self.request_credential(request)
+        return hmac.compare_digest(provided.encode("utf-8"), self.write_token.encode("utf-8"))
 
     def _on_write(self) -> None:
         self._render_floor()
@@ -1375,7 +1475,13 @@ class DaemonState:
         return cls
 
     def call_tool(
-        self, name: str, arguments: dict, *, app: str, connection_initiator: str = ""
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        app: str,
+        connection_initiator: str = "",
+        authorized: bool = False,
     ) -> dict:
         # The registry is canonical (ADR 20261110-commands-grouped-by-domain),
         # but clients call under the names their catalog publishes: opencode
@@ -1387,6 +1493,16 @@ class DaemonState:
         # keeps resolving exactly as it did.
         name = toolmatch.canonical_mcp_name(app, name, known=self.mcp_tool_names)
         arguments = dict(arguments or {})
+        # Write auth (DV-268) before the lineage gate: the credential decides
+        # deployment membership, the gate decides who the deployment vouches
+        # for. Fail-secure default — a caller the transport did not check is
+        # refused, not trusted.
+        if name in AUTH_WRITE_TOOLS and not authorized:
+            raise ToolError(
+                UNCONFIGURED_TOKEN_MESSAGE
+                if not self.write_token
+                else UNAUTHENTICATED_WRITE_MESSAGE
+            )
         # The gate runs before anything else touches the arguments and
         # before any state changes: it reads the conversation off the
         # arguments and the initiator off the connection, then the
@@ -1510,6 +1626,9 @@ def build_app(state: DaemonState) -> Starlette:
 
     async def on_call_tool(context, params):
         app, connection_initiator = calling_client(context)
+        # Write auth (DV-268): the credential rides the same request the
+        # client name and the initiator do.
+        authorized = state.authorized(getattr(context, "request", None))
 
         def call():
             return state.call_tool(
@@ -1517,6 +1636,7 @@ def build_app(state: DaemonState) -> Starlette:
                 dict(params.arguments or {}),
                 app=app,
                 connection_initiator=connection_initiator,
+                authorized=authorized,
             )
 
         result = await anyio.to_thread.run_sync(call)
@@ -1573,6 +1693,25 @@ def build_app(state: DaemonState) -> Starlette:
         return Response(json.dumps(result, default=str), media_type="application/json")
 
     async def handle_session_open(request: Request):
+        # Write auth (DV-268): the route registers the session and its
+        # initiator — the artifact the lineage gate binds to — so it gates
+        # whole-route, before the body is even read. A tokenless caller
+        # refuses named; reads elsewhere stay open.
+        if not state.authorized(request):
+            return Response(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "error": (
+                            UNCONFIGURED_TOKEN_MESSAGE
+                            if not state.write_token
+                            else UNAUTHENTICATED_SESSION_OPEN_MESSAGE
+                        ),
+                    }
+                ),
+                status_code=403,
+                media_type="application/json",
+            )
         try:
             body = await request.json()
         except Exception:

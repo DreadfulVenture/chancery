@@ -81,7 +81,9 @@ let
   # are the daemon's to register, because their matchers follow the store.
   # The client name and the lineage initiator ride on the URL because Cursor
   # cannot put them in a tool call (PRD 20261114-lineage-gated-writes); a
-  # daemon on another port takes its own --server-url. The registrar suffix
+  # daemon on another port takes its own --server-url. The deployment appends
+  # the write credential the same way (a &token= parameter, DV-268) — Cursor's
+  # MCP entry is a plain URL and cannot carry a header. The registrar suffix
   # is owned so an entry left by the retired plugin registrar is pruned.
   cursorRegister = pkgs.writeText "memory-store-cursor-register" ''
     #!${pkgs.runtimeShell}

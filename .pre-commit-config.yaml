@@ -121,6 +121,12 @@ repos:
         name: shellcheck
         language: system
         entry: shellcheck
+        # Follow sourced files (shellcheck -x): the dev-loop and rehearsal
+        # scripts source a sibling dev-env.sh through a variable, and a
+        # changed-files-only input set can never carry it, so every commit
+        # touching those scripts alone failed on SC1091. Following the
+        # source from the working tree is the fix; not-silencing is the rule.
+        args: [-x]
         types: [shell]
         exclude: \.envrc
 

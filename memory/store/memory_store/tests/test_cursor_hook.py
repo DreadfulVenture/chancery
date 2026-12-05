@@ -46,6 +46,7 @@ class FakeDaemon:
 
     def __init__(self, status=200):
         self.requests = []  # (path, body), every route
+        self.headers_log = []  # (path, Authorization header), every route
         self.compliance_response = {"status": "ok", "reminder": "", "section": ""}
         self.session_open_response = {"doc": None}
         self.moment_response = {"held": False, "error": None, "deliveries": []}
@@ -60,6 +61,7 @@ class FakeDaemon:
                 length = int(self.headers.get("Content-Length", 0))
                 request = json.loads(self.rfile.read(length) or b"{}")
                 daemon.requests.append((self.path, request))
+                daemon.headers_log.append((self.path, self.headers.get("Authorization", "")))
                 body = json.dumps(daemon.reply(self.path)).encode()
                 self.send_response(daemon.status)
                 self.send_header("Content-Type", "application/json")
@@ -206,6 +208,64 @@ class CaptureTests(_HookCase):
         with mock.patch("sys.stdin", io.StringIO("not json")), mock.patch("sys.stdout", out):
             self.hook.main()
         self.assertEqual(json.loads(out.getvalue()), {"continue": True})
+
+
+class WriteAuthTests(_HookCase):
+    """Write auth (DV-268), client side: the hook carries the deployment's
+    credential in its POST header and stamps every capture line with it.
+    Enforcement lives on the daemon; the hook's job is only to carry."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.daemon = FakeDaemon()
+        self._env = mock.patch.dict(
+            os.environ,
+            {
+                "MEMORY_QUEUE_DIR": str(self.tmp / "queue"),
+                "MEMORY_DAEMON_URL": self.daemon.url,
+                "MEMORY_DAEMON_TOKEN": "hook-write-token",
+            },
+        )
+        self._env.start()
+        self.hook = load_hook()
+
+    def _prompt(self):
+        self.run_hook(
+            {
+                "hook_event_name": "beforeSubmitPrompt",
+                "prompt": "why does the drain re-run the same batch?",
+                "workspace_roots": ["/tmp/some-repo"],
+                "conversation_id": "conv-auth",
+            }
+        )
+
+    def _post_headers(self, route):
+        return [h for path, h in self.daemon.headers_log if path.endswith(route)]
+
+    def test_the_post_carries_the_bearer_header(self):
+        self._prompt()
+        self.assertEqual(self._post_headers("/session-open"), ["Bearer hook-write-token"])
+
+    def test_capture_lines_carry_the_token(self):
+        self._prompt()
+        (record,) = self.queued()
+        self.assertEqual(record["token"], "hook-write-token")
+
+    def test_an_empty_token_sends_no_header_and_stamps_no_line(self):
+        self._env.stop()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MEMORY_QUEUE_DIR": str(self.tmp / "queue"),
+                "MEMORY_DAEMON_URL": self.daemon.url,
+                "MEMORY_DAEMON_TOKEN": "",
+            },
+        ):
+            self.hook = load_hook()
+            self._prompt()
+        (record,) = self.queued()
+        self.assertNotIn("token", record)
+        self.assertEqual(self._post_headers("/session-open"), [""])
 
 
 class CompactionTests(_HookCase):

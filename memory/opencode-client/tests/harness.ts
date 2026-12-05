@@ -227,12 +227,19 @@ function restoreMemoryEnv(taken: Record<string, string>): void {
 // precedence, kept apart from whatever the host's shell exports.
 export async function withDaemon(reply, run, config = {}, env = {}) {
   const bodies: unknown[] = [];
+  const headers: unknown[] = [];
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
       const body = JSON.parse(raw || "{}");
       bodies.push({ path: req.url, body });
+      // The request headers, so a test can assert what the client carried
+      // (the write credential's Authorization header, DV-268).
+      headers.push({
+        path: req.url,
+        authorization: req.headers.authorization || "",
+      });
       const answer = reply(body, req.url);
       // A connection-level failure (fetch rejects, no HTTP status), the
       // way a daemon crash mid-request behaves for the client.
@@ -260,7 +267,7 @@ export async function withDaemon(reply, run, config = {}, env = {}) {
     const harness = fakeContext();
     const cleanup = await plugin.setup(harness.ctx);
     try {
-      await run({ ...harness, bodies });
+      await run({ ...harness, bodies, headers });
     } finally {
       await cleanup?.();
     }

@@ -30,6 +30,10 @@ MCP_HEADERS = {
     "content-type": "application/json",
     "accept": "application/json, text/event-stream",
 }
+# The write requests' headers: the deployment credential (DV-268), armed
+# suite-wide by conftest. Reads post without it, which is also the
+# assertion that reads stay open tokenless.
+AUTH_HEADERS = {**MCP_HEADERS, "authorization": f"Bearer {daemon.MEMORY_DAEMON_TOKEN}"}
 
 
 def tool_call(name: str, arguments: dict, request_id: int = 1) -> dict:
@@ -83,6 +87,7 @@ class StatelessTransportTests(unittest.TestCase):
         ):
             response = self.client.post(
                 "/session-open",
+                headers=AUTH_HEADERS,
                 json={"prompt": "how does the deploy gate work?", "workspace": "example"},
             )
         self.assertEqual(response.status_code, 200)
@@ -93,6 +98,7 @@ class StatelessTransportTests(unittest.TestCase):
     def test_session_open_answers_a_repo_without_a_doc_in_silence(self):
         response = self.client.post(
             "/session-open",
+            headers=AUTH_HEADERS,
             json={"prompt": "anything", "workspace": "nowhere"},
         )
         self.assertEqual(response.status_code, 200)
@@ -104,6 +110,7 @@ class StatelessTransportTests(unittest.TestCase):
         try:
             response = self.client.post(
                 "/session-open",
+                headers=AUTH_HEADERS,
                 json={"prompt": "anything", "workspace": "example"},
             )
         finally:
@@ -114,7 +121,7 @@ class StatelessTransportTests(unittest.TestCase):
     def test_tool_call_lands_without_a_handshake(self):
         response = self.client.post(
             "/mcp?app=test",
-            headers=MCP_HEADERS,
+            headers=AUTH_HEADERS,
             json=tool_call("memory_remember", {"content": "cold call", "source": "fact"}),
         )
         self.assertEqual(response.status_code, 200)
@@ -127,7 +134,7 @@ class StatelessTransportTests(unittest.TestCase):
     def test_the_connection_names_the_client(self):
         response = self.client.post(
             "/mcp?app=cursor",
-            headers=MCP_HEADERS,
+            headers=AUTH_HEADERS,
             json=tool_call("memory_remember", {"content": "stamped write", "source": "fact"}),
         )
         written = tool_payload(response)
@@ -141,7 +148,7 @@ class StatelessTransportTests(unittest.TestCase):
         # the arguments is overruled rather than believed.
         response = self.client.post(
             "/mcp?app=cursor",
-            headers=MCP_HEADERS,
+            headers=AUTH_HEADERS,
             json=tool_call(
                 "memory_remember",
                 {"content": "impersonation attempt", "source": "fact", "app": "opencode"},
@@ -187,7 +194,7 @@ class StatelessTransportTests(unittest.TestCase):
         for index in range(2):
             response = self.client.post(
                 "/mcp?app=test",
-                headers=MCP_HEADERS,
+                headers=AUTH_HEADERS,
                 json=tool_call(
                     "memory_remember",
                     {"content": f"independent {index}", "source": "fact"},
@@ -310,6 +317,7 @@ class ToolMomentRouteTests(unittest.TestCase):
                 "conversation_id": "c9",
             },
             app="opencode",
+            authorized=True,
         )
         self.assertEqual(ok["status"], "ok")
         self.assertEqual(ok["key"], ["docker", "compose", "down"])
@@ -326,6 +334,7 @@ class ToolMomentRouteTests(unittest.TestCase):
                 "tool_rule_add",
                 {"kind": "command", "key": "git push", "note": "x", "scope": "bogus"},
                 app="opencode",
+                authorized=True,
             )
 
 

@@ -14,10 +14,15 @@ from pathlib import Path
 from unittest import mock
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
+from memory_store.server import daemon  # noqa: E402
 from memory_store.store import UNRECORDED_CONVERSATION, Store
 from memory_store.sync import SyncClient
 
 from memory_store.server.hub_server import HubHTTPHandler, initialize_hub  # noqa: E402
+
+# The capture fixture's credential (DV-268): the drain reads the queue as a
+# credentialed client's file, so the contract under test is capture, not auth.
+_AUTH_TOKEN = daemon.MEMORY_DAEMON_TOKEN
 
 _ENTITY_SESSION = {"machine": "host-a", "tool": "cursor", "conversation_id": "c1"}
 
@@ -270,6 +275,7 @@ class RoundTripTests(_ContractCase):
                     "cwd": str(self.tmp),
                     "conversation_id": "ses_rt",
                     "ts": 100,
+                    "token": _AUTH_TOKEN,
                 }
             )
             + "\n",
@@ -299,6 +305,7 @@ class RoundTripTests(_ContractCase):
                     "cwd": str(self.tmp),
                     "conversation_id": "ses_registry",
                     "ts": 100,
+                    "token": _AUTH_TOKEN,
                 }
             )
             + "\n",
@@ -334,6 +341,7 @@ class RoundTripTests(_ContractCase):
                     "cwd": str(self.tmp),
                     "app": "test",
                     "ts": 100,
+                    "token": _AUTH_TOKEN,
                 }
             )
             + "\n",
@@ -373,6 +381,7 @@ class RoundTripTests(_ContractCase):
                     "cwd": str(self.tmp),
                     "conversation_id": "ses_large",
                     "ts": 100,
+                    "token": _AUTH_TOKEN,
                 }
             )
             + "\n",

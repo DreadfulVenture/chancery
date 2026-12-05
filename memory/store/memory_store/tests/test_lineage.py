@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/../..")
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
 from memory_store.consolidation.consolidation import next_consolidation_group  # noqa: E402
+from memory_store.server import daemon  # noqa: E402
 from memory_store.server.daemon import DaemonState, drain_captures  # noqa: E402
 from memory_store.kb import delta_scan  # noqa: E402
 from memory_store.store import Store  # noqa: E402
@@ -56,7 +57,11 @@ class LineageFixture:
 
     def call(self, name, arguments, *, connection_initiator="", app="test"):
         return self.state.call_tool(
-            name, arguments, app=app, connection_initiator=connection_initiator
+            name,
+            arguments,
+            app=app,
+            connection_initiator=connection_initiator,
+            authorized=True,
         )
 
 
@@ -650,8 +655,10 @@ class CaptureAndLearningTests(unittest.TestCase):
         self.store.close()
 
     def _queue(self, record):
+        # Every line stamps the deployment credential (DV-268); the drain
+        # reads the fixture as a credentialed client's queue.
         with open(os.path.join(self.queue_dir, "capture.jsonl"), "a") as handle:
-            handle.write(json.dumps(record) + "\n")
+            handle.write(json.dumps({**record, "token": daemon.MEMORY_DAEMON_TOKEN}) + "\n")
 
     def _capture_turn(
         self, conversation_id, role="user", text="the human said this", initiator=None

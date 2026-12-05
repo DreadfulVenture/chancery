@@ -101,6 +101,7 @@ MEMORY_QUEUE_DIR="${RUN_DIR}/memory/queue" \
 MEMORY_MCP_PORT="${MEMORY_MCP_PORT}" \
 MEMORY_HUB_URL="http://127.0.0.1:${MEMORY_HUB_PORT}" \
 MEMORY_HUB_API_KEY="dev-key" \
+MEMORY_DAEMON_TOKEN="dev-token" \
 MEMORY_MACHINE_ID="dev" \
 MEMORY_SYNC_INTERVAL=2 \
 MEMORY_DRAIN_INTERVAL=1 \
@@ -114,7 +115,7 @@ CLIENT_PID=$!
 
 echo "==> Seeding a capture turn" >&2
 mkdir -p "${RUN_DIR}/memory/queue"
-printf '%s\n' '{"ts": 1, "kind": "speech", "role": "user", "app": "opencode", "text": "Dev-loop probe: capture, consolidate, fan out, pull.", "conversation_id": "devses01", "cwd": "'"${RUN_DIR}"'"}' \
+printf '%s\n' '{"ts": 1, "kind": "speech", "role": "user", "app": "opencode", "text": "Dev-loop probe: capture, consolidate, fan out, pull.", "conversation_id": "devses01", "cwd": "'"${RUN_DIR}"'", "token": "dev-token"}' \
   > "${RUN_DIR}/memory/queue/capture.jsonl"
 
 echo "==> Waiting for the loop to converge (capture -> daemon consolidation -> episodic)" >&2

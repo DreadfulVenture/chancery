@@ -29,6 +29,19 @@ from memory_store.sync import SyncClient  # noqa: E402
 from memory_store.mcp_commands.command import ToolError  # noqa: E402
 from memory_store.server.daemon import LINEAGE_REDACT_READS, WRITE_TOOLS  # noqa: E402
 
+# The write credential the drain expects (DV-268): the suite arms it via
+# conftest, and a deployment-style env value wins over the suite's own.
+AUTH_TOKEN = daemon.MEMORY_DAEMON_TOKEN
+
+
+def queue_captures(capture_path: str, records, mode: str = "w") -> None:
+    """The queue file as the clients write it: every line stamped with the
+    deployment credential, so the drain reads the fixture as a credentialed
+    client's queue and the test exercises classification, not the refusal."""
+    with open(capture_path, mode, encoding="utf-8") as queue:
+        for record in records:
+            queue.write(json.dumps({**record, "token": AUTH_TOKEN}) + "\n")
+
 
 class SandboxGuardTests(unittest.TestCase):
     """tests/sandbox.py precedes the daemon import in this file; its whole
@@ -59,17 +72,31 @@ def _client_shimmed(state):
     20261114-lineage-gated-writes). Writes below flow the way a human
     session's writes actually arrive; the gate's refusals are tested
     explicitly against registered conversations in their own tests."""
+    # The client layer's own default: a credentialed caller, the way every
+    # test that routes through the shim means it. A caller that passes the
+    # transport's computed value forwards it through.
+    _CREDENTIALED = object()
     inner_call = state.call_tool
 
-    def call_tool(name, arguments=None, *, app, connection_initiator="human"):
+    def call_tool(
+        name, arguments=None, *, app, connection_initiator="human", authorized=_CREDENTIALED
+    ):
         arguments = dict(arguments or {})
         if name in WRITE_TOOLS or name in LINEAGE_REDACT_READS or name == "knowledge_read":
             arguments.setdefault("conversation_id", "conv-test")
-        return inner_call(name, arguments, app=app, connection_initiator=connection_initiator)
+        return inner_call(
+            name,
+            arguments,
+            app=app,
+            connection_initiator=connection_initiator,
+            authorized=True if authorized is _CREDENTIALED else authorized,
+        )
 
     state.call_tool = call_tool
     # The unshimmed entry, for tests that exercise the bare-write path
-    # (no client layer at all).
+    # (no client layer at all). Still credentialed: these tests pin the
+    # lineage gate's behavior for callers the transport checked (DV-268);
+    # the credential's own refusals are test_write_auth.py's to assert.
     state.call_tool_unshimmed = inner_call
     return state
 
@@ -205,6 +232,7 @@ class DaemonStateTest(unittest.TestCase):
                 "memory_remember",
                 {"content": "host-a runs the documentation service", "source": "fact"},
                 app="test",
+                authorized=True,
             )
         self.assertEqual(result["status"], "ok")
         path = Path(self.queue_dir) / "outbound.jsonl"
@@ -463,9 +491,7 @@ class DaemonStateTest(unittest.TestCase):
             },
             {"kind": "compaction", "conversation_id": "ses_abc12345"},
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for turn in turns:
-                queue.write(json.dumps(turn) + "\n")
+        queue_captures(capture_path, turns)
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             result = drain_captures(self.store, self.sync, self.queue_dir)
         self.assertEqual(result["drained"], 2)
@@ -503,9 +529,7 @@ class DaemonStateTest(unittest.TestCase):
             },
             {"kind": "compaction", "conversation_id": "ses_reg1"},
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for line in lines:
-                queue.write(json.dumps(line) + "\n")
+        queue_captures(capture_path, lines)
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             result = drain_captures(self.store, self.sync, self.queue_dir)
         # The turn and the registration drain; the compaction marker counts
@@ -569,9 +593,7 @@ class DaemonStateTest(unittest.TestCase):
                 "ts": 100,
             },
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for line in lines:
-                queue.write(json.dumps(line) + "\n")
+        queue_captures(capture_path, lines)
         spy = ForceSpy()
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             drain_captures(self.store, self.sync, self.queue_dir, consolidator=spy)
@@ -593,8 +615,7 @@ class DaemonStateTest(unittest.TestCase):
                 "WHERE id = 'c_done'"
             )
         capture_path = os.path.join(self.queue_dir, "capture.jsonl")
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            queue.write(json.dumps({"kind": "compaction", "conversation_id": "ses_full"}) + "\n")
+        queue_captures(capture_path, [{"kind": "compaction", "conversation_id": "ses_full"}])
         spy = ForceSpy()
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             drain_captures(self.store, self.sync, self.queue_dir, consolidator=spy)
@@ -617,9 +638,7 @@ class DaemonStateTest(unittest.TestCase):
                 "ts": 100,
             },
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for line in lines:
-                queue.write(json.dumps(line) + "\n")
+        queue_captures(capture_path, lines)
         spy = ForceSpy()
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             drain_captures(self.store, self.sync, self.queue_dir, consolidator=spy)
@@ -638,8 +657,7 @@ class DaemonStateTest(unittest.TestCase):
             "conversation_id": "ses_noroots1",
             "ts": 100,
         }
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            queue.write(json.dumps(turn) + "\n")
+        queue_captures(capture_path, [turn])
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             self.assertEqual(drain_captures(self.store, self.sync, self.queue_dir)["drained"], 1)
         row = self.store.conn.execute(
@@ -670,9 +688,7 @@ class DaemonStateTest(unittest.TestCase):
                 "ts": 101,
             },
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for turn in turns:
-                queue.write(json.dumps(turn) + "\n")
+        queue_captures(capture_path, turns)
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             result = drain_captures(self.store, self.sync, self.queue_dir)
         self.assertEqual(result["drained"], 1)
@@ -700,9 +716,7 @@ class DaemonStateTest(unittest.TestCase):
             },
             {"kind": "compaction", "conversation_id": "ses_abc12345"},
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for turn in turns:
-                queue.write(json.dumps(turn) + "\n")
+        queue_captures(capture_path, turns)
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             result = drain_captures(self.store, self.sync, self.queue_dir, "test", consolidator)
         self.assertEqual(result["drained"], 1)
@@ -712,20 +726,19 @@ class DaemonStateTest(unittest.TestCase):
 
     def test_drain_does_not_require_consolidator_activity(self):
         capture_path = os.path.join(self.queue_dir, "capture.jsonl")
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            queue.write(
-                json.dumps(
-                    {
-                        "role": "user",
-                        "app": "test",
-                        "text": "ordinary captured turn",
-                        "cwd": self.fixture.tmp,
-                        "conversation_id": "ses_abc12345",
-                        "ts": 100,
-                    }
-                )
-                + "\n"
-            )
+        queue_captures(
+            capture_path,
+            [
+                {
+                    "role": "user",
+                    "app": "test",
+                    "text": "ordinary captured turn",
+                    "cwd": self.fixture.tmp,
+                    "conversation_id": "ses_abc12345",
+                    "ts": 100,
+                }
+            ],
+        )
         # Per-session eligibility means normal turns do not notify the
         # consolidator. This object deliberately has no activity method.
         result = drain_captures(self.store, self.sync, self.queue_dir, consolidator=object())
@@ -748,9 +761,7 @@ class DaemonStateTest(unittest.TestCase):
             }
             for i in range(3)
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for turn in turns:
-                queue.write(json.dumps(turn) + "\n")
+        queue_captures(capture_path, turns)
         real_upsert = self.store.upsert_capture
         calls = {"n": 0}
 
@@ -791,9 +802,7 @@ class DaemonStateTest(unittest.TestCase):
                 "ts": 100,
             },
         ]
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            for line in lines:
-                queue.write(json.dumps(line) + "\n")
+        queue_captures(capture_path, lines)
 
         class Boom:
             def force(self, session_id):
@@ -815,8 +824,7 @@ class DaemonStateTest(unittest.TestCase):
         # no-op) and then vanished without a trace; the misbehaving
         # client stays visible now (review 267, count 5).
         capture_path = os.path.join(self.queue_dir, "capture.jsonl")
-        with open(capture_path, "w", encoding="utf-8") as queue:
-            queue.write(json.dumps({"kind": "compaction"}) + "\n")
+        queue_captures(capture_path, [{"kind": "compaction"}])
         out = io.StringIO()
         spy = ForceSpy()
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
@@ -1253,6 +1261,7 @@ class CatalogNameTests(unittest.TestCase):
             "memory_memory_remember",
             {"content": "the fleet runs Debian 13", "source": "fact"},
             app="opencode",
+            authorized=True,
         )
         self.assertEqual(result["status"], "ok")
 
