@@ -4,8 +4,6 @@ import { join } from "node:path";
 import plugin from "../index.ts";
 import { composeWatcher } from "../daemon/composition.ts";
 import { startRoute } from "../daemon/route.ts";
-import { readStamps } from "../kernel/kernel.ts";
-import { debugOf } from "../forgejo/config.ts";
 
 // The test harness (PRJ-540): the split's whole shape, with fakes only
 // at the boundaries. The suites drive the watcher through the real
@@ -66,7 +64,6 @@ export const boot = async (
   // pre-split step order; the closure is filled in after the plugin's
   // tools register.
   let pluginCleanup: (() => unknown) | undefined;
-  const debug = debugOf();
   const composition = await composeWatcher({
     ctx,
     disposeTools: () => pluginCleanup?.(),
@@ -76,7 +73,10 @@ export const boot = async (
     register: (req, caller) => composition.kernel.register(req, caller),
     forget: (id, caller) => composition.kernel.forget(id, caller),
     waitReviews: (req, caller) => composition.kernel.waitReviews(req, caller),
-    stampsOf: (sessionID) => readStamps(ctx, debug, sessionID),
+    // The deployed route wiring (daemon/daemon.ts): the merged view —
+    // the registry's rows laid over the session's stamps — not the
+    // pre-split bare stamp read the harness carried before DV-689.
+    stampsOf: (sessionID) => composition.kernel.list(sessionID),
     stateOf: async (repo) => {
       try {
         const db = composition.projectionSync.projectionDb();

@@ -163,18 +163,38 @@ export const loadStoreRows = (state: KernelState, dbPath: string): void => {
 // their verdicts. The walk retries with backoff — a host that is not
 // answering at this daemon's boot (a deploy wave restarting both, the
 // daemon first) must not leave the registry silently empty for the
-// process's lifetime (the 2026-12-04 incident's shape) — and the paging
-// cap keeps a pathological session list from spinning the loop. A walk
-// that stops at the cap with pages unread says so: the sessions beyond
-// it were never read. The adoption backfills the durable store: a row
-// the stamps hold but the store lost is re-armed across restarts.
+// process's lifetime (the 2026-12-04 incident's shape) — and the walk
+// reads the host's session list until it is exhausted, not a fixed
+// first slice of it: this host holds far more sessions than ten pages
+// held, and a watch-bearing session beyond the bound would sit
+// unadopted for the process's lifetime (the per-attempt page bound
+// below is a safety net that pauses and resumes, never a silent stop).
+// The adoption backfills the durable store: a row the stamps hold but
+// the store lost is re-armed across restarts.
 const ADOPTION_RETRY_MS_START = 2_000;
 const ADOPTION_RETRY_MS_CAP = 30_000;
-const ADOPTION_PAGE_CAP = 10;
+// The per-attempt page bound: a safety net against a pathological
+// session list spinning the walk forever, never a stop — an attempt
+// that hits it says so and resumes from the last cursor until the
+// host's list is exhausted.
+const ADOPTION_PAGE_BOUND = 50;
 
-const adoptPage = async (state: KernelState): Promise<boolean> => {
-  let cursor: unknown;
-  for (let page = 0; page < ADOPTION_PAGE_CAP; page += 1) {
+// The list answer's next cursor: the enveloped shape's cursor.next,
+// absent (exhausted) for a bare array or an answer without one.
+const nextCursorOf = (listed: unknown): unknown => {
+  if (Array.isArray(listed)) return undefined;
+  return (listed as { cursor?: { next?: unknown } })?.cursor?.next;
+};
+
+// One walk attempt: pages from `start` until the host's list is
+// exhausted (answers undefined) or the page bound is hit (answers the
+// cursor to resume from).
+const adoptPages = async (
+  state: KernelState,
+  start: unknown,
+): Promise<unknown> => {
+  let cursor: unknown = start;
+  for (let page = 0; page < ADOPTION_PAGE_BOUND; page += 1) {
     const listed = await state.ctx.session.list(
       cursor ? { cursor } : undefined,
     );
@@ -187,27 +207,33 @@ const adoptPage = async (state: KernelState): Promise<boolean> => {
         adoptInto(state, record.id, record.metadata);
       }
     }
-    cursor = Array.isArray(listed)
-      ? undefined
-      : (listed as { cursor?: { next?: unknown } })?.cursor?.next;
-    if (!cursor) return false;
+    cursor = nextCursorOf(listed);
+    if (!cursor) return undefined;
   }
-  return cursor !== undefined;
+  return cursor;
 };
+
+const sleepMs = (ms: number) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 export function startReloadAdoption(state: KernelState): void {
   void (async () => {
     let delay = ADOPTION_RETRY_MS_START;
     let failures = 0;
+    let resumeCursor: unknown;
     while (!state.stopped) {
       try {
-        const pagesRemain = await adoptPage(state);
-        if (pagesRemain) {
-          console.error(
-            `[forgejo-watcher] the reload walk stopped at its ${ADOPTION_PAGE_CAP}-page cap with more sessions unread; their stamps are not adopted`,
-          );
-        }
-        return;
+        resumeCursor = await adoptPages(state, resumeCursor);
+        if (resumeCursor === undefined) return;
+        // Progress happened, so the next pause starts at the base wait
+        // again; the bound is a pause, not a stop.
+        delay = ADOPTION_RETRY_MS_START;
+        failures = 0;
+        console.error(
+          `[forgejo-watcher] the reload walk paused at its ${ADOPTION_PAGE_BOUND}-page bound with more sessions unread; resuming from the last cursor`,
+        );
+        await sleepMs(delay);
+        continue;
       } catch (error) {
         failures += 1;
         if (failures === 1 || failures % 10 === 0) {
@@ -215,7 +241,7 @@ export function startReloadAdoption(state: KernelState): void {
             `[forgejo-watcher] reload adoption failed (attempt ${failures}, retrying in ${Math.round(delay / 1000)}s): ${error}`,
           );
         }
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        await sleepMs(delay);
         delay = Math.min(delay * 2, ADOPTION_RETRY_MS_CAP);
       }
     }

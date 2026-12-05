@@ -232,10 +232,10 @@ function sourceKindMap(sources: WatchSource[]): Map<string, WatchSource> {
 // their verdicts. The walk retries with backoff — a host that is not
 // answering at this daemon's boot (a deploy wave restarting both, the
 // daemon first) must not leave the registry silently empty for the
-// process's lifetime (the 2026-12-04 incident's shape) — and the paging
-// cap keeps a pathological session list from spinning the loop. A walk
-// that stops at the cap with pages unread says so: the sessions beyond
-// it were never read.
+// process's lifetime (the 2026-12-04 incident's shape) — and it reads
+// the host's session list until the list is exhausted; its per-attempt
+// page bound is a pause-and-resume safety net, never a silent stop
+// (registry.ts).
 
 // The baseline-pending row whose register time is missing: a row stamped
 // by a build before the time rode the stamp. Without the time there is

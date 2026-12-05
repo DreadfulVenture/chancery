@@ -3,6 +3,10 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openWatchRegistry } from "../kernel/watch-store.ts";
 import {
   NAMED,
   TOKEN,
@@ -508,5 +512,67 @@ test("a forge register whose pull request read fails transiently stamps baseline
     });
   } finally {
     await forgejo.close();
+  }
+});
+
+// The DV-689 repro, modeled at the deployed shape: the store holds the
+// rows, the host's session metadata carries nothing (no adoption leg to
+// answer), and watcher_list — now wired to the daemon's merged view,
+// exactly as daemon.ts wires it — serves the store's rows instead of a
+// confident empty table.
+test("watcher_list serves the durable store's rows when the host session metadata holds nothing", async () => {
+  const forgejo = await startForgejo(forgejoState());
+  const dir = mkdtempSync(join(tmpdir(), "watcher-repro-"));
+  try {
+    const fixture = fakeContext(
+      // The caller session answers without the watches subtree: the
+      // stamps leg of the merged list holds nothing.
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    (fixture.ctx.options.watcher as Record<string, unknown>).dbPath = join(
+      dir,
+      "pr-state.db",
+    );
+    // The store is pre-seeded with the row the last process registered
+    // (the store must be closed before the boot opens the same file).
+    const store = openWatchRegistry(join(dir, "pr-state.db"));
+    store.put({
+      id: "w-store1",
+      session: "ses-1",
+      kind: "pr-reviews",
+      repo: "acme/widgets",
+      ref: "83",
+      delivered: { "163": true },
+    });
+    store.close();
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        const list = JSON.parse(
+          (
+            await tool(fixture, "watcher_list").execute(
+              {},
+              { sessionID: "ses-1" },
+            )
+          ).content,
+        );
+        assert.deepEqual(list.watches, [
+          {
+            id: "w-store1",
+            kind: "pr-reviews",
+            repo: "acme/widgets",
+            ref: "83",
+            note: null,
+            delivered: ["163"],
+          },
+        ]);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

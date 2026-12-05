@@ -164,15 +164,27 @@ async function startForgejo() {
 
 // The fake opencode server, shared across daemon restarts so a second
 // daemon adopts the first one's stamps: the sessions persist, the
-// synthetic posts are the mail.
-async function startFakeHost(options: { listFails?: boolean } = {}) {
+// synthetic posts are the mail. `paged` turns /api/session into a
+// one-session-per-request walk with cursored continuation — the real
+// host's pagination, which the plain shape answers all at once — and
+// `getFails` breaks the single-session read, the confident-empty
+// scenario's lever.
+async function startFakeHost(
+  options: { listFails?: boolean; getFails?: boolean; paged?: boolean } = {},
+) {
   const sessions = new Map<
     string,
     { id: string; metadata: Record<string, unknown> }
   >([["ses-coordinator", { id: "ses-coordinator", metadata: {} }]]);
+  const pageOrder: string[] = ["ses-coordinator"];
   const mails: Array<{ sessionID: string; text: string }> = [];
   const eventStreams: Array<http.ServerResponse> = [];
   let listBroken = options.listFails ?? false;
+  let getBroken = options.getFails ?? false;
+  if (options.paged) {
+    sessions.clear();
+    pageOrder.length = 0;
+  }
 
   const server = http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -187,6 +199,20 @@ async function startFakeHost(options: { listFails?: boolean } = {}) {
         if (listBroken) {
           response.writeHead(500, { "Content-Type": "application/json" });
           response.end("{}");
+          return;
+        }
+        if (options.paged) {
+          const offset = Number(url.searchParams.get("cursor") ?? 0) || 0;
+          const id = pageOrder[offset];
+          if (id === undefined) {
+            answer({ data: [], cursor: {} });
+            return;
+          }
+          answer({
+            data: [structuredClone(sessions.get(id))],
+            cursor:
+              offset + 1 < pageOrder.length ? { next: String(offset + 1) } : {},
+          });
           return;
         }
         answer({ data: [...sessions.values()], cursor: {} });
@@ -208,6 +234,11 @@ async function startFakeHost(options: { listFails?: boolean } = {}) {
       }
       const record = url.pathname.match(/^\/api\/session\/([^/]+)$/);
       if (request.method === "GET" && record) {
+        if (getBroken) {
+          response.writeHead(500, { "Content-Type": "application/json" });
+          response.end("{}");
+          return;
+        }
         const row = sessions.get(decodeURIComponent(record[1]));
         if (!row) {
           response.writeHead(404, { "Content-Type": "application/json" });
@@ -263,6 +294,15 @@ async function startFakeHost(options: { listFails?: boolean } = {}) {
       }),
     setListBroken: (broken: boolean) => {
       listBroken = broken;
+    },
+    setGetBroken: (broken: boolean) => {
+      getBroken = broken;
+    },
+    // A session the paginated /api/session walk serves in order; the
+    // plain shape ignores it.
+    pageSession: (row: { id: string; metadata: Record<string, unknown> }) => {
+      sessions.set(row.id, structuredClone(row));
+      pageOrder.push(row.id);
     },
   };
 }
@@ -667,6 +707,158 @@ test("the composite end to end: register, a review wake, a head push, and the ne
     assert.ok(host.mails[2].text.includes("run 18200 (#63) — success"));
     await new Promise((resolve) => setTimeout(resolve, 80));
     assert.equal(host.mails.length, 3, "delivered once, ever");
+  } finally {
+    if (daemon) await daemon.stop();
+    await forgejo.close();
+    await host.close();
+    process.env.XDG_STATE_HOME = priorStateHome;
+    process.env.FORGEJO_TOKEN = priorToken;
+    rmSync(stateHome, { recursive: true, force: true });
+  }
+});
+
+// The adoption bound's pin (DV-689): a watch-bearing session beyond the
+// old 10-page cap — and beyond the walk's per-attempt bound, so the pin
+// crosses the pause-and-resume too — is adopted: the walk exhausts the
+// host's session list, the row lands in the durable store, and the
+// route's list serves it.
+test("adoption reaches a watch-bearing session beyond the old page cap: the walk exhausts the list, pausing and resuming at its bound", async () => {
+  const forgejo = await startForgejo();
+  const host = await startFakeHost({ paged: true });
+  const stateHome = mkdtempSync(join(tmpdir(), "watcher-cap-"));
+  const boot: Boot = {
+    stateHome,
+    forgejoUrl: forgejo.url,
+    dbPath: join(stateHome, "pr-state.db"),
+    hostUrl: host.url,
+  };
+  const priorStateHome = process.env.XDG_STATE_HOME;
+  const priorToken = process.env.FORGEJO_TOKEN;
+  process.env.XDG_STATE_HOME = stateHome;
+  process.env.FORGEJO_TOKEN = TOKEN;
+
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  try {
+    writeFileOf(boot, host.url);
+    // 51 filler sessions ahead of the watch-bearing one: page 52 sits
+    // past the old 10-page cap and past the walk's 50-page bound, so
+    // the boot must pause at the bound and resume from the cursor.
+    for (let i = 0; i < 51; i += 1) {
+      host.pageSession({ id: `ses-filler-${i}`, metadata: {} });
+    }
+    host.pageSession({
+      id: "ses-far",
+      metadata: {
+        chancery: {
+          watches: [
+            {
+              id: "w-far",
+              session: "ses-far",
+              kind: "pr-reviews",
+              repo: REPO,
+              ref: String(PR),
+              delivered: {},
+            },
+          ],
+        },
+      },
+    });
+    daemon = await startDaemon({
+      watcherBlock: bootBlock(boot),
+      port: 0,
+      webhookPort: 0,
+    });
+    const client = routeClient(
+      routeConfig({ options: { watcher: { daemonUrl: daemon.route.url } } }),
+    );
+
+    // The adoption's store backfill: the row the stamps held is now the
+    // store's too, so no restart can lose it again.
+    await waitFor(() => {
+      const db = new DatabaseSync(boot.dbPath, { readOnly: true });
+      try {
+        const stored = db
+          .prepare("SELECT id, session FROM watch_registry")
+          .all() as Array<{ id: string; session: string }>;
+        return stored.length === 1 && stored[0].id === "w-far";
+      } finally {
+        db.close();
+      }
+    });
+    const listed = (await client.list("ses-far")) as {
+      rows?: Array<Record<string, unknown>>;
+    };
+    assert.deepEqual(
+      (listed.rows ?? []).map((row) => row.id),
+      ["w-far"],
+    );
+  } finally {
+    if (daemon) await daemon.stop();
+    await forgejo.close();
+    await host.close();
+    process.env.XDG_STATE_HOME = priorStateHome;
+    process.env.FORGEJO_TOKEN = priorToken;
+    rmSync(stateHome, { recursive: true, force: true });
+  }
+});
+
+// The confident-empty pin (DV-689): the host's single-session read
+// fails, the stamps leg of the list is down, and the list still serves
+// the store's rows — a failed read never presents as a confident empty
+// table. The duplicate check rides the same store-loaded registry and
+// answers existing for the row it holds.
+test("a failed session read never presents as a confident empty list: the store's rows answer", async () => {
+  const forgejo = await startForgejo();
+  const host = await startFakeHost({ getFails: true });
+  const stateHome = mkdtempSync(join(tmpdir(), "watcher-blindread-"));
+  const boot: Boot = {
+    stateHome,
+    forgejoUrl: forgejo.url,
+    dbPath: join(stateHome, "pr-state.db"),
+    hostUrl: host.url,
+  };
+  const priorStateHome = process.env.XDG_STATE_HOME;
+  const priorToken = process.env.FORGEJO_TOKEN;
+  process.env.XDG_STATE_HOME = stateHome;
+  process.env.FORGEJO_TOKEN = TOKEN;
+
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  try {
+    writeFileOf(boot, host.url);
+    // The store holds the row; the host's single-session read is down,
+    // so the stamps leg answers nothing and adoption adopts nothing.
+    const store = openWatchRegistry(boot.dbPath);
+    store.put({
+      id: "w-blind",
+      session: "ses-coordinator",
+      kind: "pr-reviews",
+      repo: REPO,
+      ref: String(PR),
+      delivered: { "163": true },
+    });
+    store.close();
+    daemon = await startDaemon({
+      watcherBlock: bootBlock(boot),
+      port: 0,
+      webhookPort: 0,
+    });
+    const client = routeClient(
+      routeConfig({ options: { watcher: { daemonUrl: daemon.route.url } } }),
+    );
+    const listed = (await client.list("ses-coordinator")) as {
+      rows?: Array<Record<string, unknown>>;
+    };
+    assert.deepEqual(
+      (listed.rows ?? []).map((row) => row.id),
+      ["w-blind"],
+      "the store's rows answer while the session read is down",
+    );
+    const again = (await client.register(
+      { kind: "pr-reviews", repo: REPO, ref: String(PR) },
+      "ses-coordinator",
+    )) as { outcome?: string; id?: string };
+    assert.equal(again.outcome, "existing");
+    assert.equal(again.id, "w-blind");
   } finally {
     if (daemon) await daemon.stop();
     await forgejo.close();
