@@ -211,6 +211,139 @@ describe("ForgeDouble outbound side", () => {
   });
 });
 
+/**
+ * The forge's review-body rows, the record a zenigata verdict is judged
+ * by (DV-691): the timeline renders each review-body row as its own
+ * verdict entry, so one final verdict must mean exactly one row. The
+ * create/submit model here is the forge's own behavior as read from its
+ * source on 2026-12-05, and the rows are what make the reviewer
+ * doctrine's one-shot rule checkable: the pair's draft-with-body shape
+ * posts twice, and the one-shot create posts once.
+ */
+describe("the forge's review-body rows (DV-691)", () => {
+  it("lands exactly one verdict row for a final verdict posted as one create", async () => {
+    const forge = double();
+    await forge.postReview({
+      repo: "org/repo",
+      pr: 1,
+      expectedHeadSha: "sha-a",
+      verdict: "APPROVE",
+      body: "the verdict body",
+      comments: [{ path: "a.ts", line: 3, body: "one" }],
+    });
+    expect(forge.reviewBodyRows).toEqual([
+      { repo: "org/repo", pr: 1, reviewId: "r1", body: "the verdict body" },
+    ]);
+  });
+
+  it("refuses a bodyless draft create and writes no verdict row", async () => {
+    const forge = double();
+    await expect(
+      forge.createPendingReview({
+        repo: "org/repo",
+        pr: 1,
+        expectedHeadSha: "sha-a",
+        body: "   ",
+      }),
+    ).rejects.toThrow(/requires a body/);
+    expect(forge.reviewBodyRows).toHaveLength(0);
+  });
+
+  it("posts a draft created with a body twice: the create row and the submit row", async () => {
+    const forge = double();
+    const draft = await forge.createPendingReview({
+      repo: "org/repo",
+      pr: 1,
+      expectedHeadSha: "sha-a",
+      body: "the verdict body",
+    });
+    expect(forge.reviewBodyRows).toHaveLength(1);
+    await forge.submitPendingReview(draft.reviewId, {
+      repo: "org/repo",
+      pr: 1,
+      event: "APPROVED",
+      body: "the verdict body",
+    });
+    expect(forge.reviewBodyRows).toHaveLength(2);
+    // Both rows carry the draft's own review id: the forge renders each
+    // as its own verdict entry, which is the pair's double post.
+    expect(new Set(forge.reviewBodyRows.map((row) => row.reviewId))).toEqual(
+      new Set([draft.reviewId]),
+    );
+  });
+
+  it("lands one row when the draft carries comments only and the body rides the submit", async () => {
+    const forge = double();
+    const draft = await forge.createCommentOnlyDraft({
+      repo: "org/repo",
+      pr: 1,
+      expectedHeadSha: "sha-a",
+    });
+    expect(forge.reviewBodyRows).toHaveLength(0);
+    await forge.submitPendingReview(draft.reviewId, {
+      repo: "org/repo",
+      pr: 1,
+      event: "REQUEST_CHANGES",
+      body: "the verdict body",
+    });
+    expect(forge.reviewBodyRows).toEqual([
+      {
+        repo: "org/repo",
+        pr: 1,
+        reviewId: draft.reviewId,
+        body: "the verdict body",
+      },
+    ]);
+  });
+
+  it("a refused submit leaves no second row, however often it is retried", async () => {
+    const forge = double();
+    const draft = await forge.createPendingReview({
+      repo: "org/repo",
+      pr: 1,
+      expectedHeadSha: "sha-a",
+      body: "the verdict body",
+    });
+    // The unrecognized verdict word refuses the submit without writing
+    // (the forge's "review stay pending" 422), and a retry refuses the
+    // same way: the loop extends the window and creates nothing.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(
+        forge.submitPendingReview(draft.reviewId, {
+          repo: "org/repo",
+          pr: 1,
+          event: "APPROVE",
+          body: "the verdict body",
+        }),
+      ).rejects.toThrow(/review stay pending/);
+    }
+    expect(forge.reviewBodyRows).toEqual([
+      {
+        repo: "org/repo",
+        pr: 1,
+        reviewId: draft.reviewId,
+        body: "the verdict body",
+      },
+    ]);
+  });
+
+  it("a refused one-shot create writes no verdict row either", async () => {
+    const forge = double();
+    forge.setHead("org/repo", 1, "sha-new");
+    await expect(
+      forge.postReview({
+        repo: "org/repo",
+        pr: 1,
+        expectedHeadSha: "sha-a",
+        verdict: "REQUEST_CHANGES",
+        body: "stale",
+        comments: [],
+      }),
+    ).rejects.toThrow(/head moved/);
+    expect(forge.reviewBodyRows).toHaveLength(0);
+  });
+});
+
 describe("ForgeEventSource inbound side", () => {
   it("produces valid review_requested events from defaults", () => {
     const event = makeReviewRequested();

@@ -165,11 +165,28 @@ export class ForgeDouble implements ForgeAdapter {
       return { index, commentId: `c${this.commentCounter}` };
     });
     const posted = { reviewCommentId, commentRefs };
+    this.recordVerdictRow(review, reviewCommentId);
     this.postedByKey.set(
       `${key(review.repo, review.pr)}@${review.expectedHeadSha}`,
       { posted, payload: review },
     );
     return posted;
+  }
+
+  /**
+   * The one-shot create is one final verdict: exactly one verdict row
+   * lands on the timeline (DV-691).
+   */
+  private recordVerdictRow(
+    review: ReviewPayload,
+    reviewCommentId: string,
+  ): void {
+    this.reviewBodyRows.push({
+      repo: review.repo,
+      pr: review.pr,
+      reviewId: reviewCommentId,
+      body: review.body,
+    });
   }
 
   async getPostedReview(
@@ -312,6 +329,126 @@ export class ForgeDouble implements ForgeAdapter {
   ): void {
     Object.assign(this.lookup(repo, pr), patch);
   }
+
+  /**
+   * The timeline's review-body rows (DV-691), appended by every modeled
+   * post below. The one-shot create appends exactly one; the
+   * draft/submit pair appends one per step that carries a body.
+   */
+  readonly reviewBodyRows: ReviewBodyRow[] = [];
+
+  /**
+   * A draft review create through the review endpoint, modeled as the
+   * forge behaves it: an empty body is refused before anything writes
+   * (the endpoint requires a body for a pending create), and a carried
+   * body writes the draft's verdict row immediately. The pair's second
+   * row comes from submitPendingReview, never from here.
+   */
+  async createPendingReview(input: {
+    repo: string;
+    pr: number;
+    expectedHeadSha: string;
+    body: string;
+  }): Promise<{ reviewId: string }> {
+    const seeded = this.lookup(input.repo, input.pr);
+    if (input.expectedHeadSha !== seeded.headSha) {
+      throw new Error(
+        `forge double: head moved, expected ${input.expectedHeadSha}, is ${seeded.headSha}`,
+      );
+    }
+    if (input.body.trim() === "") {
+      throw new Error("review event PENDING requires a body");
+    }
+    const reviewId = this.recordDraft(input.repo, input.pr);
+    this.reviewBodyRows.push({
+      repo: input.repo,
+      pr: input.pr,
+      reviewId,
+      body: input.body,
+    });
+    return { reviewId };
+  }
+
+  /**
+   * A bodyless draft, the shape the forge's comment endpoints can leave
+   * behind: no verdict row exists until a submit supplies one. The
+   * review endpoint itself refuses a bodyless pending create; this
+   * records only the draft's existence so a test can pin the
+   * deferred-body pair as one row.
+   */
+  async createCommentOnlyDraft(input: {
+    repo: string;
+    pr: number;
+    expectedHeadSha: string;
+  }): Promise<{ reviewId: string }> {
+    const seeded = this.lookup(input.repo, input.pr);
+    if (input.expectedHeadSha !== seeded.headSha) {
+      throw new Error(
+        `forge double: head moved, expected ${input.expectedHeadSha}, is ${seeded.headSha}`,
+      );
+    }
+    return { reviewId: this.recordDraft(input.repo, input.pr) };
+  }
+
+  /**
+   * Submitting a draft, modeled as the forge behaves it: an event that
+   * does not name a submitted verdict is refused ("review stay pending")
+   * before anything writes — the retried refusals of #312's submit loop
+   * — and a valid submit appends one verdict row with the submit's body,
+   * the pair's second row when the draft already carried a body.
+   */
+  async submitPendingReview(
+    reviewId: string,
+    input: { repo: string; pr: number; event: string; body: string },
+  ): Promise<void> {
+    const ref = this.draftRefs.get(reviewId);
+    if (ref === undefined) {
+      throw new Error(`forge double: no draft review ${reviewId}`);
+    }
+    if (ref.repo !== input.repo || ref.pr !== input.pr) {
+      throw new Error(
+        `forge double: draft ${reviewId} is not ${key(input.repo, input.pr)}`,
+      );
+    }
+    if (!["APPROVED", "REQUEST_CHANGES", "COMMENT"].includes(input.event)) {
+      throw new Error("review stay pending");
+    }
+    this.reviewBodyRows.push({
+      repo: ref.repo,
+      pr: ref.pr,
+      reviewId,
+      body: input.body,
+    });
+  }
+
+  private draftCounter = 0;
+  private readonly draftRefs = new Map<string, { repo: string; pr: number }>();
+
+  private recordDraft(repo: string, pr: number): string {
+    this.draftCounter += 1;
+    const reviewId = `d${this.draftCounter}`;
+    this.draftRefs.set(reviewId, { repo, pr });
+    return reviewId;
+  }
+}
+
+/**
+ * The forge's review-body comment rows as the forge's own timeline records
+ * them: one row per body a review carries, and the two rows of a
+ * draft/submit pair share one review id. The recording models the forge's
+ * review API as read from the Forgejo source on 2026-12-05, for DV-691
+ * (routers/api/v1/repo/pull_review.go, models/issues/review.go): a draft
+ * create carrying a body writes its verdict row at create time, a bodyless
+ * draft writes none, every successful submit appends a second row, and a
+ * refused submit writes nothing — so the one-shot create is the only post
+ * that lands exactly one verdict row per final verdict.
+ */
+export interface ReviewBodyRow {
+  repo: string;
+  pr: number;
+  /** The forge review id the row belongs to. */
+  reviewId: string;
+  body: string;
 }
 
 // ---------------------------------------------------------------------------
