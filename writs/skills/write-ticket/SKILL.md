@@ -138,6 +138,11 @@ revision after it, then compose the finished text as it will appear. Whether the
 agent's own judgment, made on the composed text. The removed wait is not a license to file more — never file to fill a
 queue, and never let the absence of the wait pull a marginal ticket out.
 
+**Re-check the archetype.** Step 3 answered the split once, before drafting. Judging the composed draft answers it
+again, against what the draft now says: a settled outcome, an open question, a defect's facts, an undecided want. When
+the answers point at a different archetype than the one you picked, read that file in full and re-draft from it. The
+re-check holds on the archetype path only; the template path never reads the archetype files.
+
 **Prefix the payload.** `Agent-generated:`, a blank line, then the content — the description is published text just like
 a PR review body, and the prefix marks agent-written text wherever it posts, so a ticket filed from work the agent did
 is marked the same way the review is. Run the humanizer on the content, not the prefix line: humanize, then prepend the
