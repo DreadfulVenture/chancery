@@ -30,6 +30,51 @@ export const takeIngest = (
   return ingest.take(watch.repo, want);
 };
 
+// The boundary take: the poll's first take runs before the family's
+// REST read, so a delivery that lands while that read is in flight is
+// invisible to it, and the read's own answer would write the REST
+// form's marker past the queued delivery. This take runs when the read
+// answers and merges with the first take's entries, so the queue's
+// deliveries stay ahead of the REST rows across the pass boundary. The
+// merged take can carry one event twice — two deliveries of the same
+// payload — and stays single-wake only through the kernel's per-event
+// pre-check, which absorbs the second copy before it delivers. The
+// close family is excluded: its REST word and its delivery dedup across
+// the two forms through the lane's settled record and the lifecycle
+// marker, so the one-close-mail rule holds without a boundary take.
+export const takeAfterRead = (
+  ingest: ForgejoIngest | null,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  want: (entry: IngestEntry) => boolean,
+  first: IngestEntry[],
+): IngestEntry[] => [...first, ...takeIngest(ingest, watch, cursor, want)];
+
+// The run family's boundary answer: the merged take's entries drained
+// through the cursor — the events whose neither-form id is unspent —
+// and the run ids the merged take answered, which the REST rows skip.
+// One helper so the take's merge and its drained read cannot drift.
+export const drainAfterRead = (
+  ingest: ForgejoIngest | null,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  want: (entry: IngestEntry) => boolean,
+  first: IngestEntry[],
+): {
+  landed: IngestEntry[];
+  drained: WatchEvent[];
+  takenRunIds: Set<number>;
+} => {
+  const landed = takeAfterRead(ingest, watch, cursor, want, first);
+  return {
+    landed,
+    drained: drainedRuns(cursor, landed),
+    takenRunIds: new Set(
+      landed.map((entry) => entry.runId).filter((id) => id !== undefined),
+    ),
+  };
+};
+
 // The spent read the drain and every poll module share: the delivered
 // map read through the object's own keys only, so an event id that
 // shadows a prototype member neither reads as spent nor writes into

@@ -30,7 +30,7 @@ import {
   webhookRunSpent,
   type IngestEntry,
 } from "./webhook.ts";
-import { takeIngest, drainedRuns, ingestEvents, ownSpent } from "./drain.ts";
+import { takeIngest, drainAfterRead, ingestEvents, ownSpent } from "./drain.ts";
 import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
 import { reviewsPollOf } from "./reviews.ts";
 import type { PassContext } from "../kernel/kernel.ts";
@@ -97,27 +97,27 @@ export const pollRun = async (
   owner: string,
   repo: string,
 ): Promise<WatchEvent[] | null> => {
-  const queued = takeIngest(
-    host.ingest,
-    watch,
-    cursor,
-    (entry) =>
-      entry.family === "run" &&
-      entry.runId !== undefined &&
-      String(entry.runId) === watch.ref,
-  );
-  const takenRunIds = new Set(
-    queued.map((entry) => entry.runId).filter((id) => id !== undefined),
-  );
-  const drained = drainedRuns(cursor, queued);
+  const wantRun = (entry: IngestEntry) =>
+    entry.family === "run" &&
+    entry.runId !== undefined &&
+    String(entry.runId) === watch.ref;
+  const queued = takeIngest(host.ingest, watch, cursor, wantRun);
   let run;
   try {
     run = runRowOf(await host.reads.runRecord(owner, repo, Number(watch.ref)));
   } catch (error) {
-    // The drain ran before the read; its entries answer even when the
+    // The drain ran before the read, and the boundary take answers what
+    // landed while it was in flight: the entries answer even when the
     // read failed — a verified delivery is never lost behind a failing
     // read. Nothing queued: the read's failure is the answer, said and
     // left to the next pass.
+    const drained = drainAfterRead(
+      host.ingest,
+      watch,
+      cursor,
+      wantRun,
+      queued,
+    ).drained;
     host.debug("run.record.unread", {
       id: watch.id,
       run: watch.ref,
@@ -126,6 +126,13 @@ export const pollRun = async (
     if (drained.length > 0) return drained;
     throw error;
   }
+  const { drained, takenRunIds } = drainAfterRead(
+    host.ingest,
+    watch,
+    cursor,
+    wantRun,
+    queued,
+  );
   if (!run) {
     host.debug("run.record.unparsed", { id: watch.id, run: watch.ref });
     return drained;
@@ -256,46 +263,17 @@ const closeEvents = (
   ];
 };
 
-// The head's runs read: the listing per head, each terminal entry's
-// verdict built from the run's full record — the listing entry stands
-// in when that read cannot keep up (the listing held a fine record
-// too). The answer shapes: the pass's events, the queue-only answer for
-// a walk that cannot serve (null when nothing queued), and the failed
-// read whose queue was empty (the caller rethrows).
-const headRunEvents = async (
+// The listing's fresh events: each terminal entry the markers and the
+// merged take's ids leave unspent, its verdict built from the run's
+// full record — the listing entry stands in when that read cannot keep
+// up (the listing held a fine record too).
+const listingRunEvents = async (
   host: HeadPollHost,
   watch: AdoptedWatch,
   cursor: WatchCursor,
-  headRuns: IngestEntry[],
-  owner: string,
-  repo: string,
-  sha: string,
-): Promise<
-  | { kind: "events"; events: WatchEvent[] }
-  | { kind: "queue"; events: WatchEvent[] | null }
-  | { kind: "failed"; error: unknown }
-> => {
-  const takenRunIds = new Set(
-    headRuns.map((entry) => entry.runId).filter((id) => id !== undefined),
-  );
-  const drained = drainedRuns(cursor, headRuns);
-  let listed;
-  try {
-    listed = parseRunRows(
-      await host.reads.runsOfHead(owner, repo, sha, RUNS_PER_HEAD),
-    );
-  } catch (error) {
-    host.debug("runs.list.unread", {
-      id: watch.id,
-      error: String(error),
-    });
-    if (drained.length > 0) return { kind: "queue", events: drained };
-    return { kind: "failed", error };
-  }
-  if (!listed) {
-    host.debug("runs.list.unparsed", { id: watch.id });
-    return { kind: "queue", events: drained.length ? drained : null };
-  }
+  takenRunIds: Set<number>,
+  listed: NonNullable<ReturnType<typeof parseRunRows>>,
+): Promise<WatchEvent[]> => {
   const events: WatchEvent[] = [];
   for (const entry of listed) {
     if (
@@ -308,6 +286,90 @@ const headRunEvents = async (
     }
     events.push(runEventOf(await freshRun(host, watch, entry)));
   }
+  return events;
+};
+
+// The failed listing's answer: the boundary take's entries answer even
+// when the read failed — a verified delivery is never lost behind a
+// failing read. Nothing drained: the read's failure is the answer,
+// said and left to the next pass (the caller rethrows).
+const failedListingAnswer = (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  wantRun: (entry: IngestEntry) => boolean,
+  first: IngestEntry[],
+  error: unknown,
+):
+  | { kind: "queue"; events: WatchEvent[] }
+  | { kind: "failed"; error: unknown } => {
+  host.debug("runs.list.unread", {
+    id: watch.id,
+    error: String(error),
+  });
+  const drained = drainAfterRead(
+    host.ingest,
+    watch,
+    cursor,
+    wantRun,
+    first,
+  ).drained;
+  if (drained.length > 0) return { kind: "queue", events: drained };
+  return { kind: "failed", error };
+};
+
+// The head's runs read: the listing per head, each terminal entry's
+// verdict built from the run's full record — the listing entry stands
+// in when that read cannot keep up (the listing held a fine record
+// too). The run deliveries are taken here, after the caller resolved
+// the sha — the payload's head sha is the match — and before the
+// listing read, so the queue's entries answer first and the REST page
+// absorbs what they spent (the prefix read, own keys only); the first
+// take and the boundary take share this function's own predicate, so
+// the merge cannot pair with foreign entries. The answer shapes: the
+// pass's events, the queue-only answer for a walk that cannot serve
+// (null when nothing queued), and the failed read whose queue was
+// empty (the caller rethrows).
+const headRunEvents = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  wantRun: (entry: IngestEntry) => boolean,
+  owner: string,
+  repo: string,
+  sha: string,
+): Promise<
+  | { kind: "events"; events: WatchEvent[] }
+  | { kind: "queue"; events: WatchEvent[] | null }
+  | { kind: "failed"; error: unknown }
+> => {
+  const first = takeIngest(host.ingest, watch, cursor, wantRun);
+  let listed;
+  try {
+    listed = parseRunRows(
+      await host.reads.runsOfHead(owner, repo, sha, RUNS_PER_HEAD),
+    );
+  } catch (error) {
+    return failedListingAnswer(host, watch, cursor, wantRun, first, error);
+  }
+  const { drained, takenRunIds } = drainAfterRead(
+    host.ingest,
+    watch,
+    cursor,
+    wantRun,
+    first,
+  );
+  if (!listed) {
+    host.debug("runs.list.unparsed", { id: watch.id });
+    return { kind: "queue", events: drained.length ? drained : null };
+  }
+  const events = await listingRunEvents(
+    host,
+    watch,
+    cursor,
+    takenRunIds,
+    listed,
+  );
   return { kind: "events", events: [...drained, ...events] };
 };
 
@@ -375,21 +437,17 @@ export const pollHead = async (
   if (typeof sha !== "string" || !sha) {
     return extra.length > 0 ? extra : null;
   }
-  // The head's run deliveries: taken after the sha resolves — the
-  // payload's head sha is the match — and before the runs read, so the
-  // queue's entries answer first and the REST page absorbs what they
-  // spent (the prefix read, own keys only).
-  const headRuns = takeIngest(
-    host.ingest,
-    watch,
-    cursor,
-    (entry) => entry.family === "run" && entry.headSha === sha,
-  );
+  // The head's run deliveries: taken inside headRunEvents, after the
+  // sha resolved here — the payload's head sha is the match — and
+  // before the runs read, so the queue's entries answer first and the
+  // REST page absorbs what they spent (the prefix read, own keys only).
+  const wantHeadRun = (entry: IngestEntry) =>
+    entry.family === "run" && entry.headSha === sha;
   const read = await headRunEvents(
     host,
     watch,
     cursor,
-    headRuns,
+    wantHeadRun,
     owner,
     repo,
     sha,
@@ -439,17 +497,13 @@ export const pollComposite = async (
     host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
     return null;
   }
-  const headRuns = takeIngest(
-    host.ingest,
-    watch,
-    cursor,
-    (entry) => entry.family === "run" && entry.headSha === sha,
-  );
+  const wantHeadRun = (entry: IngestEntry) =>
+    entry.family === "run" && entry.headSha === sha;
   const read = await headRunEvents(
     host,
     watch,
     cursor,
-    headRuns,
+    wantHeadRun,
     owner,
     repo,
     sha,

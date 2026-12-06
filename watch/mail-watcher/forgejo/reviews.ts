@@ -24,6 +24,7 @@ import { reviewDedupeId, type IngestEntry } from "./webhook.ts";
 import { reviewEventOf, baseMarkerOf } from "./mail.ts";
 import {
   takeIngest,
+  takeAfterRead,
   drainedReviews,
   drainedOrNothing,
   ownSpent,
@@ -263,13 +264,9 @@ export const reviewsPollOf = async (
   repo: string,
   fresh = false,
 ): Promise<WatchEvent[] | null> => {
-  const queued = takeIngest(
-    host.ingest,
-    watch,
-    cursor,
-    (entry) =>
-      entry.family === "pr-review" && String(entry.index) === watch.ref,
-  );
+  const wantReview = (entry: IngestEntry) =>
+    entry.family === "pr-review" && String(entry.index) === watch.ref;
+  const queuedFirst = takeIngest(host.ingest, watch, cursor, wantReview);
   const memoKey = `reviews ${watch.repo} ${Number(watch.ref)}`;
   const read = await reviewsPage(
     host.reads,
@@ -279,6 +276,13 @@ export const reviewsPollOf = async (
     owner,
     repo,
     fresh,
+  );
+  const queued = takeAfterRead(
+    host.ingest,
+    watch,
+    cursor,
+    wantReview,
+    queuedFirst,
   );
   if (read.failed) {
     const fromQueue = drainedReviews(cursor, queued);
