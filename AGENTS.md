@@ -36,6 +36,14 @@ gitdir. A brand-new clone needs one `nix develop` run before its first commit in
 linked worktrees already have them. `nix develop -c prek run --all-files` and `nix flake check` are the verification
 pass. The hooks are never silenced or bypassed.
 
+## Smokes and test artifacts stay off live services
+
+A smoke script or test artifact in this repo never sends a request to a live production service (ruled 2026-11-15, after
+the forgejo-adapter's smoke was built to fetch from the operator's live forge). A smoke spins up its own local fake — an
+in-process server on 127.0.0.1 answering fixture responses — and validates its target leg against that: no credentials,
+no live host named. Validation against the live server belongs only to the deployment flow, where credentials are
+materialized.
+
 ## A pull request is ready to merge
 
 A pull request is ready to merge when all three hold, and the answer is computed fresh at read time — never reused from
