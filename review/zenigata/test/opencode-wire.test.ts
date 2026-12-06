@@ -47,6 +47,39 @@ describe("opencode session driver over the wire", () => {
     ]);
   });
 
+  it("sends the service's Basic auth header on every call when a key is set, and none without", async () => {
+    // The service authenticates mutations and leaves reads open, and the
+    // driver carries the header the docs/deployment.md contract expects
+    // whenever the deployment passed a key (or no header at all when it
+    // did not) — judged here from real request headers, create and reads
+    // alike.
+    const keyed = await fakeOpencode();
+    fakes.push(keyed);
+    const { driver: keyedDriver } = await harnessDriver(keyed, {
+      apiKey: "sekrit",
+    });
+    keyed.setStages("ses-fake-1", [idlePage]);
+    const keyedId = await keyedDriver.createSession("/work/tree", "reviewer");
+    await keyedDriver.prompt(keyedId, "review this");
+
+    const expected = `Basic ${Buffer.from("opencode:sekrit").toString("base64")}`;
+    expect(keyed.hits.length).toBeGreaterThan(0);
+    for (const hit of keyed.hits) {
+      expect(hit.authorization).toBe(expected);
+    }
+
+    const bare = await fakeOpencode();
+    fakes.push(bare);
+    const { driver: bareDriver } = await harnessDriver(bare);
+    bare.setStages("ses-fake-1", [idlePage]);
+    const bareId = await bareDriver.createSession("/work/tree", "reviewer");
+    await bareDriver.prompt(bareId, "review this");
+
+    for (const hit of bare.hits) {
+      expect(hit.authorization).toBeUndefined();
+    }
+  });
+
   it("prompt fires the prompt endpoint and settles through state reads, with no wait call", async () => {
     const fake = await fakeOpencode();
     fakes.push(fake);

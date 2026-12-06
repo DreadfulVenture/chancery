@@ -50,7 +50,12 @@ type JobStage =
 
 interface FakeOpencode {
   url: string;
-  hits: Array<{ method: string; path: string }>;
+  hits: Array<{
+    method: string;
+    path: string;
+    /** The Authorization header the request carried, when it carried one. */
+    authorization?: string;
+  }>;
   /** The parsed request body of every create call, in request order. */
   createBodies: Array<Record<string, unknown>>;
   interrupted: number;
@@ -83,7 +88,11 @@ const readJsonBody = (
 async function fakeOpencode(
   options: { promptStatus?: number } = {},
 ): Promise<FakeOpencode> {
-  const hits: Array<{ method: string; path: string }> = [];
+  const hits: Array<{
+    method: string;
+    path: string;
+    authorization?: string;
+  }> = [];
   const createBodies: Array<Record<string, unknown>> = [];
   const stages = new Map<string, Stage[]>();
   const jobStages = new Map<string, JobStage[]>();
@@ -95,7 +104,11 @@ async function fakeOpencode(
   const server: Server = createServer((request, response) => {
     void (async () => {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
-      hits.push({ method: request.method ?? "", path: url.pathname });
+      hits.push({
+        method: request.method ?? "",
+        path: url.pathname,
+        authorization: request.headers.authorization,
+      });
       const promptMatch = /^\/api\/session\/([^/]+)\/prompt$/.exec(
         url.pathname,
       );
@@ -309,11 +322,13 @@ export async function harnessDriver(
   over: {
     pollSeconds?: number;
     budgetSeconds?: number;
+    apiKey?: string;
   } = {},
 ): Promise<{ driver: SessionDriver }> {
   let vclock = BASE_MS;
   const driver = opencodeSessionDriver({
     baseUrl: fake.url,
+    apiKey: over.apiKey,
     turnPollSeconds: over.pollSeconds ?? 0.01,
     turnBudgetSeconds: over.budgetSeconds ?? 60,
     clock: () => vclock,
