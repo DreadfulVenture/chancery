@@ -43,9 +43,10 @@ an earlier turn.
 
 1. **Reviews are not waiting.** Every review owed on the head's content has landed, and every landed review is addressed
    or explicitly waived by the operator. No armed-but-unconsumed marker remains (the "waiting for zenigata" class), and
-   no review is newer than the current head.
+   no review is newer than the current head. When the operator has read the PR himself and merges with no review landed,
+   his own read carries the merge — an absent review is never a blocker.
 2. **CI is green on the current head.** The head SHA itself carries green in every expected job — not a green from an
-   older head — and the branch is up to date with its base: no conflicts, no out-of-date flag.
+   older head — and the branch is mergeable with its base: no conflicts.
 3. **No worker is cooking or pending to cook.** No live worker session is editing the pull request's branch or its
    files, and no dispatched-but-queued slice would touch the branch once a worker frees.
 
