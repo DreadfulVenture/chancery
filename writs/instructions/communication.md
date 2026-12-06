@@ -44,7 +44,9 @@ much as to new prose.
 
 When referencing tickets, issues, PRs, or files, give the identifier and its title on one line, with status if relevant.
 A bare ID on its own is unevaluable, and a paragraph explaining each one is worse. One line each. For a tracked work
-item the title is the context; add nothing more unless the operator asks.
+item the title is the context; add nothing more unless the operator asks. A pull request reference carries its URL every
+time it appears, including follow-up mentions of one already linked earlier in the conversation: a bare number or commit
+id costs the operator a lookup.
 
 External communications gate: never publish anything on the operator's behalf (PR comments, issue or PR creation,
 tracker updates, Slack posts, review replies, any message under the operator's name) without all three steps. Approving
