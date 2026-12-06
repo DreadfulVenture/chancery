@@ -392,8 +392,16 @@ export async function withEnv(
   }
 }
 
+// The composition's kernel rides the fixture (fixture.kernel) through
+// the harness's withKernel hook, the watcher-suite's shape: the tests
+// that need a deterministic pass timing call fixture.kernel.wake()
+// instead of racing the poll interval.
 export async function boot(fixture: ReturnType<typeof fakeContext>) {
-  return harnessBoot(fixture.ctx);
+  return harnessBoot(fixture.ctx, {
+    withKernel: (kernel) => {
+      (fixture as { kernel?: { wake: () => void } }).kernel = kernel;
+    },
+  });
 }
 
 export const tool = (

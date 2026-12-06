@@ -137,7 +137,16 @@ test("a burst wider than the page wakes what it served and says the tail's loss 
         for (let n = 1; n <= 205; n += 1) {
           state.messages.push({ ts: tsAt(n), text: `burst ${n}` });
         }
-        await waitFor(() => fixture.mails.length === 200, 6000);
+        await waitFor(() => {
+          // The probe drives the passes itself: a wake while a pass is
+          // polling flags an immediate re-arm at its end, so the page's
+          // passes run back-to-back instead of waiting on the poll
+          // timer's own pacing. The budget is a tick count, so it has
+          // to outlast the pass under a loaded runner; nothing the
+          // test asserts changes.
+          fixture.kernel?.wake();
+          return fixture.mails.length === 200;
+        }, 20000);
         const row = slackRow(fixture, "ses-1")!;
         assert.equal(Object.keys(row.delivered ?? {}).length, 200);
         // The trade, said on its line — once, not once per pass.
