@@ -1625,21 +1625,34 @@ def build_app(state: DaemonState) -> Starlette:
         return ListToolsResult(tools=[Tool(**definition) for definition in mcp_definitions])
 
     async def on_call_tool(context, params):
-        app, connection_initiator = calling_client(context)
-        # Write auth (DV-268): the credential rides the same request the
-        # client name and the initiator do.
-        authorized = state.authorized(getattr(context, "request", None))
+        # A refused or rejected call is a tool failure, not a protocol
+        # failure (DV-695): a raised ToolError reads as a generic
+        # "Internal server error" on one of the MCP transport's legs,
+        # hiding the reason from the agent that can act on it. The
+        # typed tool result carries the named text on every leg. The
+        # whole handler is in scope: the connection-level checks below
+        # refuse too.
+        try:
+            app, connection_initiator = calling_client(context)
+            # Write auth (DV-268): the credential rides the same request the
+            # client name and the initiator do.
+            authorized = state.authorized(getattr(context, "request", None))
 
-        def call():
-            return state.call_tool(
-                params.name,
-                dict(params.arguments or {}),
-                app=app,
-                connection_initiator=connection_initiator,
-                authorized=authorized,
+            def call():
+                return state.call_tool(
+                    params.name,
+                    dict(params.arguments or {}),
+                    app=app,
+                    connection_initiator=connection_initiator,
+                    authorized=authorized,
+                )
+
+            result = await anyio.to_thread.run_sync(call)
+        except ToolError as error:
+            return CallToolResult(
+                content=[TextContent(type="text", text=str(error))],
+                isError=True,
             )
-
-        result = await anyio.to_thread.run_sync(call)
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result, default=str))]
         )

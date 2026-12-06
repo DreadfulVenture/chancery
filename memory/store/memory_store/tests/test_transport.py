@@ -62,6 +62,16 @@ def tool_payload(response) -> dict:
     return json.loads(rpc_result(response)["content"][0]["text"])
 
 
+def tool_error_text(response) -> str:
+    """The named refusal from a typed tool-error result (DV-695): a refused
+    or rejected call answers CallToolResult(isError=true) with the reason
+    as its text, never a JSON-RPC error envelope — one protocol leg would
+    flatten a raised ToolError to a generic 'Internal server error'."""
+    result = rpc_result(response)
+    assert result["isError"], f"expected a typed tool error, got: {result}"
+    return result["content"][0]["text"]
+
+
 class StatelessTransportTests(unittest.TestCase):
     def setUp(self):
         self.fixture = DaemonFixture()
@@ -168,15 +178,38 @@ class StatelessTransportTests(unittest.TestCase):
             headers=MCP_HEADERS,
             json=tool_call("memory_remember", {"content": "anonymous write", "source": "fact"}),
         )
-        with self.assertRaises(AssertionError) as caught:
-            tool_payload(response)
-        self.assertIn("declares no client", str(caught.exception))
+        self.assertIn("declares no client", tool_error_text(response))
         self.assertEqual(
             self.fixture.store.conn.execute("SELECT count(*) AS n FROM working_memory").fetchone()[
                 "n"
             ],
             0,
         )
+
+    def test_a_refused_call_answers_as_a_typed_tool_error(self):
+        # DV-695: a raised ToolError reads as a generic 'Internal server
+        # error' on one of the transport's protocol legs, so a refusal
+        # rides as CallToolResult(isError=true) with the named text — the
+        # agent reads the reason and can act on it, on every leg.
+        tokenless = self.client.post(
+            "/mcp?app=test",
+            headers=MCP_HEADERS,
+            json=tool_call("memory_remember", {"content": "cold write", "source": "fact"}),
+        )
+        self.assertEqual(tokenless.status_code, 200)
+        self.assertIn(
+            "refused: write access needs the deployment's credential", tool_error_text(tokenless)
+        )
+        # A handler-level rejection (caller input, not a gate) answers the
+        # same way — the reason is the caller's to fix, so it must be the
+        # caller's to read.
+        rejected = self.client.post(
+            "/mcp?app=test",
+            headers=AUTH_HEADERS,
+            json=tool_call("memory_remember", {"content": "   ", "source": "fact"}),
+        )
+        self.assertEqual(rejected.status_code, 200)
+        self.assertIn("content is required", tool_error_text(rejected))
 
     def test_no_session_id_is_issued(self):
         response = self.client.post(

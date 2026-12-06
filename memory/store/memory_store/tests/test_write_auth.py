@@ -46,12 +46,17 @@ WRONG_TOKEN = "not-the-deployments-token"
 
 
 def auth_error(response) -> str:
-    """The refusal text from a JSON-RPC error envelope."""
+    """The refusal text from a typed tool-error result (DV-695): a refused
+    call answers CallToolResult(isError=true) with the named reason, never
+    a JSON-RPC error envelope — one protocol leg flattens a raised
+    ToolError to a generic 'Internal server error'."""
     for line in response.text.splitlines():
         if line.startswith("data: "):
             envelope = json.loads(line[len("data: ") :])
-            return envelope["error"].get("message", "")
-    return ""
+            result = envelope["result"]
+            assert result["isError"], f"expected a typed tool error, got: {result}"
+            return result["content"][0]["text"]
+    raise AssertionError(f"no JSON-RPC payload in response: {response.text!r}")
 
 
 class CredentialedTransportTests(unittest.TestCase):
