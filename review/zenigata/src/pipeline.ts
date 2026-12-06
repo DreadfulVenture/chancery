@@ -40,6 +40,9 @@ export const REPLY_SLOTS = 4;
 /** Bound on the reply queue itself; past it, a reply skips. */
 export const MAX_REPLY_WAITERS = 100;
 
+/** Bound on the review queue itself; past it, a review skips. */
+export const MAX_REVIEW_WAITERS = 100;
+
 /** Cap on the settled-event map; past it, the oldest entries are pruned. */
 const MAX_SETTLED_ENTRIES = 500;
 
@@ -170,8 +173,10 @@ export class EventPipeline {
    * pending entries are never evicted, because dropping one would lose
    * the completion signal for running work. The map can therefore sit
    * above the cap while work is in flight, and that excess is temporary —
-   * the semaphores bound the in-flight work. A settled id is deleted
-   * together with its entry, so the id set cannot outlive its map entry.
+   * the semaphores bound the concurrency and the waiter caps
+   * (MAX_REVIEW_WAITERS, MAX_REPLY_WAITERS) bound the queues. A settled
+   * id is deleted together with its entry, so the id set cannot outlive
+   * its map entry.
    */
   private pruneSettled(): void {
     for (const [eventId] of this.settled) {
@@ -365,6 +370,21 @@ export class EventPipeline {
     }
   }
 
+  /**
+   * Settle a review event the pipeline refuses: skipReview journals the
+   * skipped record (the why rides in it) and the event promise settles
+   * even when the append fails.
+   */
+  private skipReviewEvent(event: ReviewRequestedEvent, reason: string): void {
+    this.trackSettled(
+      event.eventId,
+      skipReview(this.ctx, event, reason).then(() => ({
+        repo: event.repo,
+        pr: event.pr,
+      })),
+    );
+  }
+
   processReview(event: ReviewRequestedEvent): void {
     const key = `${event.repo}#${event.pr}`;
     if (this.reviewsInFlight.has(key)) {
@@ -379,13 +399,14 @@ export class EventPipeline {
     }
     const refusal = this.retryRefused(event);
     if (refusal !== undefined) {
-      this.trackSettled(
-        event.eventId,
-        skipReview(this.ctx, event, refusal).then(() => ({
-          repo: event.repo,
-          pr: event.pr,
-        })),
-      );
+      this.skipReviewEvent(event, refusal);
+      return;
+    }
+    if (this.reviewLimiter.pending >= MAX_REVIEW_WAITERS) {
+      // A queued review is a repo clone and a full review run the moment
+      // a slot frees, so the queue itself is bounded: past the cap the
+      // event skips instead of piling up.
+      this.skipReviewEvent(event, "the review queue is full");
       return;
     }
     this.reviewsInFlight.add(key);

@@ -7,7 +7,7 @@ import {
 } from "../src/adapters/forge-double.js";
 import { ForgeAdapter, ForgeEvent } from "../src/contracts/forge.js";
 import { SessionDriver } from "../src/contracts/session.js";
-import { REVIEW_SLOTS } from "../src/pipeline.js";
+import { MAX_REVIEW_WAITERS, REVIEW_SLOTS } from "../src/pipeline.js";
 import {
   EVENT_TOKEN,
   happyScript,
@@ -484,6 +484,64 @@ describe("accepted-start records and the rejected-run surface", () => {
     }
     // None of those runs ever settled.
     expect(h.sessions.createdSessions).toHaveLength(0);
+  });
+
+  it("skips a review past the queue cap instead of queueing it", async () => {
+    // The slots park on a never-opening forge gate; MAX_REVIEW_WAITERS
+    // further events fill the queue; the one after the cap journals a
+    // skipped record instead of piling onto the queue (DV-284).
+    const h = await harness({
+      script: happyScript(),
+      extraPrs: Array.from(
+        { length: MAX_REVIEW_WAITERS + REVIEW_SLOTS },
+        (_, i) => ({ repo: REPO, pr: PR + i + 1 }),
+      ),
+    });
+    h.forge.parkGetPullRequests();
+
+    // REVIEW_SLOTS running + MAX_REVIEW_WAITERS queued + one past the cap.
+    const events: ForgeEvent[] = Array.from(
+      { length: REVIEW_SLOTS + MAX_REVIEW_WAITERS + 1 },
+      (_, i) => makeReviewRequested({ repo: REPO, pr: PR + i }),
+    );
+    for (const event of events) {
+      const response = await h.source.postToIntake(
+        intakeUrl(h),
+        EVENT_TOKEN,
+        event,
+      );
+      expect(response.status).toBe(202);
+    }
+    await waitForAsync(async () => h.forge.parkedGets >= REVIEW_SLOTS);
+
+    // The past-cap event settled skipped, and the record names the why.
+    const pastCap = events[events.length - 1];
+    await h.handle.awaitSettled(pastCap.eventId);
+    const records = (await h.journal()) as Array<Record<string, unknown>>;
+    expect(
+      records.find((r) => r.eventId === pastCap.eventId && r.type === "review"),
+    ).toMatchObject({
+      type: "review",
+      repo: REPO,
+      pr: pastCap.pr,
+      eventId: pastCap.eventId,
+      outcome: "skipped",
+      failure: { stage: "intake", message: "the review queue is full" },
+    });
+    // A cap-refused event was accepted but never enqueued: no start record.
+    expect(
+      records.some(
+        (r) => r.type === "review-start" && r.eventId === pastCap.eventId,
+      ),
+    ).toBe(false);
+    // Every other accepted event carries its start record; nothing ran.
+    expect(records.filter((r) => r.type === "review-start")).toHaveLength(
+      REVIEW_SLOTS + MAX_REVIEW_WAITERS,
+    );
+    expect(h.sessions.createdSessions).toHaveLength(0);
+    expect(await fetchMetrics(h)).toContain(
+      'zenigata_reviews_total{repo="acme/widget",status="skipped"} 1',
+    );
   });
 
   it("keeps the PRJ-330 redelivery refusal keyed on ran/settled records only", async () => {
