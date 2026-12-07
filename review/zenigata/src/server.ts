@@ -110,6 +110,12 @@ export interface ServerHandle {
    * as a handle surface (DV-620).
    */
   pendingSweep(): Promise<PendingSweepSummary>;
+  /**
+   * Awaits the pipeline's fire-and-forget journal writes in flight — the
+   * accepted-start trail and the dispatch-stage failure records — so a
+   * reader of the journal file awaits this instead of polling it (DV-703).
+   */
+  journalSettled(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -158,6 +164,7 @@ export async function startServer(
     awaitSettled: (eventId) => boot.pipeline.awaitSettled(eventId),
     sweep: () => boot.sweeper.sweepOnce(),
     pendingSweep: () => boot.pendingSweeper.sweepOnce(),
+    journalSettled: () => boot.pipeline.drainJournalWrites(),
     close: serverClose(server, timers, boot.statusDb),
   };
 }

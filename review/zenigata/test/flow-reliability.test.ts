@@ -281,10 +281,7 @@ describe("reliability: transport failure, wedge discipline, retry policy", () =>
 
 describe("accepted-start records and the rejected-run surface", () => {
   /**
-   * Poll an async condition until it holds or the timeout expires. The
-   * start and failed-run records are written fire-and-forget by the
-   * intake, so tests that reach them from the outside must wait for the
-   * journal's file contents, not for a settle hook.
+   * Poll an async condition until it holds or the timeout expires.
    */
   const waitForAsync = async (
     condition: () => Promise<boolean>,
@@ -512,11 +509,18 @@ describe("accepted-start records and the rejected-run surface", () => {
       );
       expect(response.status).toBe(202);
     }
-    await waitForAsync(async () => h.forge.parkedGets >= REVIEW_SLOTS);
+    // No park wait: the intake dispatches each event inside its own
+    // request handler, so the past-cap event's settle implies every
+    // earlier event already claimed a slot, queued, or was capped. The
+    // slotted runs hold inside the guard fetch — the review's first
+    // forge call — so no settled record or session can precede the gate.
 
     // The past-cap event settled skipped, and the record names the why.
     const pastCap = events[events.length - 1];
     await h.handle.awaitSettled(pastCap.eventId);
+    // The accepted-start records are the pipeline's fire-and-forget
+    // writes; the settle seam lands them, so the read below is a fact.
+    await h.handle.journalSettled();
     const records = (await h.journal()) as Array<Record<string, unknown>>;
     expect(
       records.find((r) => r.eventId === pastCap.eventId && r.type === "review"),
@@ -542,7 +546,10 @@ describe("accepted-start records and the rejected-run surface", () => {
     expect(await fetchMetrics(h)).toContain(
       'zenigata_reviews_total{repo="acme/widget",status="skipped"} 1',
     );
-  });
+    // The 104 real intake round-trips ride no fakeable clock, so the
+    // ceiling covers the work a loaded runner can stretch (DV-661,
+    // DV-394's pattern).
+  }, 60_000);
 
   it("keeps the PRJ-330 redelivery refusal keyed on ran/settled records only", async () => {
     // Bot A accepts an event whose run parks queued forever: its journal

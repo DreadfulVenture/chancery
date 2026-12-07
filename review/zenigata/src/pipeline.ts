@@ -141,8 +141,32 @@ export class EventPipeline {
     string,
     Promise<{ repo: string; pr: number }>
   >();
-  /** Event ids whose promise has settled; pruning evicts these first. */
+  /** The settled map's pruning bookkeeping (see pruneSettled). */
   private readonly settledIds = new Set<string>();
+
+  /**
+   * This pipeline's fire-and-forget journal writes in flight — the
+   * accepted-start trail and the dispatch-stage failure records. The
+   * drainJournalWrites seam (and through it the server's journalSettled)
+   * awaits them, so no reader polls the journal file. (DV-703)
+   */
+  private readonly journalWrites = new Set<Promise<unknown>>();
+
+  private trackJournalWrite(promise: Promise<unknown>): void {
+    this.journalWrites.add(promise);
+    void promise.finally(() => {
+      this.journalWrites.delete(promise);
+    });
+  }
+
+  /** Awaits this pipeline's in-flight fire-and-forget journal writes. */
+  drainJournalWrites(): Promise<void> {
+    const inFlight = [...this.journalWrites];
+    if (inFlight.length === 0) {
+      return Promise.resolve();
+    }
+    return Promise.allSettled(inFlight).then(() => this.drainJournalWrites());
+  }
 
   constructor(
     private readonly ctx: Ctx,
@@ -268,14 +292,16 @@ export class EventPipeline {
     // line does — /status reads it, never the journal. The write logs and
     // moves on when it fails, never throwing.
     this.ctx.statusDb.apply(record, "the accepted-start record");
-    void appendJournal(journalPath(this.ctx.config.stateDir), record).catch(
-      (error) => {
-        this.logger.error(
-          `appending the accepted-start record failed: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      },
+    this.trackJournalWrite(
+      appendJournal(journalPath(this.ctx.config.stateDir), record).catch(
+        (error) => {
+          this.logger.error(
+            `appending the accepted-start record failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        },
+      ),
     );
   }
 
@@ -295,9 +321,9 @@ export class EventPipeline {
   private journalFailedRun(
     event: ReviewRequestedEvent | ReplyEvent,
     error: unknown,
-  ): void {
+  ): Promise<void> {
     const chain = event.kind === "review_requested" ? "review" : "reply";
-    void (async () => {
+    const settled = (async () => {
       const message = redactSecrets(
         error instanceof Error ? error.message : String(error),
       );
@@ -327,6 +353,8 @@ export class EventPipeline {
         )}`,
       );
     });
+    this.trackJournalWrite(settled);
+    return settled;
   }
 
   // The failure counts: the retry gate's run counter for reviews (it
