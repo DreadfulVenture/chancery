@@ -47,6 +47,8 @@ import { readFileSync } from "node:fs";
 import { resolveHost, hostContext } from "./host-client.ts";
 import { composeWatcher } from "./composition.ts";
 import { startRoute } from "./route.ts";
+import { eventIngestOf } from "./events.ts";
+import type { DesktopRun, ProjectionEvents } from "./events.ts";
 import type { StampRow } from "../kernel/kernel.ts";
 import {
   startHookDiagnosis,
@@ -78,6 +80,8 @@ const startBootLegs = async (
     webhookPort: number;
     webhookBind: string;
     webhookSecret: string;
+    desktopRun?: DesktopRun;
+    desktopPlatform?: string;
   },
 ) => {
   const receiver = await startReceiver(composition, {
@@ -93,13 +97,33 @@ const startBootLegs = async (
     debug: composition.debug,
   });
   try {
-    const route = await startDaemonRoute(composition, ctx, legs.port);
+    const route = await startDaemonRoute(
+      composition,
+      ctx,
+      legs.port,
+      legs.desktopRun,
+      legs.desktopPlatform,
+    );
     return { route, receiver, hookDiagnosis };
   } catch (error) {
     hookDiagnosis.stop();
     await receiver.close();
     throw error;
   }
+};
+
+// The daemon start's options: the watcher block, the ports and binds,
+// and the desktop sink's two test knobs — the runner and the platform
+// predicate, the real execFile and process.platform in production, so
+// the tests force both branches and every host runs one suite.
+type StartDaemonOptions = {
+  watcherBlock?: Record<string, unknown>;
+  port: number;
+  webhookPort?: number;
+  webhookBind?: string;
+  webhookSecret?: string;
+  desktopRun?: DesktopRun;
+  desktopPlatform?: string;
 };
 
 // The daemon's assembly, without the process plumbing: the host leg,
@@ -117,13 +141,9 @@ export const startDaemon = async ({
   webhookPort = WEBHOOK_PORT_DEFAULT,
   webhookBind = WEBHOOK_BIND_DEFAULT,
   webhookSecret = "",
-}: {
-  watcherBlock?: Record<string, unknown>;
-  port: number;
-  webhookPort?: number;
-  webhookBind?: string;
-  webhookSecret?: string;
-}) => {
+  desktopRun,
+  desktopPlatform,
+}: StartDaemonOptions) => {
   const resolved = resolveHost();
   if (!resolved.ok) throw new Error(resolved.reason);
   const host = hostContext(resolved);
@@ -138,7 +158,14 @@ export const startDaemon = async ({
       composition,
       ctx,
       watcherBlock,
-      { port, webhookPort, webhookBind, webhookSecret },
+      {
+        port,
+        webhookPort,
+        webhookBind,
+        webhookSecret,
+        desktopRun,
+        desktopPlatform,
+      },
     );
     return {
       route,
@@ -204,39 +231,68 @@ const routeKernelOf = (kernel: Record<string, unknown>) => ({
   list: kernel.list as unknown as (s: string) => Promise<StampRow[]>,
 });
 
+// The route's composition shape, named once: the kernel's arms and the
+// projection accessor the route serves.
+type RouteComposition = {
+  kernel: {
+    register: unknown;
+    forget: unknown;
+    waitReviews: unknown;
+    list: unknown;
+  };
+  debug: unknown;
+  projectionSync: {
+    projectionDb: () => {
+      board: (repo: string | null) => unknown;
+    } & ProjectionEvents;
+  };
+};
+
+// The board's read with its unavailable marker — the projection's
+// answer when its file cannot open, kept as the tool's ok:false.
+const stateOfRoute = (composition: RouteComposition) => {
+  return async (repo: string | null) => {
+    try {
+      return composition.projectionSync.projectionDb().board(repo);
+    } catch (error) {
+      return {
+        unavailable: `the pr-state projection is unavailable: ${(error as Error)?.message ?? error}`,
+      };
+    }
+  };
+};
+
 const startDaemonRoute = (
-  composition: {
-    kernel: {
-      register: unknown;
-      forget: unknown;
-      waitReviews: unknown;
-      list: unknown;
-    };
-    debug: unknown;
-    projectionSync: {
-      projectionDb: () => { board: (repo: string | null) => unknown };
-    };
-  },
+  composition: RouteComposition,
   ctx: { session: unknown; event: unknown },
   port: number,
+  desktopRun?: DesktopRun,
+  desktopPlatform?: string,
 ) => {
   const kernel = routeKernelOf(composition.kernel);
+  // The event ingest arm (the probe slice): the buffer rides the
+  // projection's file, the session sink rides the host client, and the
+  // desktop sink's runner and platform predicate are the tests' knobs
+  // (the real execFile and process.platform by default).
+  const events = eventIngestOf({
+    projection: composition.projectionSync.projectionDb,
+    session: ctx.session as Parameters<typeof eventIngestOf>[0]["session"],
+    debug: composition.debug as (
+      op: string,
+      attrs?: Record<string, unknown>,
+    ) => void,
+    ...(desktopRun ? { run: desktopRun } : {}),
+    ...(desktopPlatform ? { platform: desktopPlatform } : {}),
+  });
   return startRoute({
     port,
     register: (req, caller) => kernel.register(req, caller),
     forget: (id, caller) => kernel.forget(id, caller),
     waitReviews: (req, caller) => kernel.waitReviews(req, caller),
     stampsOf: (sessionID) => kernel.list(sessionID),
-    stateOf: async (repo) => {
-      try {
-        const db = composition.projectionSync.projectionDb();
-        return db.board(repo);
-      } catch (error) {
-        return {
-          unavailable: `the pr-state projection is unavailable: ${(error as Error)?.message ?? error}`,
-        };
-      }
-    },
+    emit: (req, caller) => events.emit(req, caller),
+    events: (query) => events.events(query),
+    stateOf: stateOfRoute(composition),
   });
 };
 
@@ -365,7 +421,7 @@ const announce = (
   webhookSecret: string,
 ): void => {
   console.error(
-    `[watcher-daemon] the route answers at ${daemon.route.url} (register/list/forget/state); polling every ${Math.round(1000 * Number(watcherBlock.pollSeconds ?? 30))}ms`,
+    `[watcher-daemon] the route answers at ${daemon.route.url} (register/forget/wait-reviews/emit/list/state/events); polling every ${Math.round(1000 * Number(watcherBlock.pollSeconds ?? 30))}ms`,
   );
   console.error(
     `[watcher-daemon] the webhook receiver answers at ${daemon.receiver.url} (X-Forgejo-Signature verified deliveries; the secret rides WATCHER_WEBHOOK_SECRET${webhookSecret ? "" : " — unset, so every delivery is refused"})`,

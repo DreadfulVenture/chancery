@@ -13,7 +13,7 @@
 // the tool context carries); the route is id-addressable, exactly as
 // the host's wake schedule is.
 //
-// The five routes map one to one onto the watcher tools' needs:
+// The seven routes map one to one onto the watcher tools' needs:
 //
 // - POST /register {sessionID, kind, repo, ref, note}  → the kernel's
 //   register outcome (claimed / existing / registered), or a named
@@ -22,10 +22,18 @@
 // - POST /wait-reviews {sessionID, kind, prs}          → {ok, prs: [the
 //   per-PR wait outcomes]} — the kernel's batched wait arm, answered
 //   immediately, per PR (PRJ-403).
+// - POST /emit {sessionID, type, repo, pr, url, sinks,
+//   targetSession?}                                    → the event
+//   ingest's outcome (the probe slice): the buffer row's id and the
+//   per-sink outcomes — the validation lives in the ingest arm, this
+//   leg is transport, as everywhere else here.
 // - GET  /list?session=<id>                            → the session's
 //   stamp rows, raw; the tool renders them.
 // - GET  /state?repo=<owner/name>                      → the projection's
 //   board answer, raw; the tool wraps it.
+// - GET  /events?repo=&session=&limit=                 → the emitted-event
+//   buffer's recent rows, raw, newest first; the tool and the future UI
+//   read these.
 //
 // The route is transport only: every rule (claim groups, owner checks,
 // the stamp discipline, the batched wait's per-PR outcomes) stays in the
@@ -57,6 +65,15 @@ export type RouteDeps = {
   ) => Promise<WaitEntryOutcome[]>;
   stampsOf: (sessionID: string) => Promise<StampRow[] | null | undefined>;
   stateOf: (repo: string | null) => Promise<unknown>;
+  emit: (
+    req: Record<string, unknown>,
+    caller: string,
+  ) => Promise<Record<string, unknown>>;
+  events: (query: {
+    repo?: string | null;
+    session?: string | null;
+    limit?: number;
+  }) => unknown[];
 };
 
 export type RouteServer = {
@@ -150,7 +167,34 @@ const readState = async (deps: RouteDeps, c: Context): Promise<Response> => {
   return c.json({ ok: true, ...(repo ? { repo } : {}), ...board }, 200);
 };
 
-// The route's wiring: the five handlers on the framework, the 404 for
+// The emitted-event legs (the probe slice): the emit's transport, and
+// the buffer's read with its query filters. The read's limit is
+// bounded here — a client's unbounded page is a route concern, not the
+// entity's.
+const emitPost = async (deps: RouteDeps, c: Context): Promise<Response> => {
+  const body = await bodyOf(await c.req.text());
+  const sessionID = sessionOf(body);
+  if (!sessionID) {
+    return c.json({ error: "the emit request carries no session id" }, 400);
+  }
+  return c.json(await deps.emit(body, sessionID), 200);
+};
+
+const EVENTS_LIMIT_DEFAULT = 50;
+const EVENTS_LIMIT_MAX = 200;
+
+const listEvents = (deps: RouteDeps, c: Context): Response => {
+  const repo = c.req.query("repo")?.trim() || null;
+  const session = c.req.query("session")?.trim() || null;
+  const limitRaw = Number(c.req.query("limit") ?? "");
+  const limit =
+    Number.isInteger(limitRaw) && limitRaw > 0
+      ? Math.min(limitRaw, EVENTS_LIMIT_MAX)
+      : EVENTS_LIMIT_DEFAULT;
+  return c.json({ ok: true, rows: deps.events({ repo, session, limit }) }, 200);
+};
+
+// The route's wiring: the seven handlers on the framework, the 404 for
 // anything they do not cover, and the thrown-error answer — a domain
 // error (a bad kind, a claimed watch, a stamp write that failed) is the
 // caller's to see as the kernel's own error text, unchanged; anything
@@ -161,8 +205,10 @@ const routeApp = (deps: RouteDeps): Hono => {
   app.post("/register", (c) => registerPost(deps, c));
   app.post("/forget", (c) => forgetPost(deps, c));
   app.post("/wait-reviews", (c) => waitReviewsPost(deps, c));
+  app.post("/emit", (c) => emitPost(deps, c));
   app.get("/list", (c) => listStamps(deps, c));
   app.get("/state", (c) => readState(deps, c));
+  app.get("/events", (c) => listEvents(deps, c));
   app.notFound((c) =>
     c.json({ error: `no route ${c.req.method} ${c.req.path}` }, 404),
   );
@@ -187,8 +233,18 @@ export const startRoute = ({
   waitReviews,
   stampsOf,
   stateOf,
+  emit,
+  events,
 }: RouteDeps & { host?: string; port: number }): Promise<RouteServer> => {
-  const deps = { register, forget, waitReviews, stampsOf, stateOf };
+  const deps = {
+    register,
+    forget,
+    waitReviews,
+    stampsOf,
+    stateOf,
+    emit,
+    events,
+  };
   const inner = createAdaptorServer({ fetch: routeApp(deps).fetch }) as Server;
   return new Promise((resolve, reject) => {
     inner.on("error", reject);

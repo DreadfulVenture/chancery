@@ -1,15 +1,16 @@
 // The family's tool surface: one tool surface with a source
 // discriminator; a source does not mint its own tools:
 // watcher_register / watcher_list / watcher_forget, the batched
-// reviewer's wait (watcher_wait_reviews, PRJ-403), and the projection's
-// forgejo_state. Since the split (PRJ-540) the tools hold no kernel and
-// no credential: the schemas and the result strings are the tool
-// surface's own — the inputs' JSON Schema is emitted from the zod
-// contracts beside them, and the register and wait arguments' runtime
-// errors stay the kernel's (the source's normalize owns them; the
-// schema is the host's read of the same shape). The execute handlers
-// proxy to the watcher daemon's local route with the calling session's
-// id.
+// reviewer's wait (watcher_wait_reviews, PRJ-403), the projection's
+// forgejo_state, and the event ingest's pair (watcher_emit /
+// watcher_events, the probe slice). Since the split (PRJ-540) the
+// tools hold no kernel and no credential: the schemas and the result
+// strings are the tool surface's own — the inputs' JSON Schema is
+// emitted from the zod contracts beside them, and the register and
+// wait arguments' runtime errors stay the kernel's (the source's
+// normalize owns them; the schema is the host's read of the same
+// shape). The execute handlers proxy to the watcher daemon's local
+// route with the calling session's id.
 
 // The batched wait's kind: the one the tool arms, served in the Forgejo
 // source's waitKinds and refused by watcher_register.
@@ -87,6 +88,55 @@ const ZWaitInput = z.strictObject({
     ),
 });
 
+// The event-ingest contract (the probe slice): a fixed type verb, the
+// structured subject fields (identity data only — no free text, no
+// title), and the explicit sinks. Buffer-only is empty or omitted
+// sinks.
+const ZEmitInput = z.strictObject({
+  type: z
+    .enum(["review-ready"])
+    .describe(
+      "The event's fixed verb. review-ready: the subject pull request's draft is ready for review and the operator's approval is owed — the review coordinator's event.",
+    ),
+  repo: z
+    .string()
+    .describe("The subject repository as owner/name, e.g. acme/widgets."),
+  pr: z
+    .union([z.string(), z.number()])
+    .describe("The subject pull request's number."),
+  url: z.string().describe("The subject pull request's url."),
+  sinks: z
+    .array(z.enum(["session", "desktop"]))
+    .describe(
+      'The sinks to deliver through, on top of the durable buffer every event lands in: "session" mails the target session (this session by default, or targetSession), "desktop" fires a macOS notification. Omit or pass empty for buffer-only.',
+    )
+    .optional(),
+  targetSession: z
+    .string()
+    .describe(
+      "Optional: the session id the session sink mails, instead of this session. Only with the session sink.",
+    )
+    .optional(),
+});
+
+const ZEventsInput = z.strictObject({
+  repo: z
+    .string()
+    .describe("Optional repository as owner/name to filter by.")
+    .optional(),
+  session: z
+    .string()
+    .describe("Optional emitting session id to filter by.")
+    .optional(),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .describe("Optional row bound, 1-200; 50 by default.")
+    .optional(),
+});
+
 // The JSON Schema the host reads, emitted from a contract. The banner
 // drops off: the tool's schema carries no dialect declaration the
 // others didn't.
@@ -100,6 +150,8 @@ const forgetSchema = inputSchemaOf(ZForgetInput);
 const listSchema = inputSchemaOf(ZListInput);
 const stateSchema = inputSchemaOf(ZStateInput);
 const waitSchema = inputSchemaOf(ZWaitInput);
+const emitSchema = inputSchemaOf(ZEmitInput);
+const eventsSchema = inputSchemaOf(ZEventsInput);
 
 export const createTools = ({ route }) => ({
   registerTool: registerToolOf(route),
@@ -107,6 +159,8 @@ export const createTools = ({ route }) => ({
   forgetTool: forgetToolOf(route),
   waitTool: waitToolOf(route),
   stateTool: stateToolOf(route),
+  emitTool: emitToolOf(route),
+  eventsTool: eventsToolOf(route),
 });
 
 const registerToolOf = (route) => ({
@@ -259,5 +313,47 @@ const waitToolOf = (route) => ({
         })),
       }),
     };
+  },
+});
+
+// The event ingest (the probe slice): the agent's emit, proxied to the
+// daemon's route like the family's other tools. The event is the
+// privacy contract — a fixed type verb and structured subject fields
+// (identity data only); the buffer row is the always-sink, the named
+// sinks ride on top. The answer carries the buffer row's id and each
+// sink's outcome, including the desktop sink's say-so when it cannot
+// fire on a non-darwin host.
+const emitToolOf = (route) => ({
+  name: "watcher_emit",
+  description:
+    "Emit a typed event into the watcher's durable buffer, with optional delivery sinks. The event is structured identity data only — a fixed type verb (review-ready: the subject pull request's draft is ready for review and the operator's approval is owed), the repo, the PR number, and its url; no free text, no title, no body. Every event persists as a timestamped buffer row whatever sinks it names, queryable later via watcher_events; the sinks deliver on top: the session sink mails this session (or targetSession) as chat mail, the desktop sink fires a macOS notification composed from the structured fields — on a non-darwin host it answers that it cannot fire, and the event still buffers. The result carries the row's id and each sink's outcome.",
+  input: emitSchema,
+  execute: async (raw, context) => {
+    const caller = context?.sessionID;
+    if (!caller)
+      throw new Error("watcher_emit: tool context carried no session id");
+    const answer = await route.emit(raw || {}, caller);
+    return { content: JSON.stringify(answer) };
+  },
+});
+
+// The buffer's agent read: the emitted events' recent rows, newest
+// first, the same raw answer the route serves and the future UI will
+// read. Each row's emitter is the session that emitted it, and
+// emittedAt is as stale as it says — a mirror of what happened, not a
+// promise about what is pending.
+const eventsToolOf = (route) => ({
+  name: "watcher_events",
+  description:
+    "Read the watcher's event buffer: the emitted events' recent rows, newest first — each row's type, repo, pr, url, the emitting session (emitter), and emittedAt. This is the record of what was emitted, not of what is still owed. Filter by repo or emitting session, bound the page with limit (at most 200, 50 by default).",
+  input: eventsSchema,
+  execute: async (raw) => {
+    const query = {
+      repo: String(raw?.repo ?? "").trim() || null,
+      session: String(raw?.session ?? "").trim() || null,
+      limit: Number.isInteger(raw?.limit) ? raw.limit : undefined,
+    };
+    const answer = await route.events(query);
+    return { content: JSON.stringify(answer) };
   },
 });

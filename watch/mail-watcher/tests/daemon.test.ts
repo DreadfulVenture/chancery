@@ -4,6 +4,7 @@ import http from "node:http";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { startDaemon } from "../daemon/daemon.ts";
 import { routeClient, routeConfig } from "../route-client.ts";
 
@@ -433,6 +434,184 @@ test("the daemon polls Forgejo, delivers mail through the session API, and keeps
     );
   } finally {
     await daemon?.stop();
+    await forgejo.close();
+    await host.close();
+    if (priorStateHome === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = priorStateHome;
+    if (priorToken === undefined) delete process.env.FORGEJO_TOKEN;
+    else process.env.FORGEJO_TOKEN = priorToken;
+    rmSync(stateHome, { recursive: true, force: true });
+  }
+});
+
+// The event ingest end to end (the probe slice): watcher_emit's route
+// leg against the running daemon — the buffer row lands in the
+// projection's sqlite file before any sink runs, the session sink's
+// mail rides the host's synthetic API, the desktop sink's runner is
+// the test's recorder (no real notification ever fires), and the
+// buffer's route read answers the row back.
+test("watcher_emit buffers the event, mails the session sink, and composes the desktop headline", async () => {
+  const forgejo = await startForgejo();
+  const host = await startFakeHost();
+  const stateHome = mkdtempSync(join(tmpdir(), "watcher-events-e2e-"));
+  mkdirSync(join(stateHome, "opencode"), { recursive: true });
+  writeFileSync(
+    join(stateHome, "opencode", "service.json"),
+    JSON.stringify({ url: host.url, password: HOST_PASSWORD }),
+    { mode: 0o600 },
+  );
+  const priorStateHome = process.env.XDG_STATE_HOME;
+  const priorToken = process.env.FORGEJO_TOKEN;
+  process.env.XDG_STATE_HOME = stateHome;
+  process.env.FORGEJO_TOKEN = TOKEN;
+  const dbPath = join(stateHome, "pr-state.db");
+  const desktopRuns: Array<{ bin: string; args: string[] }> = [];
+
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  let linuxDaemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  try {
+    // The desktop sink's platform predicate is forced on both daemons,
+    // so the suite runs identically on every host: darwin here (the
+    // recorder catches the composed exec), linux on the second daemon
+    // (the say-so, the row still buffering).
+    daemon = await startDaemon({
+      watcherBlock: {
+        forgejoUrl: forgejo.url,
+        pollSeconds: 30,
+        dbPath,
+      },
+      port: 0,
+      webhookPort: 0,
+      desktopRun: async (bin, args) => {
+        desktopRuns.push({ bin, args });
+      },
+      desktopPlatform: "darwin",
+    });
+    const client = routeClient(
+      routeConfig({ options: { watcher: { daemonUrl: daemon.route.url } } }),
+    );
+
+    // Buffer-only first: the row lands, no mail, no notification.
+    const buffered = (await client.emit(
+      {
+        type: "review-ready",
+        repo: "acme/widgets",
+        pr: 83,
+        url: "https://forge.example/acme/widgets/pulls/83",
+      },
+      "ses_target",
+    )) as { ok?: boolean; id?: string; buffered?: boolean };
+    assert.equal(buffered.ok, true);
+    assert.equal(buffered.buffered, true);
+    assert.match(buffered.id ?? "", /^evt-/);
+
+    // Both sinks: the desktop runner recorded the composed headline
+    // (the structured fields, the fixed template), the session sink
+    // mailed the emitting session.
+    const delivered = (await client.emit(
+      {
+        type: "review-ready",
+        repo: "acme/widgets",
+        pr: 83,
+        url: "https://forge.example/acme/widgets/pulls/83",
+        sinks: ["desktop", "session"],
+      },
+      "ses_target",
+    )) as {
+      id?: string;
+      sinks?: Array<{ sink: string; ok: boolean; why?: string }>;
+    };
+    assert.deepEqual(delivered.sinks, [
+      { sink: "desktop", ok: true },
+      { sink: "session", ok: true },
+    ]);
+    assert.equal(desktopRuns.length, 1);
+    assert.equal(desktopRuns[0].bin, "osascript");
+    assert.match(desktopRuns[0].args[1], /review-ready: acme\/widgets#83/);
+    await waitFor(() =>
+      host.mails.some((mail) => mail.sessionID === "ses_target"),
+    );
+    const mail = host.mails.find((mail) => mail.sessionID === "ses_target")!;
+    assert.match(mail.text, /review-ready/);
+    assert.match(mail.text, /acme\/widgets#83/);
+
+    // The buffer's read rides the route: two rows, newest first, the
+    // emitter recorded — the lineage answer. Two emits can share a
+    // millisecond, so the ids are asserted as a set and the stamp
+    // order (the entity's own ordering) is the inequality.
+    const events = (await client.events({
+      repo: "acme/widgets",
+    })) as { rows: Array<Record<string, unknown>> };
+    assert.equal(events.rows.length, 2);
+    assert.deepEqual(
+      [events.rows[0].id, events.rows[1].id].sort(),
+      [buffered.id, delivered.id].sort(),
+    );
+    assert.ok(
+      String(events.rows[0].emittedAt) >= String(events.rows[1].emittedAt),
+    );
+    assert.ok(events.rows.every((row) => row.emitter === "ses_target"));
+
+    // The rows are in the projection's file, the migration chain's
+    // table — read directly, the UI's eventual read path's ground
+    // truth.
+    const file = new DatabaseSync(dbPath);
+    try {
+      const rows = file
+        .prepare("select id, type, emitter from event_buffer order by id")
+        .all() as Array<Record<string, unknown>>;
+      assert.equal(rows.length, 2);
+      assert.ok(rows.every((row) => row.type === "review-ready"));
+    } finally {
+      file.close();
+    }
+
+    // The say-so through the full wiring: a daemon forced non-darwin
+    // answers the desktop sink's refusal named, and the event still
+    // buffers — in its own projection file.
+    const linuxDb = join(stateHome, "pr-state-linux.db");
+    linuxDaemon = await startDaemon({
+      watcherBlock: {
+        forgejoUrl: forgejo.url,
+        pollSeconds: 30,
+        dbPath: linuxDb,
+      },
+      port: 0,
+      webhookPort: 0,
+      desktopRun: async () => {
+        throw new Error("the linux daemon must never exec osascript");
+      },
+      desktopPlatform: "linux",
+    });
+    const linuxClient = routeClient(
+      routeConfig({
+        options: { watcher: { daemonUrl: linuxDaemon.route.url } },
+      }),
+    );
+    const refused = (await linuxClient.emit(
+      {
+        type: "review-ready",
+        repo: "acme/widgets",
+        pr: 83,
+        url: "https://forge.example/acme/widgets/pulls/83",
+        sinks: ["desktop"],
+      },
+      "ses_target",
+    )) as { sinks?: Array<{ sink: string; ok: boolean; why?: string }> };
+    assert.deepEqual(refused.sinks, [
+      {
+        sink: "desktop",
+        ok: false,
+        why: "the desktop sink cannot fire on this host: it is not darwin",
+      },
+    ]);
+    const linuxEvents = (await linuxClient.events({
+      repo: "acme/widgets",
+    })) as { rows: unknown[] };
+    assert.equal(linuxEvents.rows.length, 1);
+  } finally {
+    await daemon?.stop();
+    await linuxDaemon?.stop();
     await forgejo.close();
     await host.close();
     if (priorStateHome === undefined) delete process.env.XDG_STATE_HOME;

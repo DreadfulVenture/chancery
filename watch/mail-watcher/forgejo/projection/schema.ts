@@ -71,3 +71,27 @@ export const watchRegistry = sqliteTable("watch_registry", {
   row: text("row").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
+
+// The emitted-event buffer (the probe slice, 2026-12-07): one row per
+// event an agent's watcher_emit delivered, the always-sink — every
+// event lands here whatever sinks it names, and the future UI reads
+// these rows through the route. A deliberately cheap shape (the
+// operator's probe ruling: rearchitect on what we learn): append-only
+// and unbounded — the projection's other tables do no time-aging
+// either, and retention machinery waits for the UI slice's read
+// patterns. The subject columns are nullable because their
+// requiredness is per type, enforced at the ingest arm, not in the
+// table; today's single type (review-ready) requires all three.
+// Generated migrations apply by name (the chain's journal records
+// them): a shipped migration's directory name never changes — a
+// rename re-runs its DDL against every projection file that applied
+// the old name.
+export const eventBuffer = sqliteTable("event_buffer", {
+  id: text("id").notNull().primaryKey(),
+  type: text("type").notNull(),
+  repo: text("repo"),
+  pr: integer("pr"),
+  url: text("url"),
+  emitter: text("emitter").notNull(),
+  emittedAt: text("emitted_at").notNull(),
+});

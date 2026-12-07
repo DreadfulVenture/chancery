@@ -26,6 +26,8 @@ test("the route answers register/forget/list/state as the kernel and projection 
   const waitCalls: Array<{ kind: unknown; prs: unknown; caller: string }> = [];
   const stampsReads: string[] = [];
   const stateReads: Array<string | null> = [];
+  const emitCalls: Array<{ req: unknown; caller: string }> = [];
+  const eventReads: Array<Record<string, unknown>> = [];
   const route = await startRoute({
     port: 0,
     register: async (req, caller) => {
@@ -86,6 +88,31 @@ test("the route answers register/forget/list/state as the kernel and projection 
         };
       }
       return { repos: repo ? [{ repo }] : [{ repo: "acme/widgets" }] };
+    },
+    emit: async (req, caller) => {
+      emitCalls.push({ req, caller });
+      if (req.type === "mystery")
+        throw new Error(`watcher_emit: type must be one of review-ready`);
+      return {
+        ok: true,
+        id: "evt-fresh",
+        buffered: true,
+        sinks: [{ sink: "desktop", ok: false, why: "not darwin" }],
+      };
+    },
+    events: (query) => {
+      eventReads.push(query);
+      return [
+        {
+          id: "evt-1",
+          type: "review-ready",
+          repo: query.repo ?? "acme/widgets",
+          pr: 83,
+          url: "https://forge.example/acme/widgets/pulls/83",
+          emitter: "ses-caller",
+          emittedAt: "2026-12-07T20:00:00.000Z",
+        },
+      ];
     },
   });
 
@@ -199,6 +226,56 @@ test("the route answers register/forget/list/state as the kernel and projection 
     error: "the pr-state projection is unavailable: the file is gone",
   });
 
+  // Emit: the ingest arm's outcome crosses, with the caller riding the
+  // body; a validation refusal crosses as the arm's own text.
+  const emitted = await client.emit(
+    { type: "review-ready", repo: "acme/widgets", pr: 83, url: "u" },
+    "ses-caller",
+  );
+  assert.deepEqual(emitted, {
+    ok: true,
+    id: "evt-fresh",
+    buffered: true,
+    sinks: [{ sink: "desktop", ok: false, why: "not darwin" }],
+  });
+  assert.deepEqual(emitCalls, [
+    {
+      req: {
+        type: "review-ready",
+        repo: "acme/widgets",
+        pr: 83,
+        url: "u",
+        sessionID: "ses-caller",
+      },
+      caller: "ses-caller",
+    },
+  ]);
+  await assert.rejects(
+    client.emit({ type: "mystery" }, "ses-caller"),
+    /type must be one of review-ready/,
+  );
+
+  // Events: the buffer's raw rows cross, the query's filters riding.
+  const events = await client.events({
+    repo: "acme/widgets",
+    session: "ses-caller",
+    limit: 5,
+  });
+  assert.equal(events.ok, true);
+  assert.equal((events.rows as unknown[]).length, 1);
+  assert.deepEqual(eventReads, [
+    { repo: "acme/widgets", session: "ses-caller", limit: 5 },
+  ]);
+  const eventsBare = await client.events({});
+  assert.equal(eventsBare.ok, true);
+  assert.deepEqual(eventReads[1], { repo: null, session: null, limit: 50 });
+
+  // The route's own page bound: a client asking past the cap gets the
+  // cap — the transport's clamp, the tool schema's refusal being the
+  // named one.
+  await client.events({ limit: 500 });
+  assert.deepEqual(eventReads[2], { repo: null, session: null, limit: 200 });
+
   // Every request carried no credential-shaped header: no
   // authorization, no token, no cookie — the proxy has none to send.
   for (const call of captured) {
@@ -214,7 +291,7 @@ test("the route answers register/forget/list/state as the kernel and projection 
   // The count pins the capture: the credential assertions read the
   // recorded requests, so a transport that stops emitting the request
   // event fails here loudly rather than passing them vacuously.
-  assert.equal(captured.length, 11);
+  assert.equal(captured.length, 16);
 
   await route.close();
 });
@@ -229,6 +306,8 @@ test("the route refuses a request without a session id, an unknown route, and a 
     waitReviews: async () => [],
     stampsOf: async () => [],
     stateOf: async () => ({}),
+    emit: async () => ({}) as never,
+    events: () => [],
   });
   const post = async (path: string, body: string) => {
     const response = await fetch(`${route.url}${path}`, {
@@ -247,6 +326,12 @@ test("the route refuses a request without a session id, an unknown route, and a 
   );
   assert.equal(noBatch.status, 400);
   assert.match(noBatch.json.error, /no prs batch/);
+  const noEmitSession = await post(
+    "/emit",
+    JSON.stringify({ type: "review-ready" }),
+  );
+  assert.equal(noEmitSession.status, 400);
+  assert.match(noEmitSession.json.error, /no session id/);
   const badBody = await post("/register", "{not json");
   assert.equal(badBody.status, 400);
   assert.match(badBody.json.error, /not JSON/);
@@ -265,6 +350,8 @@ test("the route binds loopback only", async () => {
     waitReviews: async () => [],
     stampsOf: async () => [],
     stateOf: async () => ({}),
+    emit: async () => ({}) as never,
+    events: () => [],
   });
   try {
     assert.match(route.url, /^http:\/\/127\.0\.0\.1:/);

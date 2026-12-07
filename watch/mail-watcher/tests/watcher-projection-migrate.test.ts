@@ -149,11 +149,12 @@ test("a fresh state dir boots full-shape and the projection serves", async () =>
           closed_at: null,
         },
       ]);
-      // The chain's journal: both migrations recorded, the boot's
-      // subsequent opens re-run nothing.
+      // The chain's journal: every migration recorded, the boot's
+      // subsequent opens re-run nothing. (Four mirror-chain migrations
+      // plus the event buffer's, the probe slice's.)
       assert.equal(
         reader.rows("select count(*) as n from __drizzle_migrations")[0].n,
-        4,
+        5,
       );
     } finally {
       await cleanup();
@@ -212,7 +213,7 @@ test("a pre-migrator file at the pre-merged_at flavor opens, keeps its rows, and
       new DatabaseSync(dbPath)
         .prepare("select count(*) as n from __drizzle_migrations")
         .get().n,
-      4,
+      5,
     );
   } finally {
     projection.close();

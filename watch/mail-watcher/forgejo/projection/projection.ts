@@ -22,6 +22,7 @@ import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import { CiLog } from "./ci-log.ts";
+import { EventBuffer } from "./event-buffer.ts";
 import { PrState } from "./pr-state.ts";
 import { ReviewLog } from "./review-log.ts";
 
@@ -51,6 +52,7 @@ export function openProjectionDb(path) {
     prState: new PrState({ db }),
     reviewLog: new ReviewLog({ db }),
     ciLog: new CiLog({ db }),
+    eventBuffer: new EventBuffer({ db }),
   });
 }
 
@@ -108,6 +110,11 @@ function projectionOf(file, entities) {
       reviews: entities.reviewLog.board(repo),
       ci: entities.ciLog.board(repo),
     }),
+    // The emitted-event buffer's read (the probe slice): the route's
+    // GET /events answer, the entity's recent rows newest first.
+    events: (query) => entities.eventBuffer.recent(query),
+    // The buffer's write leg: the ingest arm's append, the one row in.
+    eventAppend: (row) => entities.eventBuffer.append(row),
     close: () => {
       if (state.handle === null) return;
       try {

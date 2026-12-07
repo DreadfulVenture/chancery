@@ -67,6 +67,15 @@ export type RouteClient = {
   ) => Promise<Record<string, unknown>>;
   list: (sessionID: string) => Promise<Record<string, unknown>>;
   state: (repo: string | null) => Promise<Record<string, unknown>>;
+  emit: (
+    input: Record<string, unknown>,
+    sessionID: string,
+  ) => Promise<Record<string, unknown>>;
+  events: (query: {
+    repo?: string | null;
+    session?: string | null;
+    limit?: number;
+  }) => Promise<Record<string, unknown>>;
 };
 
 // A route answer the route refused (a bad kind, a claimed watch, a
@@ -147,5 +156,19 @@ export const routeClient = (config: RouteConfig): RouteClient => {
         { method: "GET" },
         timeoutMs,
       ),
+    emit: (input, sessionID) => post("/emit", { ...input, sessionID }),
+    events: (query) => {
+      const params = new URLSearchParams();
+      if (query.repo) params.set("repo", query.repo);
+      if (query.session) params.set("session", query.session);
+      if (query.limit) params.set("limit", String(query.limit));
+      const qs = params.toString();
+      return call(
+        url,
+        `/events${qs ? `?${qs}` : ""}`,
+        { method: "GET" },
+        timeoutMs,
+      );
+    },
   };
 };
