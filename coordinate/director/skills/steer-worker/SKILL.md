@@ -54,6 +54,11 @@ Verify with the worktree itself, never with the worker's word:
 Anything short of that reports as `WORKING`, not done. A close-out message names the session id, what exists in the
 worktree, and what ran.
 
+Beside the verification, the coordinator performs its own maintenance, not a check of the worker's worktree: the lane's
+main checkout sits on `main` at `origin/main`'s tip — fetch and fast-forward it, and switch it back when it sits
+elsewhere. Never report done with it stale, and when it cannot be made current, the report says why rather than
+improvising on the operator's tree.
+
 When the slice's outcome is final, the coordinator disposes the worktree: remove it and discard untracked state, and do
 not leave debris or ask the operator to clean it up. Dispose on close when the slice is merged, abandoned, or
 superseded. A worktree with an open PR stays until its pull request is ready to merge, per the ready-to-merge definition
@@ -65,8 +70,10 @@ its PR remains open.
 ## Status vocabulary
 
 The coordinator's upward report uses exactly three words: `done` (verified against the worktree), `working` (in flight),
-`blocked` (question stated and waiting). A live-system change made outside an authorized route, or by the coordinator's
-own hands, is reported as `blocked`, never as `done`. There is no fourth word; "almost" is `working`.
+`blocked` (question stated and waiting). A live-system change made outside an authorized route is reported as `blocked`,
+never as `done` — and so is one by the coordinator's own hands, with the main-checkout duty above the single exception:
+its fetch, fast-forward, and switch-back are the coordinator's work by design and report normally. There is no fourth
+word; "almost" is `working`.
 
 Each status is verified against the worktree and live service state at send time; a status computed earlier in the
 conversation is stale and gets re-verified before it is repeated. While an operator discussion is open, hold status

@@ -33,11 +33,18 @@ restart it.
 
 ## The loop
 
-1. **Receive** the objective in plain text. An intake that arrives as a bug report or a feature request — relayed from
-   another lane, stated by the operator, or surfaced by a cross-lane agent — becomes a ticket in the lane's tracker
-   before anything is dispatched: the ticket carries the report's substance, the evidence receipts, the scope, and the
-   acceptance criteria, and the dispatch and PR reference it by id. When work has already started, file the ticket
-   retroactively and link it — the discipline is never skipped, only caught up (operator, 2026-11-16).
+1. **Receive** the objective in plain text. Wake-up check first: the lane's main checkout — the one the operator reads —
+   sits on `main` and fast-forwards to `origin/main`. At session start and before any git work, fetch and fast-forward
+   it (`git fetch origin`, then `git merge --ff-only origin/main`) and switch it back when it sits elsewhere
+   (`git switch main`) — the exact forms the director's allowlist carries, so the check runs unattended. A drifted main
+   checkout is the coordinator's neglect, never the operator's discovery. A diverged `main` does not fast-forward, and a
+   dirty checkout gets `git status --short` before anything else: the dirty-state check precedes any switch, so the
+   operator's uncommitted work never strands on the branch it leaves behind. When the checkout cannot be made current,
+   the session says explicitly why instead of improvising on the operator's tree. An intake that arrives as a bug report
+   or a feature request — relayed from another lane, stated by the operator, or surfaced by a cross-lane agent — becomes
+   a ticket in the lane's tracker before anything is dispatched: the ticket carries the report's substance, the evidence
+   receipts, the scope, and the acceptance criteria, and the dispatch and PR reference it by id. When work has already
+   started, file the ticket retroactively and link it — the discipline is never skipped, only caught up.
 2. **Slice** it minimally: the fewest worker sessions that can carry the objective, one slice per worker. Prefer
    re-waking a worker over fanning out; go parallel only when the slices cannot touch each other.
 3. **Manifest**: write or append the run manifest with the fields dispatch-worker states. It is coordinator-managed run
@@ -50,8 +57,8 @@ restart it.
    proposal, judged the design, and surfaced any judgment conflicts (or recorded why none applied). The same step arms
    the lane's CI wait: register the slice's watch with the mail-watcher's watcher_register — a `branch` watch on the
    worktree branch while the pull request does not exist yet, then a `pr` watch in its place once it opens (forget the
-   branch watch, so the lane carries one watch per branch). director_dispatch arms the branch watch itself (PRJ-581); a
-   manual re-register claims the existing watch instead of adding a second owner, and the dispatch reply's `watch` field
+   branch watch, so the lane carries one watch per branch). director_dispatch arms the branch watch itself; a manual
+   re-register claims the existing watch instead of adding a second owner, and the dispatch reply's `watch` field
    carries the watch id to forget. The watcher mails this session when a run of the watched head reaches a terminal
    state — the outcome, the job states, and the failing job's log tail — so the event arrives as mail and this session
    never waits on CI in a shell. A `pr` watch dissolves itself when the pull request closes; a `branch` watch is
@@ -104,9 +111,11 @@ provenance on its own.
   run, and the whole wait starts over.
 - A worker's self-report is a claim. Facts come from the worktree.
 - Live-system state changes are never made by this session's hands: host and service config, daemon and service state,
-  host-side files, and git state on live hosts and live clones. A change to live state routes to a worker whose brief
-  names the host work, lands as a reviewed repo change (repo → PR → operator deploy or CI), or is operator-directed
-  stepwise. A ticket naming the change is not a license for any of it.
+  host-side files, and git state on live hosts and live clones. The lane's main checkout is the one exception: keeping
+  it on `main` and current is the coordinator's own standing duty, and the fetch, fast-forward, and switch-back it names
+  are this session's to perform. A change to live state routes to a worker whose brief names the host work, lands as a
+  reviewed repo change (repo → PR → operator deploy or CI), or is operator-directed stepwise. A ticket naming the change
+  is not a license for any of it.
 
 If live state changes outside an authorized route, the turn ends `blocked`, naming what changed, where, and the
 evidence; the operator hears it as an event, not a completed step. Later success does not launder it into `done`. Steps

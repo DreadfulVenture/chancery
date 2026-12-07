@@ -23,6 +23,9 @@ permission:
     "git log*": allow
     "git show*": allow
     "git branch*": allow
+    "git fetch *": allow
+    "git switch main": allow
+    "git merge --ff-only origin/main": allow
     "opencode run*": allow
     "jq*": allow
 ---
