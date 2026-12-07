@@ -1,11 +1,12 @@
 ---
 name: review-ticket
-description: >-
-  Review a ticket as a buildable spec before anyone writes the code: extract the claims it makes about the tree, verify
+description:
+  "Review a ticket as a buildable spec before anyone writes the code; extract the claims it makes about the tree, verify
   each one against main, trace the blast radius of the code it touches, and land a single markup-able review in a plan
-  file. Tracker-agnostic: load the lens skill for the tracker at hand alongside this skill (the Linear and Jira lenses
-  are the ones written so far). Use when given a ticket URL or identifier and asked to review, evaluate, or sanity-check
-  it, or when the user runs /review-ticket.
+  file. The workflow is tracker-agnostic; load the lens skill for the tracker at hand alongside this skill (the Linear
+  and Jira lenses are the ones written so far). Use when given a ticket URL or identifier and asked to review, evaluate,
+  or sanity-check it, or when the user runs /review-ticket. The skill runs only when the user explicitly asks for a
+  ticket to be reviewed."
 ---
 
 # Review ticket
