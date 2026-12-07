@@ -52,7 +52,7 @@ type RunSpec = {
   html_url: string;
   title: string;
   event: string;
-  duration: string;
+  duration: string | number;
 };
 
 type JobSpec = { id: number; name: string; status: string };
@@ -529,7 +529,9 @@ export const makeRun = (over: Partial<RunSpec>): RunSpec => ({
   html_url: "https://example.invalid/acme/widgets/actions/runs/62",
   title: "watched change",
   event: "pull_request",
-  duration: "24s",
+  // The api's own answer: Forgejo serves the run's duration as int64
+  // nanoseconds (24s of them here).
+  duration: 24_000_000_000,
   ...over,
 });
 

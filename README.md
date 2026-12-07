@@ -314,6 +314,10 @@ provides:
   watched repo is a hand step; the daemon reports a watched repo whose hook is missing.
 - A private, writable state directory for `dbPath`, the pr-state database, and a restart when the secrets file changes.
 
+The forgejo watcher's poll drops trace only at `MEMORY_SPAN_LOG=debug`: the source names them with ops like
+`run.record.unparsed` on the daemon's stderr, and any other level prints none — a watch that stopped waking leaves no
+trace without it.
+
 The other non-memory plugins load the same two ways. The reminders ride the scanned plugins directory like the memory
 plugin — `plan-reminder` and `discovery-reminder` ship as flat files a deployment links out of their packages. The
 director and its Linear ticket resolver are folder packages a deployment wires itself: put the package's store path into

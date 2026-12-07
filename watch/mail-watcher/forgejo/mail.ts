@@ -47,6 +47,22 @@ const runLine = (run) => {
   );
 };
 
+// The run's duration as the mail reads it: the api answers int64
+// nanoseconds, so the human duration is the render ("1m24s"); the rows'
+// string form renders as it arrived.
+const durationText = (duration: string | number): string => {
+  if (typeof duration !== "number") return String(duration);
+  if (!Number.isFinite(duration) || duration < 0) return String(duration);
+  const seconds = duration / 1_000_000_000;
+  if (seconds >= 60) {
+    const minutes = Math.floor(seconds / 60);
+    const rest = Math.round(seconds - minutes * 60);
+    return rest === 60 ? `${minutes + 1}m0s` : `${minutes}m${rest}s`;
+  }
+  if (seconds >= 10) return `${Math.round(seconds)}s`;
+  return `${Math.round(seconds * 10) / 10}s`;
+};
+
 const describeWatch = (watch) =>
   `${watch.kind} ${watch.ref} on ${watch.repo}${
     watch.note ? ` — ${watch.note}` : ""
@@ -162,7 +178,13 @@ export const runEventOf = (run) => ({
       ? [{ kind: "ref", name: "sha", value: run.commit_sha }]
       : []),
     ...(run.duration
-      ? [{ kind: "measure", name: "duration", value: run.duration }]
+      ? [
+          {
+            kind: "measure",
+            name: "duration",
+            value: durationText(run.duration),
+          },
+        ]
       : []),
     ...(Number.isInteger(run.index_in_repo)
       ? [

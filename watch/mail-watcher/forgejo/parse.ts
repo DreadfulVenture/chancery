@@ -27,7 +27,10 @@ const ZRunRow = z.looseObject({
   sha: z.string().optional(),
   title: z.string().optional(),
   html_url: z.string().optional(),
-  duration: z.string().optional(),
+  // The run's duration: the api answers int64 nanoseconds (a number).
+  // The rows' string form stays accepted, and any other shape drops the
+  // leaf and keeps the row — a decorative field never vetoes a verdict.
+  duration: z.union([z.number(), z.string()]).optional().catch(undefined),
   run_number: z.number().optional(),
   index_in_repo: z.number().optional(),
 });

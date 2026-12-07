@@ -464,3 +464,84 @@ test("a pr watch wakes when the base moves under the PR and never on an unchange
     await forgejo.close();
   }
 });
+
+test("a run row's duration arrives as int64 nanoseconds, parses, and wakes", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    // Every started run carries its duration as a number of nanoseconds
+    // (1284000000000 is the twenty-one minutes this row renders).
+    state.runs.set(
+      18197,
+      makeRun({ id: 18197, index_in_repo: 62, duration: 1284000000000 }),
+    );
+    state.jobs.set(18197, [{ id: 108411, name: "changes", status: "success" }]);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "run", repo: "acme/widgets", ref: "18197" },
+          { sessionID: "ses-1" },
+        );
+
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("run 18197 (#62) — success"));
+        assert.ok(fixture.mails[0].text.includes("duration 21m24s"));
+
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.deepEqual(row.delivered, { 18197: true });
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a run row's string duration stays accepted as the second form", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    // A string duration is not the api's own answer, yet a row that
+    // carries one still parses — the decorative leaf never drops a
+    // verdict.
+    state.runs.set(
+      18197,
+      makeRun({ id: 18197, index_in_repo: 62, duration: "24s" }),
+    );
+    state.jobs.set(18197, [{ id: 108411, name: "changes", status: "success" }]);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "run", repo: "acme/widgets", ref: "18197" },
+          { sessionID: "ses-1" },
+        );
+
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("run 18197 (#62) — success"));
+        assert.ok(fixture.mails[0].text.includes("duration 24s"));
+
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.deepEqual(row.delivered, { 18197: true });
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
