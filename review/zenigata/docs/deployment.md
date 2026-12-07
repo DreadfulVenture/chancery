@@ -463,10 +463,13 @@ delays an explicit re-ask. A reviewer session that vanished between attempts sea
 the same failure note; the error comment is never the reply to a gone session, only the reply to a spent budget.
 
 Budget: at most two automatic resume attempts per failed run, then exactly one program error post — `POST /failure`, a
-plain comment with no verdict, never REQUEST_CHANGES, never APPROVED — followed by the chain clearing the pull request's
-pending review request (`DELETE /review-request`), so a failure never leaves the request pending: the pending sweep does
-not keep firing for an answered request, and a fresh re-request generates a new request row the instant re-arm accepts
-without a hold. The claims are reconciled against what the forge holds (below), and the pending sweep stays as the
+plain comment with no verdict, never REQUEST_CHANGES, never APPROVED. The chain clears the pull request's pending review
+request (`DELETE /review-request`) only once that comment posted: a cleared request is an answered one, the pending
+sweep does not keep firing for it, and a fresh re-request generates a new request row the instant re-arm accepts without
+a hold. A comment that failed to post clears nothing — the request stays pending on the forge, the sweep's stamp leg
+holds the generation for its bound and then the sweep fires one fresh run for it (one fire per request generation; the
+identity leg stands the generation down after), and the row stays visible on the status surface until a re-request or a
+verdict answers it. The claims are reconciled against what the forge holds (below), and the pending sweep stays as the
 durable backstop behind all of it. Reviews still fire on a forge review re-request, PR comments trigger nothing, and
 each forge delivery runs at most once — the rearm chain is the bot's own budget on a failed run, not a redelivery
 policy; `ZENIGATA_RETRY_POLICY` (below) still governs replays alone.

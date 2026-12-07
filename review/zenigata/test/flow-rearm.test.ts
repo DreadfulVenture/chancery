@@ -22,6 +22,12 @@ import {
 import type { Harness } from "./helpers.js";
 import { harness, runRecords } from "./flow-helpers.js";
 import { REARM_HOLD_MS } from "../src/rearm.js";
+import {
+  STAMP_LEG_BOUND_PASSES,
+  SWEEP_REQUESTER_LOGIN,
+  type PendingRow,
+  type PendingSweepSummary,
+} from "../src/pending-sweep.js";
 import type { ForgeAdapter } from "../src/contracts/forge.js";
 import {
   ForgeDouble,
@@ -297,8 +303,32 @@ describe("the rearm chain", () => {
   });
 
   it("posts the program's error comment once the resume budget is spent", async () => {
+    // The two forge legs in call order: the clear pairs with the posted
+    // comment, so the comment's call precedes the clear's.
+    const forgeOrder: string[] = [];
     const h = await harness({
       script: [FAILED_REPLY, FAILED_REPLY, FAILED_REPLY],
+      wrapForge: (inner: ForgeDouble): ForgeAdapter => ({
+        getPullRequest: (repo, pr, opts) =>
+          inner.getPullRequest(repo, pr, opts),
+        getPostedReview: (repo, pr, headSha, opts) =>
+          inner.getPostedReview(repo, pr, headSha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: (input) => {
+          forgeOrder.push("comment");
+          return inner.postFailureComment(input);
+        },
+        listOpenPullRequests: (repo, opts) =>
+          inner.listOpenPullRequests(repo, opts),
+        getReviewRequest: (repo, pr, opts) =>
+          inner.getReviewRequest(repo, pr, opts),
+        clearReviewRequest: (repo, pr, opts) => {
+          forgeOrder.push("clear");
+          return inner.clearReviewRequest(repo, pr, opts);
+        },
+      }),
     });
 
     await postReviewEvent(h, { eventId: "evt-c" });
@@ -328,6 +358,8 @@ describe("the rearm chain", () => {
     // state reads nothing pending now.
     expect(h.forge.clearedRequests).toEqual([{ repo: REPO, pr: PR }]);
     expect(await h.forge.getReviewRequest(REPO, PR)).toBeNull();
+    // The pairing's order: the comment landed, then the clear rode it.
+    expect(forgeOrder).toEqual(["comment", "clear"]);
     const response = await fetch(`http://127.0.0.1:${h.handle.port}/metrics`);
     const metrics = await response.text();
     expect(metrics).toContain(
@@ -353,6 +385,117 @@ describe("the rearm chain", () => {
     await h.handle.awaitSettled(fresh.eventId);
     expect(h.sessions.prompts).toHaveLength(4);
     expect(h.forge.postedFailures).toHaveLength(1);
+  });
+
+  it("leaves the pending request standing when the error comment fails to post, and the sweep still fires for it", async () => {
+    // The pending row is seeded the way the sweep meets it in production:
+    // the request predates the journal records the failed runs leave, so
+    // the sweep's stamp leg orders against them, and the seed record's
+    // newer stamp holds the boot pass too.
+    const markerMs = Date.now() - 60_000;
+    const h = await harness({
+      script: [FAILED_REPLY, FAILED_REPLY, FAILED_REPLY, POSTED_REPLY],
+      allowedLogins: `example-user, coworker, ${SWEEP_REQUESTER_LOGIN}`,
+      allowedRepos: REPO,
+      pendingRequests: [
+        {
+          repo: REPO,
+          pr: PR,
+          pending: {
+            requestedBy: ["zenigata"],
+            requestRowId: "row-1",
+            submittedAt: new Date(markerMs).toISOString(),
+          },
+        },
+      ],
+      seedJournal: [
+        {
+          ts: new Date(markerMs + 1_000).toISOString(),
+          type: "review",
+          reviewId: "r-seed",
+          eventId: "evt-seed",
+          repo: REPO,
+          pr: PR,
+          requester: "example-user",
+          phases: [],
+          inlineComments: 0,
+          outcome: "failed",
+          failure: { stage: "intake", message: "the seeded earlier run" },
+        },
+      ],
+      wrapForge: (inner: ForgeDouble): ForgeAdapter => ({
+        getPullRequest: (repo, pr, opts) =>
+          inner.getPullRequest(repo, pr, opts),
+        getPostedReview: (repo, pr, headSha, opts) =>
+          inner.getPostedReview(repo, pr, headSha, opts),
+        getDiff: (repo, pr) => inner.getDiff(repo, pr),
+        postReview: (review, opts) => inner.postReview(review, opts),
+        postReply: (input) => inner.postReply(input),
+        postFailureComment: async () => {
+          throw new Error("the forge refused the comment");
+        },
+        listOpenPullRequests: (repo, opts) =>
+          inner.listOpenPullRequests(repo, opts),
+        getReviewRequest: (repo, pr, opts) =>
+          inner.getReviewRequest(repo, pr, opts),
+        clearReviewRequest: (repo, pr, opts) =>
+          inner.clearReviewRequest(repo, pr, opts),
+      }),
+    });
+
+    await postReviewEvent(h, { eventId: "evt-g" });
+    // Attempt 1 and attempt 2, each drained in turn; the spent budget
+    // then reaches the error post, whose comment the forge refuses.
+    expect(h.handle.rearmSweep()).toBe(1);
+    await h.handle.awaitSettled("rearm-evt-g-1");
+    expect(h.handle.rearmSweep()).toBe(1);
+    await h.handle.awaitSettled("rearm-evt-g-2");
+
+    // The comment never landed, so the clear never ran: the request
+    // stays pending on the forge, the same row the sweep keys on.
+    expect(h.forge.postedFailures).toHaveLength(0);
+    expect(h.forge.clearedRequests).toEqual([]);
+    const stillPending = await h.forge.getReviewRequest(REPO, PR);
+    expect(stillPending).toMatchObject({ requestRowId: "row-1" });
+
+    // The sweep stands behind the standing row: every pass before the
+    // fire reports it (the stamp leg holds the generation for its
+    // bound), and the bound's lift fires one fresh run for it. The
+    // statuses record and the assertions stay outside the walk —
+    // oxlint's no-conditional-expect.
+    const rowOf = (summary: PendingSweepSummary): PendingRow => {
+      const row = summary.rows.find((r) => r.repo === REPO && r.pr === PR);
+      if (row === undefined) {
+        throw new Error(
+          "the pending sweep's summary carries no row for the pull request",
+        );
+      }
+      return row;
+    };
+    const statuses: Array<PendingRow["status"]> = [];
+    for (
+      let pass = 0;
+      pass < STAMP_LEG_BOUND_PASSES + 2 &&
+      statuses[statuses.length - 1] !== "fired";
+      pass += 1
+    ) {
+      statuses.push(rowOf(await h.handle.pendingSweep()).status);
+    }
+    expect(statuses.at(-1)).toBe("fired");
+    expect(statuses.slice(0, -1).every((status) => status === "blocked")).toBe(
+      true,
+    );
+    // The fire is a fresh review run: the sweep event's own generation.
+    await h.handle.awaitSettled("sweep-pinned-row-1");
+    expect(h.sessions.prompts).toHaveLength(4);
+
+    // The identity leg stands the generation down: the row stays on the
+    // forge, and no further pass fires for it.
+    const after = await h.handle.pendingSweep();
+    expect(
+      after.rows.find((r) => r.repo === REPO && r.pr === PR),
+    ).toMatchObject({ status: "blocked", requestRowId: "row-1" });
+    expect(h.sessions.prompts).toHaveLength(4);
   });
 
   it("re-arms instantly when a fresh re-request lands during the hold", async () => {

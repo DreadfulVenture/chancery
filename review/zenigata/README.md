@@ -12,9 +12,10 @@ the reply's final line is the run's outcome for the journal, the runs table, and
 carries no status line, the forged review itself answers: a review that landed counts as posted whatever the reply said.
 A failed run is not the end of a request: the bot re-arms it — up to two resume attempts in the same reviewer session,
 re-prompting with what went wrong, and a moved-head resume folds in the new diff after a ten-minute de-bounce hold. When
-the budget is spent, the program posts one failure comment carrying what the error was and clears the request's pending
-review-request row — a re-request after that re-arms instantly (see `docs/deployment.md`, "The rearm chain and the
-program's error post").
+the budget is spent, the program posts one failure comment carrying what the error was, and once that comment is on the
+pull request the chain clears the request's pending review-request row — a re-request after that re-arms instantly. A
+comment that failed to post clears nothing: the row stays pending and the pending sweep stands behind it (see
+`docs/deployment.md`, "The rearm chain and the program's error post").
 
 ## Architecture
 

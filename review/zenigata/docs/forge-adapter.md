@@ -138,8 +138,9 @@ Clear the pull request's pending review request naming the bot's own login. The 
 is the failed chain's post-exhaust leg (DV-703): after the program's error comment posts, the chain also removes the
 bot's reviewer row from the pull request's requested reviewers, so no pending request survives the failure — the pending
 sweep does not keep firing for an answered request, and a fresh re-request generates a new request row the bot's instant
-re-arm accepts without a hold. Idempotent: nothing pending answers 2xx all the same. The in-tree double implements it
-and the ForgeDouble records the calls.
+re-arm accepts without a hold. The pairing is the bot's discipline: a comment that failed to post clears nothing, and
+the request stays pending for the pending sweep. Idempotent: nothing pending answers 2xx all the same. The in-tree
+double implements it and the ForgeDouble records the calls.
 
 ## What a client abort means
 

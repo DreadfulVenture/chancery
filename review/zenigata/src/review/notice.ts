@@ -60,14 +60,16 @@ export function failureNotice(input: {
  * The program's error post (DV-703): after the resume attempts are
  * spent, the chain posts one failure comment carrying what the error
  * was. Best-effort delivery — a failed post logs, and the run stays
- * journal-only, exactly as before.
+ * journal-only, exactly as before. Answers whether the comment posted:
+ * the chain's pending-request clear pairs with the posted comment, so
+ * this answer is the clear's gate.
  */
 export async function postReviewFailureNotice(
   ctx: Ctx,
   run: HeadMoveRun,
   failure: { stage: string; message: string },
   moved?: { oldHeadSha: string; newHeadSha: string },
-): Promise<void> {
+): Promise<boolean> {
   const body = failureNotice({
     requester: run.requesterLogin,
     failure: {
@@ -84,12 +86,14 @@ export async function postReviewFailureNotice(
     ctx.logger.info(
       `the program posted the failed review chain's error comment for ${run.repo}#${run.pr}`,
     );
+    return true;
   } catch (error) {
     ctx.logger.error(
       `posting the failed review chain's error comment for ${run.repo}#${run.pr} failed; the run stays journal-only: ${
         error instanceof Error ? error.message : String(error)
       }`,
     );
+    return false;
   }
 }
 

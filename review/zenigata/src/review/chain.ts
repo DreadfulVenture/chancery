@@ -45,15 +45,19 @@ const movedHeads = (
 // The budget is spent: the program — never the agent session — posts
 // what the error was. The comment is a failure comment: no verdict,
 // never REQUEST_CHANGES or APPROVED, and the program's own posts never
-// touch postReview. With the comment posted, the chain also clears the
-// pending review request (DV-703's post-exhaust leg): a failure comment
-// does not answer the request on the forge's books, and a request left
-// pending keeps the pending sweep firing and a re-request onto the same
-// reviewer row may never re-key the instant re-arm. The leg is awaited
-// by the chain step (both pieces bounded at the client's own timeout),
-// so a reader of the run's settlement sees the receipts without
-// polling; every failure logs and moves on, the pending sweep the
-// backstop behind it.
+// touch postReview. The pending-request clear pairs with the posted
+// comment (DV-703's post-exhaust leg): a failure comment does not
+// answer the request on the forge's books, so once the comment is on
+// the pull request the chain also clears the pending review request —
+// a fresh re-request then generates a new request row the instant
+// re-arm accepts. A comment that failed to post clears nothing: the
+// request stays pending, the pending sweep stands behind it (one fire
+// per request generation — the identity leg stands the generation down
+// after), and the row stays visible on the status surface until a
+// re-request or a verdict answers it. The leg is awaited by the chain
+// step (both pieces bounded at the client's own timeout), so a reader
+// of the run's settlement sees the receipts without polling; every
+// failure logs and moves on.
 const postChainError = async (
   ctx: Ctx,
   event: { repo: string; pr: number; requesterLogin: string },
@@ -61,22 +65,28 @@ const postChainError = async (
   headSha: string | undefined,
 ): Promise<void> => {
   const movedHead = await readChainHead(ctx, event);
-  await postReviewFailureNotice(
+  const posted = await postReviewFailureNotice(
     ctx,
     { repo: event.repo, pr: event.pr, requesterLogin: event.requesterLogin },
     failure,
     movedHeads(headSha, movedHead),
   );
-  try {
-    await ctx.forge.clearReviewRequest(event.repo, event.pr);
+  if (posted) {
+    try {
+      await ctx.forge.clearReviewRequest(event.repo, event.pr);
+      ctx.logger.info(
+        `the pending review request for ${event.repo}#${event.pr} was cleared with the chain's error comment`,
+      );
+    } catch (error) {
+      ctx.logger.error(
+        `clearing the pending review request for ${event.repo}#${event.pr} failed; the pending sweep stays the backstop: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  } else {
     ctx.logger.info(
-      `the pending review request for ${event.repo}#${event.pr} was cleared with the chain's error comment`,
-    );
-  } catch (error) {
-    ctx.logger.error(
-      `clearing the pending review request for ${event.repo}#${event.pr} failed; the pending sweep stays the backstop: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      `the chain's error comment for ${event.repo}#${event.pr} did not post; the pending review request stays and the pending sweep stands behind it`,
     );
   }
   try {
