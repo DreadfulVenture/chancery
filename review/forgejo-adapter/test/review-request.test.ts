@@ -162,6 +162,25 @@ describe("the pending-sweep routes", () => {
     expect(review.status).toBe(401);
   });
 
+  it("gates the clear route behind bearer auth too", async () => {
+    const { base } = await boot();
+    const res = await fetch(`${base}/review-request?repo=org/repo&pr=1`, {
+      method: "DELETE",
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("clears the pending review request through the forge leg", async () => {
+    const forgejo = makeFakeForgejo();
+    const { base } = await boot(forgejo);
+    const res = await fetch(`${base}/review-request?repo=org/repo&pr=7`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    expect(res.status).toBe(200);
+    expect(forgejo.calls).toContainEqual(["clearReviewRequest", "org/repo", 7]);
+  });
+
   it("serves the open-pull list through the walk", async () => {
     const forgejo = makeFakeForgejo({
       async listOpenPullRequests(repo) {
@@ -333,6 +352,89 @@ describe("ForgejoApiClient against a fake forge", () => {
     // The resolved login is the process's own now: reads without it.
     expect(await client.getReviewRequest("o/r", 1)).toBeNull();
     expect(userReads).toBe(afterFirst);
+  });
+
+  it("clears the pending request against the forge's requested-reviewer removal", async () => {
+    const seen: Array<{ method: string; path: string; body: unknown }> = [];
+    const forge = await serve((req, res) => {
+      const url = new URL(req.url ?? "/", "http://x");
+      if (
+        req.method === "DELETE" &&
+        url.pathname === "/api/v1/repos/o/r/pulls/1/requested_reviewers"
+      ) {
+        let body: unknown = "";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          body = Buffer.concat(chunks).toString("utf8");
+          seen.push({
+            method: "DELETE",
+            path: url.pathname,
+            body: JSON.parse(body),
+          });
+          res.writeHead(204).end();
+        });
+        return;
+      }
+      if (url.pathname === "/api/v1/user") {
+        res.writeHead(200).end(JSON.stringify({ login: "Bot" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    closeForge = forge.close;
+    const client = new ForgejoApiClient({
+      baseUrl: forge.baseUrl,
+      token: "forge-token",
+    });
+    await expect(client.clearReviewRequest("o/r", 1)).resolves.toBeUndefined();
+    // The removal named the adapter's own login — the same login the
+    // pending classification filters by, case-preserved in the body.
+    expect(seen).toEqual([
+      {
+        method: "DELETE",
+        path: "/api/v1/repos/o/r/pulls/1/requested_reviewers",
+        body: { reviewers: ["Bot"] },
+      },
+    ]);
+  });
+
+  it("treats the forge's 404 on the removal as nothing pending, all the same", async () => {
+    const forge = await serve((req, res) => {
+      const url = new URL(req.url ?? "/", "http://x");
+      if (
+        req.method === "DELETE" &&
+        url.pathname === "/api/v1/repos/o/r/pulls/1/requested_reviewers"
+      ) {
+        res.writeHead(404).end("nothing requested");
+        return;
+      }
+      if (url.pathname === "/api/v1/user") {
+        res.writeHead(200).end(JSON.stringify({ login: "bot" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    closeForge = forge.close;
+    const client = new ForgejoApiClient({
+      baseUrl: forge.baseUrl,
+      token: "forge-token",
+    });
+    await expect(client.clearReviewRequest("o/r", 1)).resolves.toBeUndefined();
+  });
+
+  it("refuses the clear named when the forge will not resolve the login", async () => {
+    const forge = await serve((_req, res) => {
+      res.writeHead(500).end();
+    });
+    closeForge = forge.close;
+    const client = new ForgejoApiClient({
+      baseUrl: forge.baseUrl,
+      token: "forge-token",
+    });
+    await expect(client.clearReviewRequest("o/r", 1)).rejects.toThrow(
+      "the adapter login could not be resolved",
+    );
   });
 
   it("walks past a full page: the answer a one-page window would counterfeit", async () => {

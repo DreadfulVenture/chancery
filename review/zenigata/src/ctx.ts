@@ -10,6 +10,7 @@ import type { SessionDriver } from "./contracts/session.js";
 import type { ReviewIndex } from "./journal.js";
 import type { LogRing } from "./log-ring.js";
 import type { Metrics } from "./metrics.js";
+import type { RearmLedger } from "./rearm.js";
 import type { StatusDb } from "./status-db.js";
 
 export interface Logger {
@@ -59,6 +60,12 @@ export interface Ctx {
    * the journal. Writes log and move on when they fail, never throwing.
    */
   statusDb: StatusDb;
+  /**
+   * The re-arm ledger (DV-703): the failed review run's resume chain,
+   * journal-backed and restored at boot. Optional — the unit tests build
+   * harnesses through the server, which always wires it.
+   */
+  rearm?: RearmLedger;
 }
 
 /** The prefix every sink renders a narration message with. */

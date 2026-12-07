@@ -149,6 +149,18 @@ export interface ForgeAdapter {
     pr: number,
     opts?: { signal?: AbortSignal },
   ): Promise<PendingReviewRequest | null>;
+  /**
+   * Clear the pending review request naming the adapter's own login
+   * (DV-703): the failed chain's post-exhaust leg, so the program's
+   * error comment does not leave the request pending and a fresh
+   * re-request generates a new request row the instant re-arm accepts.
+   * Idempotent: nothing pending clears nothing and answers all the same.
+   */
+  clearReviewRequest(
+    repo: string,
+    pr: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<void>;
 }
 
 /**

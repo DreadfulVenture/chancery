@@ -15,6 +15,9 @@ Outbound (bot → adapter, `Authorization: Bearer <ZENIGATA_ADAPTER_TOKEN>`):
 - `GET /review-request?repo=<owner/name>&pr=<n>` → the pending review request naming the bot's own login (200) or 404
   when none is pending
 - `GET /review?repo=<owner/name>&pr=<n>&head=<sha>` → posted review lookup (200) or 404 when none for that head
+- `DELETE /review-request?repo=<owner/name>&pr=<n>` → remove the pending review request naming the bot's own login, the
+  failed chain's post-exhaust clear (DV-703) — the forge leg removes the bot's reviewer row from the pull request's
+  requested reviewers; idempotent (nothing pending answers 2xx all the same)
 - `POST /review` → post review (enforces `expectedHeadSha`, idempotent per `(repo, pr, expectedHeadSha)` as a backstop),
   returns `{reviewCommentId, commentRefs}`
 - `POST /reply` → post reply, returns `{commentId}`

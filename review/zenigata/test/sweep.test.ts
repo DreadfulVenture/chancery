@@ -24,7 +24,7 @@ import type { SessionDriver } from "../src/contracts/session.js";
 import type { Config } from "../src/config.js";
 import type { Logger } from "../src/ctx.js";
 import { makeReply } from "../src/adapters/forge-double.js";
-import { worktreeDirName } from "../src/review.js";
+import { worktreeDirName } from "../src/review/git.js";
 import {
   EVENT_TOKEN,
   happyScript,

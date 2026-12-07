@@ -327,9 +327,14 @@ describe("accepted-start records and the rejected-run surface", () => {
       "boom in setup",
     );
 
-    await waitForAsync(async () => (await h.journal()).length >= 2);
+    // The rejected run's journal writes are fire-and-forget; the settle
+    // seam lands them, so the read below is a fact.
+    await h.handle.journalSettled();
     const records = (await h.journal()) as Array<Record<string, unknown>>;
-    expect(records).toHaveLength(2);
+    // start, the failed run, and the chain's schedule line: the failed
+    // run carries budget, so the dispatch-stage rejection joins the
+    // rearm ledger (DV-703) — no recorded head, so with no hold.
+    expect(records).toHaveLength(3);
     const start = records.find((r) => r.type === "review-start");
     const failed = records.find((r) => r.type === "review");
     expect(start).toMatchObject({
@@ -352,6 +357,24 @@ describe("accepted-start records and the rejected-run surface", () => {
         message: expect.stringContaining("boom in setup"),
       },
     });
+    const scheduled = records.find((r) => r.type === "rearm-scheduled") as
+      | Record<string, unknown>
+      | undefined;
+    expect(scheduled).toMatchObject({
+      type: "rearm-scheduled",
+      repo: REPO,
+      pr: PR,
+      originalEventId: event.eventId,
+      resumeEventId: `rearm-${event.eventId}-1`,
+      attempt: 1,
+      failure: {
+        stage: "dispatch",
+        message: expect.stringContaining("boom in setup"),
+      },
+    });
+    // Nothing parked: the run never reached a session or a worktree.
+    expect(scheduled?.sessionId).toBeUndefined();
+    expect(scheduled?.worktreeDir).toBeUndefined();
     // The error went through the redaction path before any surface.
     const failure = failed?.failure as { message: string } | undefined;
     expect(failure?.message).not.toContain("supersecrettoken");
@@ -620,10 +643,9 @@ describe("accepted-start records and the rejected-run surface", () => {
       await expect(hB.handle.awaitSettled(replay.eventId)).rejects.toThrow(
         "boom on the redelivered re-run",
       );
-      await waitForAsync(async () => {
-        const rows = (await hB.journal()) as Array<Record<string, unknown>>;
-        return rows.length >= 3;
-      });
+      // The rejected run's journal writes are fire-and-forget; the settle
+      // seam lands them, so the read below is a fact.
+      await hB.handle.journalSettled();
 
       const second = makeReviewRequested({
         repo: REPO,
@@ -640,8 +662,9 @@ describe("accepted-start records and the rejected-run surface", () => {
       await hB.handle.awaitSettled(second.eventId);
 
       const records = (await hB.journal()) as Array<Record<string, unknown>>;
-      // start(A), start(replay), failed(replay), skipped(refusal)
-      expect(records).toHaveLength(4);
+      // start(A), start(replay), failed(replay), the failed run's chain
+      // schedule (DV-703), skipped(refusal)
+      expect(records).toHaveLength(5);
       const failed = records.find(
         (r) => r.type === "review" && r.outcome === "failed",
       );
@@ -653,6 +676,15 @@ describe("accepted-start records and the rejected-run surface", () => {
           stage: "dispatch",
           message: expect.stringContaining("boom on the redelivered re-run"),
         },
+      });
+      const scheduled = records.find((r) => r.type === "rearm-scheduled") as
+        | Record<string, unknown>
+        | undefined;
+      expect(scheduled).toMatchObject({
+        type: "rearm-scheduled",
+        originalEventId: replay.eventId,
+        resumeEventId: `rearm-${replay.eventId}-1`,
+        attempt: 1,
       });
       const skipped = records.find(
         (r) => r.type === "review" && r.outcome === "skipped",

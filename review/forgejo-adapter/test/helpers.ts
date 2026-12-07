@@ -107,6 +107,9 @@ export function makeFakeForgejo(
       calls.push(["getReviewRequest", repo, pr]);
       return null;
     },
+    async clearReviewRequest(repo, pr) {
+      calls.push(["clearReviewRequest", repo, pr]);
+    },
   };
   return Object.assign(base, overrides);
 }

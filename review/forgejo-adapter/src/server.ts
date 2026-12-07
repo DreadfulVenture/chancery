@@ -211,6 +211,7 @@ function wireApp(
   app.post("/review", (context) => reviewPost(context, io));
   app.post("/reply", (context) => replyPost(context, io));
   app.post("/failure", (context) => failurePost(context, io));
+  app.delete("/review-request", (context) => reviewRequestDelete(context, io));
   app.post("/webhooks/forgejo", (context) => webhookPost(context, io));
   app.notFound((context) => context.text("not found", 404));
   app.onError((error, context) => {
@@ -339,6 +340,22 @@ async function failurePost(
     return context.text("invalid failure payload", 400);
   }
   await io.deps.forgejo.postFailureComment(parsed.data);
+  return context.text("ok");
+}
+
+// The pending review request's removal (DV-703): the failed chain's
+// post-exhaust clear, so a failure comment never leaves the request
+// pending. Same query contract as the read; 2xx on success, and the
+// adapter's own idempotence answers nothing-pending as success too.
+async function reviewRequestDelete(
+  context: Context<AppEnv>,
+  io: RouteIo,
+): Promise<Response> {
+  const parsed = prQuerySchema.safeParse(queryOf(context, ["repo", "pr"]));
+  if (!parsed.success) {
+    return context.text("invalid query", 400);
+  }
+  await io.deps.forgejo.clearReviewRequest(parsed.data.repo, parsed.data.pr);
   return context.text("ok");
 }
 

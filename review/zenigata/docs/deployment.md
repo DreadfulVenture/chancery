@@ -440,20 +440,36 @@ delivered to the bot's intake. That silence is accepted deliberately (PRJ-493 re
 dead-command reply surface, and the bot posts no instruction teaching the old command's fate. Reviews still fire on a
 forge review re-request — the trigger surface the intake serves — and that is the answer humans eventually read.
 
-## The head-move notice
+## The rearm chain and the program's error post
 
-A review that aborts because the head moved mid-flight is money spent correctly — a paid review of a branch that moved
-under the reviewer is a review of a dead head — but the strand it leaves (a review request that ends in journal silence)
-is not. So a failed run compares its recorded head with the PR's current head at settle (one bounded adapter read), and
-a genuinely moved head posts one failure comment: the requester is mentioned by name, both heads are carried, and the
-body states the re-fire path — the one re-fire wording the reply texts and this notice share. The claim is gated on what
-actually landed: when the forge already holds the bot's review at the recorded head (bookkeeping can settle a run failed
-after the session's post succeeded), the notice skips — the review was delivered, and a "posted nothing" comment would
-sit under the review it denies. The notice fires only for failed runs that recorded a head; a posted run never takes one
-(its review landed — a head move afterwards is a further push, and pushes do not notify), and a skipped run never takes
-one (nothing ran, nothing was spent). It is free to deliver — no review run, no session — and the reads and the post are
-bounded at 30 seconds; a failure of any of them logs and leaves the run journal-only, exactly as before. A requested
-review ends in a review or in a message.
+A failed review run is not the end of its request (DV-703). When a run settles failed and the chain has resume budget
+left, the bot schedules the next attempt in a rearm ledger — one chain per pull request, its state riding journal
+records (`rearm-scheduled`, `rearm-cancelled`) so a restart restores it, and a review record whose event id is a
+scheduled resume id closes the chain. Two holds distinguish the cases:
+
+- **The head moved mid-flight.** The settle tail compares the run's recorded head with the PR's current head (one
+  bounded adapter read); a genuinely moved head holds the resume for ten minutes before it fires, so rapid pushes
+  collapse into one folded attempt. At fire time the resume re-reads the PR shape, rebuilds the per-PR worktree at the
+  current head, and re-prompts the parked reviewer session to fold the new diff in — judge the pull request as it stands
+  now. When the budget is spent on a still-moved head, the program's error comment carries the two heads and the
+  failure.
+- **The head did not move.** The schedule stands with no hold, and the next drain pass re-prompts the parked session
+  with what went wrong.
+
+The drain itself is a server-owned interval that hands due entries back into the pipeline; nothing inside a run sleeps,
+and a review slot is never held for a hold. A fresh review request — the forge's re-request webhook or the pending
+sweep's fire — cancels a live chain the moment the pipeline accepts it and re-arms instantly: the held de-bounce never
+delays an explicit re-ask. A reviewer session that vanished between attempts seat-falls back to a fresh session carrying
+the same failure note; the error comment is never the reply to a gone session, only the reply to a spent budget.
+
+Budget: at most two automatic resume attempts per failed run, then exactly one program error post — `POST /failure`, a
+plain comment with no verdict, never REQUEST_CHANGES, never APPROVED — followed by the chain clearing the pull request's
+pending review request (`DELETE /review-request`), so a failure never leaves the request pending: the pending sweep does
+not keep firing for an answered request, and a fresh re-request generates a new request row the instant re-arm accepts
+without a hold. The claims are reconciled against what the forge holds (below), and the pending sweep stays as the
+durable backstop behind all of it. Reviews still fire on a forge review re-request, PR comments trigger nothing, and
+each forge delivery runs at most once — the rearm chain is the bot's own budget on a failed run, not a redelivery
+policy; `ZENIGATA_RETRY_POLICY` (below) still governs replays alone.
 
 ## The degenerate-review guard
 

@@ -37,6 +37,18 @@ const FAMILIES: Array<CounterDef | HistogramDef> = [
   },
   {
     kind: "counter",
+    name: "zenigata_review_resumes_total",
+    help: "Resume runs the rearm ledger dispatched, by repository (DV-703).",
+    labels: ["repo"],
+  },
+  {
+    kind: "counter",
+    name: "zenigata_review_error_posts_total",
+    help: "Error comments the program posted when a chain's resume budget spent (DV-703).",
+    labels: ["repo"],
+  },
+  {
+    kind: "counter",
     name: "zenigata_replies_total",
     help: "Replies processed, by repository.",
     labels: ["repo"],

@@ -10,6 +10,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { ForgeEvent } from "./contracts/forge.js";
+import type { RearmEntry, RearmLedger } from "./rearm.js";
 import {
   appendJournal,
   journalPath,
@@ -22,7 +23,8 @@ import { skipReply } from "./replies.js";
 import { skipReview } from "./review.js";
 import type { Ctx, Logger } from "./ctx.js";
 import type { LiveSessions } from "./status.js";
-import { runReview } from "./review.js";
+import { runReview, runReviewResume } from "./review.js";
+import { dispatchFailureOf, stepReviewFailureChain } from "./review/chain.js";
 import { runReply } from "./replies.js";
 
 export type ReviewRequestedEvent = Extract<
@@ -174,6 +176,8 @@ export class EventPipeline {
     private readonly logger: Logger,
     private readonly reviewPipeline: typeof runReview = runReview,
     private readonly replyPipeline: typeof runReply = runReply,
+    /** The re-arm ledger (DV-703): the accept path cancels a live chain; the drain's dispatches arrive at processResume. */
+    private readonly rearm?: RearmLedger,
   ) {}
 
   /** Whether this boot accepted an event with this id (the status source's gate). */
@@ -413,6 +417,66 @@ export class EventPipeline {
     );
   }
 
+  /**
+   * A chain whose run rejected before its own settlement joins the
+   * rearm ledger (DV-703): the dispatch stage's failure carries no
+   * recorded head, so a budgeted schedule stands at once and a spent
+   * budget posts the program's error comment. Replies join no chain.
+   * Fire-and-forget: this surface must never add an unhandled rejection
+   * of its own.
+   */
+  private chainRejectedRun(
+    event: ReviewRequestedEvent | ReplyEvent,
+    error: unknown,
+    spentAttempts: number,
+    originalEventId: string,
+  ): void {
+    if (event.kind !== "review_requested") {
+      return;
+    }
+    void stepReviewFailureChain(
+      this.ctx,
+      event,
+      dispatchFailureOf(error),
+      spentAttempts,
+      originalEventId,
+    ).catch((chainError: unknown) => {
+      this.logger.error(
+        `the rearm chain step for ${event.repo}#${event.pr} failed; the run stays journal-only: ${
+          chainError instanceof Error ? chainError.message : String(chainError)
+        }`,
+      );
+    });
+  }
+
+  /**
+   * The accepted review's dispatch: one limiter slot, the accepted-start
+   * trail, the settled-map entry, and the rejection surface whose chain
+   * step the caller shapes. Both accept paths (a forge delivery and a
+   * rearm dispatch) share it.
+   */
+  private dispatchReviewRun(
+    event: ReviewRequestedEvent,
+    runner: (ctx: Ctx, event: ReviewRequestedEvent) => Promise<unknown>,
+    chainError: (error: unknown) => void,
+  ): void {
+    const key = `${event.repo}#${event.pr}`;
+    this.reviewsInFlight.add(key);
+    this.journalReviewStart(event);
+    const work = this.reviewLimiter
+      .run(() => runner(this.ctx, event))
+      .then(() => ({ repo: event.repo, pr: event.pr }))
+      .finally(() => {
+        this.reviewsInFlight.delete(key);
+        this.live.release(event.eventId);
+      });
+    work.catch((error) => {
+      this.journalFailedRun(event, error);
+      chainError(error);
+    });
+    this.trackSettled(event.eventId, work);
+  }
+
   processReview(event: ReviewRequestedEvent): void {
     const key = `${event.repo}#${event.pr}`;
     if (this.reviewsInFlight.has(key)) {
@@ -437,25 +501,67 @@ export class EventPipeline {
       this.skipReviewEvent(event, "the review queue is full");
       return;
     }
-    this.reviewsInFlight.add(key);
-    this.journalReviewStart(event);
-    const work = this.reviewLimiter
-      .run(() => this.reviewPipeline(this.ctx, event))
-      .then(() => ({ repo: event.repo, pr: event.pr }))
-      .finally(() => {
-        this.reviewsInFlight.delete(key);
-        // The run settled; its journal record is the only truth now.
-        this.live.release(event.eventId);
-      });
-    // The catch journals the failed run (the pipeline never reached its
-    // own settlement record) and logs it loud; the rejection itself still
-    // flows to the settled map, so awaitSettled sees it.
-    work.catch((error) => {
-      this.journalFailedRun(event, error);
-    });
-    this.trackSettled(event.eventId, work);
+    // The accept moment (DV-703): a fresh review request — a webhook
+    // re-request or a sweep fire — cancels any live re-arm chain for
+    // this pull request and re-arms instantly through this very run.
+    this.rearm?.cancel(
+      event.repo,
+      event.pr,
+      `a fresh review request (event ${event.eventId}) replaced the chain`,
+    );
+    this.dispatchReviewRun(
+      event,
+      (ctx, ev) => this.reviewPipeline(ctx, ev),
+      (error) => this.chainRejectedRun(event, error, 0, event.eventId),
+    );
   }
 
+  /**
+   * The rearm ledger's dispatch (DV-703): one resume run for a chain's
+   * entry, deduplicated and slotted like any review run, under the
+   * synthesized event id the entry carries. A deferred answer (a review
+   * in flight, the queue full) re-arms the entry for the next tick
+   * rather than dropping it; the ledger re-parks on the false return.
+   */
+  processResume(entry: RearmEntry): boolean {
+    const event: ReviewRequestedEvent = {
+      kind: "review_requested",
+      eventId: entry.resumeEventId,
+      repo: entry.repo,
+      pr: entry.pr,
+      requesterLogin: entry.requester,
+      commentId: "",
+      text: "",
+    };
+    const key = `${event.repo}#${event.pr}`;
+    if (this.reviewsInFlight.has(key)) {
+      this.logger.info(
+        `the resume run for ${key} waits behind a review in flight; the entry re-arms next tick`,
+      );
+      return false;
+    }
+    if (this.reviewLimiter.pending >= MAX_REVIEW_WAITERS) {
+      this.logger.info(
+        `the resume run for ${key} finds the review queue full; the entry re-arms next tick`,
+      );
+      return false;
+    }
+    this.ctx.metrics.inc("zenigata_review_resumes_total", {
+      repo: event.repo,
+    });
+    this.dispatchReviewRun(
+      event,
+      (ctx, ev) => runReviewResume(ctx, ev, entry),
+      (error) =>
+        this.chainRejectedRun(
+          event,
+          error,
+          entry.attempt,
+          entry.originalEventId,
+        ),
+    );
+    return true;
+  }
   processReply(event: ReplyEvent): void {
     const key = `${event.repo}#${event.pr}#${event.inReplyTo}`;
     if (this.repliesInFlight.has(key)) {
@@ -491,6 +597,7 @@ export class EventPipeline {
     // rejection itself still flows to the settled map.
     work.catch((error) => {
       this.journalFailedRun(event, error);
+      this.chainRejectedRun(event, error, 0, event.eventId);
     });
     this.trackSettled(event.eventId, work);
   }

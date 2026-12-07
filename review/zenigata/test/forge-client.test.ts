@@ -173,4 +173,37 @@ describe("ForgeAdapterClient HTTP surface", () => {
       await adapter.close();
     }
   });
+
+  it("clears the pending review request with the DELETE leg", async () => {
+    const seen: Array<{ method?: string; url?: string }> = [];
+    const adapter = await serve((req, res) => {
+      seen.push({ method: req.method, url: req.url });
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+    });
+    try {
+      await expect(
+        client(adapter.baseUrl).clearReviewRequest("org/repo", 1),
+      ).resolves.toBeUndefined();
+      expect(seen).toEqual([
+        { method: "DELETE", url: "/review-request?repo=org%2Frepo&pr=1" },
+      ]);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("treats a 404 on the clear as nothing pending, all the same", async () => {
+    const adapter = await serve((_req, res) => {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("no pending review request");
+    });
+    try {
+      await expect(
+        client(adapter.baseUrl).clearReviewRequest("org/repo", 1),
+      ).resolves.toBeUndefined();
+    } finally {
+      await adapter.close();
+    }
+  });
 });

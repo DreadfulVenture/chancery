@@ -461,8 +461,8 @@ describe("review flow", () => {
     const message =
       (records[0]?.failure as { message?: string } | undefined)?.message ?? "";
     expect(message).toContain("Here is my opinion");
-    // One prompt: a re-prompt would re-run the whole review, so none
-    // is sent.
+    // One prompt so far: the resume rides the rearm ledger, and this
+    // scenario drives no drain pass.
     expect(h.sessions.prompts).toHaveLength(1);
   });
 
@@ -504,13 +504,15 @@ describe("review flow", () => {
     await postReviewEvent(h);
 
     // The session's own report is what settles the run; the degenerate
-    // post it left behind rides the record as evidence and the counter.
+    // post it left behind rides the record as evidence and the counter,
+    // and the failure names it.
     const records = await runRecords(h);
     expect(records[0]).toMatchObject({
       outcome: "failed",
       failure: {
         stage: "bookkeeping",
-        message: "the session reported the review failed",
+        message:
+          "the landed review is degenerate: verdict REQUEST_CHANGES with an empty body and no inline comments",
       },
       verdict: "REQUEST_CHANGES",
       inlineComments: 0,
@@ -523,7 +525,8 @@ describe("review flow", () => {
     expect(metrics).toContain(
       `zenigata_degenerate_reviews_total{repo="${REPO}"} 1`,
     );
-    // The failed run posts no head-move notice at an unmoved head.
+    // The failed run posts nothing at an unmoved head; its response is
+    // the chain's scheduled resume, not a comment.
     expect(h.forge.postedFailures).toHaveLength(0);
   });
 
@@ -567,7 +570,8 @@ describe("review flow", () => {
       `zenigata_degenerate_reviews_total{repo="${REPO}"} 1`,
     );
     // The degenerate post stays on the forge — the bot removes nothing —
-    // and the failed run posts no head-move notice at an unmoved head.
+    // and the failed run posts nothing at an unmoved head: its response
+    // is the chain's scheduled resume, not a comment.
     expect(h.forge.postedReviews).toHaveLength(1);
     expect(h.forge.postedFailures).toHaveLength(0);
   });
@@ -722,7 +726,7 @@ describe("review flow", () => {
     );
   });
 
-  it("delivers the head-move notice when a failed run's head moved mid-flight", async () => {
+  it("schedules a held resume when a failed run's head moved mid-flight", async () => {
     const movedSha = "b".repeat(40);
     // The intake read returns the seeded shape; every later read — the
     // settle-time comparison — sees the moved head.
@@ -740,20 +744,37 @@ describe("review flow", () => {
         postReview: (review, opts) => inner.postReview(review, opts),
         postReply: (input) => inner.postReply(input),
         postFailureComment: (input) => inner.postFailureComment(input),
+        clearReviewRequest: (repo, pr, opts) =>
+          inner.clearReviewRequest(repo, pr, opts),
       }),
     });
 
-    await postReviewEvent(h);
+    await postReviewEvent(h, { eventId: "evt-move" });
 
-    expect(h.forge.postedFailures).toHaveLength(1);
-    const notice = h.forge.postedFailures[0];
-    expect(notice.body).toContain("@example-user");
-    expect(notice.body).toContain(h.fixture.headSha);
-    expect(notice.body).toContain(movedSha);
-    expect(notice.body).toContain("forge review re-request");
-    expect(notice.body).toContain("runs at most once");
+    // The failed run's chain schedules the resume with the de-bounce
+    // hold and posts nothing itself; folding the new diff is the
+    // resume's job (DV-703).
     const records = await runRecords(h);
     expect(records[0]).toMatchObject({ outcome: "failed" });
+    expect(h.forge.postedFailures).toHaveLength(0);
+    const journal = (await h.journal()) as Array<Record<string, unknown>>;
+    const scheduled = journal.find(
+      (line) => line.type === "rearm-scheduled",
+    ) as Record<string, unknown> | undefined;
+    expect(scheduled).toMatchObject({
+      type: "rearm-scheduled",
+      repo: REPO,
+      pr: PR,
+      originalEventId: "evt-move",
+      resumeEventId: "rearm-evt-move-1",
+      attempt: 1,
+      headSha: h.fixture.headSha,
+      failure: { stage: "bookkeeping" },
+    });
+    // The hold is the de-bounce window: ten minutes from the schedule.
+    expect(Date.parse(scheduled?.holdUntil as string)).toBeGreaterThan(
+      Date.now() + 9 * 60 * 1000,
+    );
   });
 
   it("posts nothing when a failed run's head did not move", async () => {
@@ -766,7 +787,7 @@ describe("review flow", () => {
     expect(h.forge.postedFailures).toHaveLength(0);
   });
 
-  it("skips the notice when the forge holds the bot's review at the recorded head", async () => {
+  it("reconciles as posted over a moved head when the review landed at the recorded head", async () => {
     const movedSha = "b".repeat(40);
     const h = await harness({
       script: [FAILED_REPLY],
@@ -782,6 +803,8 @@ describe("review flow", () => {
         postReview: (review, opts) => inner.postReview(review, opts),
         postReply: (input) => inner.postReply(input),
         postFailureComment: (input) => inner.postFailureComment(input),
+        clearReviewRequest: (repo, pr, opts) =>
+          inner.clearReviewRequest(repo, pr, opts),
       }),
     });
     // The session's post succeeded though the record went on to settle
@@ -800,7 +823,14 @@ describe("review flow", () => {
     await postReviewEvent(h);
 
     const records = await runRecords(h);
-    expect(records[0]).toMatchObject({ outcome: "failed" });
+    // The landed review at the run's head reconciles the run as posted
+    // (DV-703): the session's failed report loses to the forge's truth,
+    // and the run posts nothing.
+    expect(records[0]).toMatchObject({
+      outcome: "posted",
+      reconciled: true,
+      verdict: "REQUEST_CHANGES",
+    });
     expect(h.forge.postedFailures).toHaveLength(0);
   });
 
@@ -820,6 +850,8 @@ describe("review flow", () => {
         postReview: (review, opts) => inner.postReview(review, opts),
         postReply: (input) => inner.postReply(input),
         postFailureComment: (input) => inner.postFailureComment(input),
+        clearReviewRequest: (repo, pr, opts) =>
+          inner.clearReviewRequest(repo, pr, opts),
       }),
     });
     // The session's own post, seeded before the event fires: the
@@ -886,6 +918,8 @@ describe("review flow", () => {
         postReview: (review, opts) => inner.postReview(review, opts),
         postReply: (input) => inner.postReply(input),
         postFailureComment: (input) => inner.postFailureComment(input),
+        clearReviewRequest: (repo, pr, opts) =>
+          inner.clearReviewRequest(repo, pr, opts),
       }),
     });
 

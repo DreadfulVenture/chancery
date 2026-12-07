@@ -49,6 +49,11 @@ import {
   type PendingSweepSummary,
   type PendingSweeper,
 } from "./pending-sweep.js";
+import {
+  REARM_DRAIN_MS,
+  createRearmLedger,
+  type RearmLedger,
+} from "./rearm.js";
 import { EventPipeline } from "./pipeline.js";
 import { IntakeServer } from "./http/app.js";
 import { SurfaceRoute } from "./http/surface.js";
@@ -83,6 +88,13 @@ export interface ServerDeps {
   sweepClock?: Clock;
   sweepDisposeTimeoutMs?: number;
   /**
+   * Test seam for the rearm ledger's hold compare (DV-703): production
+   * leaves it unset and the ledger reads the system clock. Only the
+   * ledger binds to it — the run timing stays on the system clock — so
+   * a test clock past a scheduled hold fires the resume without waiting.
+   */
+  rearmClock?: Clock;
+  /**
    * The narration ring the human page's log tail renders from (PRJ-461).
    * Production callers leave it unset and the server owns one; index.ts
    * passes the same ring the unit's console sink feeds, so a narration
@@ -111,9 +123,15 @@ export interface ServerHandle {
    */
   pendingSweep(): Promise<PendingSweepSummary>;
   /**
-   * Awaits the pipeline's fire-and-forget journal writes in flight — the
-   * accepted-start trail and the dispatch-stage failure records — so a
-   * reader of the journal file awaits this instead of polling it (DV-703).
+   * One rearm drain over the live chains on demand (the interval timer
+   * calls the same drain for the same ledger); a test seam as much as a
+   * handle surface (DV-703).
+   */
+  rearmSweep(): number;
+  /**
+   * Awaits the fire-and-forget journal writes in flight — the ledger's
+   * chain rows and the pipeline's trail — so a reader of the journal
+   * file awaits this instead of polling it (DV-703).
    */
   journalSettled(): Promise<void>;
   close(): Promise<void>;
@@ -158,13 +176,29 @@ export async function startServer(
     `intake listening on port ${port} (state dir ${config.stateDir})`,
   );
 
+  return serverHandle(server, port, boot, timers);
+}
+
+// The handle: the server's own pieces plus the on-demand sweep seams,
+// the settled-map read, and the fire-and-forget journal drain.
+function serverHandle(
+  server: IntakeServer,
+  port: number,
+  boot: BootWorld,
+  timers: NodeJS.Timeout[],
+): ServerHandle {
   return {
     server: server.http,
     port,
     awaitSettled: (eventId) => boot.pipeline.awaitSettled(eventId),
     sweep: () => boot.sweeper.sweepOnce(),
     pendingSweep: () => boot.pendingSweeper.sweepOnce(),
-    journalSettled: () => boot.pipeline.drainJournalWrites(),
+    rearmSweep: () => boot.rearm.sweepOnce(),
+    journalSettled: () =>
+      Promise.all([
+        boot.rearm.flush(),
+        boot.pipeline.drainJournalWrites(),
+      ]).then(() => undefined),
     close: serverClose(server, timers, boot.statusDb),
   };
 }
@@ -227,12 +261,25 @@ function statusSource(
   });
 }
 
-async function serverBoot(
+// The rearm ledger's boot piece (DV-703): the ledger over the injected
+// (or system) clock, its dispatch late-bound to the pipeline under
+// construction.
+function bootRearmLedger(
   config: Config,
   deps: ServerDeps,
-  logRing: LogRing,
   logger: Logger,
-): Promise<{
+  pipeline: () => EventPipeline | undefined,
+): RearmLedger {
+  return createRearmLedger({
+    stateDir: config.stateDir,
+    clock: deps.rearmClock ?? systemClock,
+    logger,
+    dispatch: (entry) => pipeline()?.processResume(entry) ?? false,
+  });
+}
+
+// The boot's whole world, as the handle and the timers read it.
+interface BootWorld {
   pipeline: EventPipeline;
   surface: SurfaceRoute;
   liveSessions: LiveSessions;
@@ -241,7 +288,15 @@ async function serverBoot(
   sweeper: Sweeper;
   bootSweep: Promise<SweepSummary>;
   pendingSweeper: PendingSweeper;
-}> {
+  rearm: RearmLedger;
+}
+
+async function serverBoot(
+  config: Config,
+  deps: ServerDeps,
+  logRing: LogRing,
+  logger: Logger,
+): Promise<BootWorld> {
   await mkdir(config.stateDir, { recursive: true });
   await mkdir(config.worktreesDir, { recursive: true });
   // One walk feeds both consumers of the boot journal: the posted-comment
@@ -249,6 +304,12 @@ async function serverBoot(
   const bootLines = await walkJournal(journalPath(config.stateDir), logger);
   const index = indexFromJournal(bootLines, logger);
   const statusDb = bootProjection(config, logger, bootLines);
+  // The rearm ledger (DV-703) restores the failed runs' live resume
+  // chains from this boot's own walk, before any resume can dispatch;
+  // the drain timer takes the restored entries from here.
+  let pipeline: EventPipeline | undefined;
+  const rearm = bootRearmLedger(config, deps, logger, () => pipeline);
+  rearm.restore(bootLines);
   const runtime = await runtimeAssembly(
     config,
     deps,
@@ -256,18 +317,19 @@ async function serverBoot(
     logger,
     index,
     statusDb,
+    rearm,
   );
-  const { pipeline, surface, liveSessions } = runtime;
-  const sweeper = retentionSweeper(config, deps, logger, surface);
-  const pendingSweeper = createPendingSweeper({
+  pipeline = runtime.pipeline;
+  const { pipeline: wiredPipeline, surface, liveSessions } = runtime;
+  const { sweeper, pendingSweeper } = bootSweeps(
     config,
-    forge: deps.forge,
-    fire: (event) => pipeline.processReview(event),
+    deps,
     logger,
-    clock: systemClock,
-  });
+    runtime.pipeline,
+    surface,
+  );
   return {
-    pipeline,
+    pipeline: wiredPipeline,
     surface,
     liveSessions,
     statusDb,
@@ -275,6 +337,39 @@ async function serverBoot(
     sweeper,
     bootSweep: bootSweepOnce(sweeper, bootLines, logger),
     pendingSweeper,
+    rearm,
+  };
+}
+
+// The two sweeps over the booted world (PRJ-382 and DV-620): the
+// retention sweeper (its window compare on the injected-or-system
+// clock, its transcript invalidation on a session gone) and the pending
+// sweeper (its fires riding the pipeline's own review fan-out).
+function bootSweeps(
+  config: Config,
+  deps: ServerDeps,
+  logger: Logger,
+  pipeline: EventPipeline,
+  surface: SurfaceRoute,
+): { sweeper: Sweeper; pendingSweeper: PendingSweeper } {
+  return {
+    sweeper: createSweeper({
+      config,
+      sessions: deps.sessions,
+      logger,
+      clock: deps.sweepClock ?? systemClock,
+      disposeTimeoutMs: deps.sweepDisposeTimeoutMs,
+      onSessionGone: (sessionId) => {
+        surface.invalidateTranscript(sessionId);
+      },
+    }),
+    pendingSweeper: createPendingSweeper({
+      config,
+      forge: deps.forge,
+      fire: (event) => pipeline.processReview(event),
+      logger,
+      clock: systemClock,
+    }),
   };
 }
 
@@ -292,6 +387,7 @@ async function runtimeAssembly(
   logger: Logger,
   index: ReviewIndex,
   statusDb: StatusDb,
+  rearm: RearmLedger,
 ): Promise<{
   pipeline: EventPipeline;
   surface: SurfaceRoute;
@@ -311,6 +407,7 @@ async function runtimeAssembly(
     index,
     tracker: liveSessions,
     statusDb,
+    rearm,
   };
   return {
     pipeline: new EventPipeline(
@@ -319,6 +416,7 @@ async function runtimeAssembly(
       logger,
       deps.runReview,
       deps.runReply,
+      rearm,
     ),
     surface: new SurfaceRoute({
       statusDb,
@@ -331,31 +429,6 @@ async function runtimeAssembly(
     }),
     liveSessions,
   };
-}
-
-// The retention sweeper (PRJ-382): retired work, its window compare on
-// the injected-or-system clock. The boot pass reuses this boot's walk —
-// the walked lines are the pre-restart candidates — and the hourly timer
-// re-scans the file. The transcript cache's invalidation hand: the sweep
-// reporting a session gone is the one moment the composed view can
-// change, so the entry drops and the next page view re-reads (the gone
-// note lands instead of a stale transcript).
-function retentionSweeper(
-  config: Config,
-  deps: ServerDeps,
-  logger: Logger,
-  surface: SurfaceRoute,
-): Sweeper {
-  return createSweeper({
-    config,
-    sessions: deps.sessions,
-    logger,
-    clock: deps.sweepClock ?? systemClock,
-    disposeTimeoutMs: deps.sweepDisposeTimeoutMs,
-    onSessionGone: (sessionId) => {
-      surface.invalidateTranscript(sessionId);
-    },
-  });
 }
 
 function bootProjection(
@@ -481,6 +554,26 @@ function bootPendingSweepPass(
     });
 }
 
+// The rearm drain (DV-703): due resumes dispatch into the pipeline the
+// way the pending sweep's fires do — no run holds a slot while it waits.
+// The drain is sync over the ledger (its journal writes carry their own
+// catch), and the timer rides the server's lifetime.
+function startRearmDrain(ledger: RearmLedger, logger: Logger): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    try {
+      ledger.sweepOnce();
+    } catch (error) {
+      logger.error(
+        `the rearm drain failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }, REARM_DRAIN_MS);
+  timer.unref();
+  return timer;
+}
+
 // Both sweeps' background wiring: the pending boot pass rides unawaited
 // (its forge reads are bounded per read, and an outage at boot must not
 // delay the intake's readiness; the in-flight guard and the journal gate
@@ -490,6 +583,7 @@ function startSweeperTimers(
     bootLines: JournalLine[];
     sweeper: Sweeper;
     pendingSweeper: PendingSweeper;
+    rearm: RearmLedger;
   },
   logger: Logger,
 ): NodeJS.Timeout[] {
@@ -497,5 +591,6 @@ function startSweeperTimers(
   return [
     startSweepTimer(boot.sweeper, logger),
     startPendingSweepTimer(boot.pendingSweeper, logger),
+    startRearmDrain(boot.rearm, logger),
   ];
 }

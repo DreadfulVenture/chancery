@@ -95,6 +95,15 @@ export interface ForgejoClient {
     repo: string,
     pr: number,
   ): Promise<ForgejoPendingReviewRequest | null>;
+  /**
+   * Remove the pending review request naming the adapter's own login
+   * (DV-703): the forge leg the failed chain's post-exhaust clear pairs
+   * with, so a failure comment never leaves the request pending. A
+   * login the forge will not resolve leaves the removal unaddressable —
+   * the call refuses named instead of clearing blind. Idempotent over
+   * nothing pending.
+   */
+  clearReviewRequest(repo: string, pr: number): Promise<void>;
 }
 
 export class ForgejoHttpError extends Error {
@@ -723,6 +732,38 @@ export class ForgejoApiClient implements ForgejoClient {
         body: JSON.stringify({ body }),
       },
     );
+  }
+
+  async clearReviewRequest(repo: string, pr: number): Promise<void> {
+    const { owner, name } = splitRepo(repo);
+    // The removal names the adapter's own reviewer row (the same login
+    // the pending classification filters by); a login the forge will
+    // not name leaves the row unaddressable, so the call refuses named
+    // instead of clearing blind.
+    const login = await this.getAuthenticatedLogin();
+    if (!login) {
+      throw new Error(
+        "the adapter login could not be resolved; the pending review request cannot be cleared",
+      );
+    }
+    try {
+      await this.apiRequest(
+        `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${pr}/requested_reviewers`,
+        {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reviewers: [login] }),
+        },
+      );
+    } catch (error) {
+      // 404 means the named reviewer is not on the requested list —
+      // nothing pending for this login: the clear is idempotent and
+      // answers all the same.
+      if (error instanceof ForgejoHttpError && error.status === 404) {
+        return;
+      }
+      throw error;
+    }
   }
 }
 

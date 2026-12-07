@@ -170,7 +170,12 @@ export interface ReviewRecord {
   comments?: InlineComment[];
   /** The forge's ids for the landed review and its inline comments; set whenever `body` is. */
   posted?: PostedReview;
-  /** True when the posted outcome came from the reconciliation, not this run's post. */
+  /**
+   * Set when the settle-time forge lookup, not the session's own status
+   * line, proved the posted outcome: the final reply carried no
+   * review-status line or reported the review failed, and the lookup
+   * found a review the bot already posted at the run's head (DV-703).
+   */
   reconciled?: boolean;
   /**
    * The work the run left in place when the retention window kept it
@@ -268,7 +273,53 @@ export interface ReviewStartRecord {
   eventKind: "review_requested";
 }
 
-export type JournalRecord = ReviewRecord | ReplyRecord | ReviewStartRecord;
+/**
+ * DV-703: one re-arm chain's next resume, scheduled the moment a failed
+ * run settles. The ledger owns the chain (one per repo#pr); this line is
+ * its restore input after a restart. A `rearm-cancelled` line or a
+ * review record whose eventId equals the resume id closes the chain.
+ */
+export interface RearmScheduledRecord {
+  ts: string;
+  type: "rearm-scheduled";
+  repo: string;
+  pr: number;
+  /** The failed run's event identity; the chain's identity with the PR. */
+  originalEventId: string;
+  /** The event identity the entry's resume will run under. */
+  resumeEventId: string;
+  /** The resume attempt this entry schedules, 1-based. */
+  attempt: number;
+  requester: string;
+  /** When the resume may fire from; the drain compares the clock on it. */
+  holdUntil: string;
+  /** What went wrong in the failed run, redacted and capped. */
+  failure: { stage: string; message: string };
+  /** The head the failed run ran against; the resume folds in the current one. */
+  headSha?: string;
+  /** The parked work the resume reuses when it still exists. */
+  sessionId?: string;
+  worktreeDir?: string;
+}
+
+/** DV-703: one re-arm chain's end other than its own last attempt — the fresh review request that superseded it. */
+export interface RearmCancelledRecord {
+  ts: string;
+  type: "rearm-cancelled";
+  repo: string;
+  pr: number;
+  originalEventId: string;
+  resumeEventId: string;
+  /** The cancel's why, as the log carries it. */
+  reason: string;
+}
+
+export type JournalRecord =
+  | ReviewRecord
+  | ReplyRecord
+  | ReviewStartRecord
+  | RearmScheduledRecord
+  | RearmCancelledRecord;
 
 export function isReviewRecord(record: JournalRecord): record is ReviewRecord {
   return record.type === "review";

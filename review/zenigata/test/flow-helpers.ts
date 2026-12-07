@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect } from "vitest";
-import { worktreeDirName } from "../src/review.js";
+import { worktreeDirName } from "../src/review/git.js";
 import { PR, REPO, intakeUrl, startHarness, type Harness } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
@@ -21,16 +21,23 @@ export async function fetchMetrics(harness: Harness): Promise<string> {
 
 /**
  * The journal's run records: everything except the intake's accepted-start
- * lines. One enqueued review now journals a review-start line before its
- * run writes any outcome, so tests that assert run outcomes read the
- * filtered list; the start lines themselves are asserted raw.
+ * lines and the rearm chain's scheduling lines (DV-703). One enqueued review
+ * journals a review-start line before its run writes any outcome, and a
+ * failed run's chain journals a schedule line, so tests that assert run
+ * outcomes read the filtered list; the start and schedule lines themselves
+ * are asserted raw.
  */
 export const runRecords = (
   h: Harness,
 ): Promise<Array<Record<string, unknown>>> =>
   (async () => {
     const rows = (await h.journal()) as Array<Record<string, unknown>>;
-    return rows.filter((r) => r.type !== "review-start");
+    return rows.filter(
+      (r) =>
+        r.type !== "review-start" &&
+        r.type !== "rearm-scheduled" &&
+        r.type !== "rearm-cancelled",
+    );
   })();
 
 export const worktreeDir = (harness: Harness): string =>

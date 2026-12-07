@@ -277,6 +277,28 @@ export class ForgeAdapterClient implements ForgeAdapter {
       throw error;
     }
   }
+
+  async clearReviewRequest(
+    repo: string,
+    pr: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<void> {
+    const query = new URLSearchParams({ repo, pr: String(pr) });
+    try {
+      await this.request(
+        `/review-request?${query}`,
+        { method: "DELETE" },
+        opts?.signal,
+      );
+    } catch (error) {
+      // 404 means nothing is pending — the clear is idempotent, and a
+      // forge with no pending row answers all the same.
+      if (error instanceof ForgeHttpError && error.status === 404) {
+        return;
+      }
+      throw error;
+    }
+  }
 }
 
 /** Factory so the bot core consumes only the ForgeAdapter contract. */

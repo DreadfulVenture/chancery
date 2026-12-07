@@ -3,7 +3,7 @@
 import { makeReviewRequested } from "../src/adapters/forge-double.js";
 import { SessionDriver } from "../src/contracts/session.js";
 import { REVIEW_SLOTS } from "../src/pipeline.js";
-import { worktreeDirName } from "../src/review.js";
+import { worktreeDirName } from "../src/review/git.js";
 import {
   EVENT_TOKEN,
   happyScript,

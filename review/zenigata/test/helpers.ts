@@ -12,6 +12,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -228,6 +229,12 @@ export interface Harness {
   stateDir: string;
   /** reviews.jsonl, re-read and parsed on every call. */
   journal(): Promise<unknown[]>;
+  /**
+   * The journal's lines, read synchronously. The settle seam
+   * (handle.journalSettled, DV-703) lands the fire-and-forget writes
+   * first, so a read after it is a fact, not a poll.
+   */
+  journalLines(): Array<Record<string, unknown>>;
 }
 
 export interface HarnessOptions {
@@ -283,6 +290,12 @@ export interface HarnessOptions {
    */
   sweepNowMs?: number;
   sweepDisposeTimeoutMs?: number;
+  /**
+   * The rearm ledger's hold compare on this clock (DV-703): production
+   * leaves it unset and the ledger reads the system clock. The test
+   * owns the object and advances it between the drain passes.
+   */
+  rearmClock?: Clock;
 }
 
 export async function startHarness(options: HarnessOptions): Promise<Harness> {
@@ -360,6 +373,9 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
   if (options.sweepDisposeTimeoutMs !== undefined) {
     deps.sweepDisposeTimeoutMs = options.sweepDisposeTimeoutMs;
   }
+  if (options.rearmClock !== undefined) {
+    deps.rearmClock = options.rearmClock;
+  }
   if (options.logger !== undefined) {
     deps.logger = options.logger;
   }
@@ -378,6 +394,21 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
     config,
     fixture,
     stateDir,
+    journalLines: () => {
+      let text: string;
+      try {
+        text = readFileSync(journalPath(config.stateDir), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return [];
+        }
+        throw error;
+      }
+      return text
+        .split("\n")
+        .filter((line) => line.trim() !== "")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    },
     journal: async () => {
       // Read exactly what the server writes: the config's state dir, not
       // the harness's default tmp dir. A harness that overrides

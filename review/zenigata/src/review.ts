@@ -11,21 +11,14 @@
  * intake.
  */
 
-import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
-import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
 import type { Ctx } from "./ctx.js";
 import { TimedOutError } from "./errors.js";
-import {
-  addReviewWorktree,
-  ensureCanonicalClone,
-  fetchCanonicalClone,
-  pruneCanonicalWorktrees,
-  removeReviewWorktree,
-  canonicalCloneDir,
-} from "./canonical-clone.js";
-import { redactSecrets } from "./redact.js";
+import type { RearmEntry } from "./rearm.js";
+import { stepReviewFailureChain } from "./review/chain.js";
+import { GuardSkip, intakeGuard, reviewWorktree } from "./review/git.js";
+import { resumeSession } from "./review/resume.js";
+import { removeReviewWorktree, canonicalCloneDir } from "./canonical-clone.js";
 import { withTimeout } from "./with-timeout.js";
 import type {
   ForgeEvent,
@@ -40,9 +33,6 @@ import {
   type ReviewRecord,
 } from "./journal.js";
 import { outputHead } from "./review/validate.js";
-import { deliverHeadMoveNotice } from "./review/notice.js";
-
-const execFileAsync = promisify(execFile);
 
 /** Bounds so a finally block and the bookkeeping never await unbounded work. */
 const CLEANUP_TIMEOUT_MS = 15_000;
@@ -57,86 +47,27 @@ export interface RunSummary {
   failure?: { stage: string; message: string };
 }
 
-/** Guard failure: no session, no review, outcome skipped. */
-class GuardSkip extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "GuardSkip";
-  }
-}
-
 type ReviewRequestedEvent = Extract<ForgeEvent, { kind: "review_requested" }>;
 
-// ---------------------------------------------------------------------------
-// Git helpers — execFile with argv arrays only; repo-controlled strings are
-// never passed through a shell.
-// ---------------------------------------------------------------------------
-
-async function git(
-  args: string[],
-  opts: { cwd?: string } = {},
-): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync("git", args, {
-      cwd: opts.cwd,
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    return stdout;
-  } catch (error) {
-    const err = error as { stderr?: string; message: string };
-    const detail = err.stderr?.trim() ?? err.message;
-    // The args carry the adapter's credentialed cloneUrl and git's stderr
-    // echoes it; redact before truncating or the slice can cut a URL
-    // mid-userinfo, where no pattern matches any more.
-    throw new Error(
-      redactSecrets(`git ${args.join(" ")} failed: ${detail}`).slice(0, 500),
-    );
-  }
-}
-
-const slugifyRepo = (repo: string): string => repo.replace(/\//g, "-");
-
-/**
- * Worktree directory name for one review: the slug plus a hash of the raw
- * repo string. Slugging collapses "acme/widget" and a repo literally named
- * "acme-widget" to the same name; the hash keeps them on distinct paths.
- */
-export function worktreeDirName(repo: string, pr: number): string {
-  const hash = createHash("sha1").update(repo).digest("hex").slice(0, 8);
-  return `${slugifyRepo(repo)}-${pr}-${hash}`;
-}
-
-/** Schemes a clone URL may use; anything else is refused. */
-const CLONE_SCHEMES = new Set(["https", "ssh", "git", "file"]);
-
-// `http` is refused (DV-279): the adapter contract composes credentials
-// into the URL, and an http clone would ship them in cleartext. A guard
-// that exists to keep dangerous transports out does not pass one that
-// leaks secrets.
-// `file` stays on the list because the test fixtures clone from bare
-// file:// URLs.
-
-/**
- * Parse and allowlist the clone URL. `ext::` and other transports run
- * arbitrary local commands, and http would carry credentials in
- * cleartext, so only the schemes above get through.
- */
-function parseCloneUrl(cloneUrl: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(cloneUrl);
-  } catch {
-    // The raw cloneUrl may itself be credentialed; redact before the
-    // message reaches the journal record, the logs, and any error reply.
-    throw new Error(
-      redactSecrets(`cloneUrl ${cloneUrl} is not an absolute URL`),
-    );
-  }
-  const scheme = parsed.protocol.slice(0, -1);
-  if (!CLONE_SCHEMES.has(scheme)) {
-    throw new Error(`cloneUrl scheme ${parsed.protocol} is not allowed`);
-  }
-  return parsed;
+export interface RunState {
+  phases: PhaseTiming[];
+  sessionId?: string;
+  worktreeDir?: string;
+  verdict?: Verdict;
+  inlineComments: number;
+  outcome: ReviewRecord["outcome"];
+  failure?: { stage: string; message: string };
+  headSha?: string;
+  /** What the session posted, filled by the bookkeeping lookup. */
+  body?: string;
+  comments?: InlineComment[];
+  posted?: PostedReview;
+  /** Set when the bookkeeping guard refused a contentless landed review. */
+  degenerate?: boolean;
+  /** Set when the forge lookup, not the status line, proved the posted outcome. */
+  reconciled?: boolean;
+  /** Set when the chain step scheduled a resume that holds this run's work. */
+  parked?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,9 +83,10 @@ function parseCloneUrl(cloneUrl: string): URL {
  * continues past; a memory outage never reaches this pipeline), reads
  * what else it needs with the forge tools the deployment passes it, and
  * posts the review itself (review 665). The pipeline stages nothing
- * beyond this.
+ * beyond this. The resume run's fresh seat rides the same composer (the
+ * failure note is the optional param).
  */
-function reviewPrompt(input: {
+export function reviewPrompt(input: {
   persona: string;
   repo: string;
   pr: number;
@@ -163,6 +95,8 @@ function reviewPrompt(input: {
   headSha: string;
   title: string;
   body: string;
+  /** A resume run's fresh-seat note: what the failed attempt did to the pull request before this one. */
+  resumeNote?: string;
 }): string {
   return `${input.persona}
 
@@ -177,8 +111,14 @@ Before you judge the diff, recall at least once with your memory tools —
 memory_memory_recall ("review corrections", scoped to the worktree you
 sit in) — and weigh the corrections stored for this repository; a failed
 or empty recall changes nothing.
+${
+  input.resumeNote === undefined
+    ? ""
+    : `
+${input.resumeNote}
 
-End your final reply with exactly one status line and nothing after it —
+`
+}End your final reply with exactly one status line and nothing after it —
 "review-status: posted" once the review is on the pull request,
 "review-status: failed" if it is not.`;
 }
@@ -186,9 +126,9 @@ End your final reply with exactly one status line and nothing after it —
 /**
  * The status contract's read side: the final reply's last non-empty line
  * is the run's outcome for the runs table. Anything else — no line, a
- * reworded one — leaves the outcome unrecorded, and the run fails with
- * the reply's head in the failure record; a re-prompt would re-run the
- * whole review, so none is sent.
+ * reworded one — leaves the outcome unanswered by the session's own
+ * word, and the run fails with the reply's head in the failure record
+ * unless the settled read finds the review on the forge.
  */
 function parseStatusReply(reply: string): "posted" | "failed" | undefined {
   const lines = reply.split("\n").reverse();
@@ -197,191 +137,6 @@ function parseStatusReply(reply: string): "posted" | "failed" | undefined {
   if (line === "review-status: posted") return "posted";
   if (line === "review-status: failed") return "failed";
   return undefined;
-}
-
-// ---------------------------------------------------------------------------
-// The pipeline
-// ---------------------------------------------------------------------------
-
-interface RunState {
-  phases: PhaseTiming[];
-  sessionId?: string;
-  worktreeDir?: string;
-  verdict?: Verdict;
-  inlineComments: number;
-  outcome: ReviewRecord["outcome"];
-  failure?: { stage: string; message: string };
-  headSha?: string;
-  /** What the session posted, filled by the bookkeeping lookup. */
-  body?: string;
-  comments?: InlineComment[];
-  posted?: PostedReview;
-  /** Set when the bookkeeping guard refused a contentless landed review. */
-  degenerate?: boolean;
-}
-
-// The pipeline's trigger lives on the contract: runReview takes a forge
-// review re-request, the whole trigger surface.
-
-// The git stage's body: validated refs, the canonical clone fetched
-// current, the per-PR worktree rebuilt at the head SHA (prune-then-add,
-// one deregister-retry on a stale registration), and the checked-out
-// SHA verified against the request. Every ref-controlled value is
-// validated before git runs: the argv must never gain an option.
-async function reviewWorktree(
-  ctx: Ctx,
-  event: ReviewRequestedEvent,
-  shape: {
-    headRef: string;
-    baseRef: string;
-    headSha: string;
-    cloneUrl: string;
-  },
-  state: RunState,
-): Promise<{ dir: string }> {
-  validateGitInputs(shape);
-  const worktreeDir = `${ctx.config.worktreesDir}/${worktreeDirName(event.repo, event.pr)}`;
-  state.worktreeDir = worktreeDir;
-  const cloneDir = await refreshCanonicalClone(ctx, event, shape);
-  await addWorktreeWithRecovery(ctx, event, shape, cloneDir, worktreeDir);
-  await verifyCheckedOutSha(ctx, worktreeDir, shape.headSha);
-  return { dir: worktreeDir };
-}
-
-// The ref/SHA/URL validation the git stage runs before any git argv: the
-// argv must never gain an option, and the URL must parse as a clone url
-// (validation only — the URL itself reaches git, not this parsed value).
-function validateGitInputs(shape: {
-  headRef: string;
-  baseRef: string;
-  headSha: string;
-  cloneUrl: string;
-}): void {
-  if (shape.headRef.startsWith("-") || shape.baseRef.startsWith("-")) {
-    throw new Error(
-      `ref name looks like a git option (head ${shape.headRef}, base ${shape.baseRef})`,
-    );
-  }
-  if (!/^[0-9a-fA-F]{40}$/.test(shape.headSha)) {
-    throw new Error(`head SHA ${shape.headSha} is not a 40-hex commit id`);
-  }
-  parseCloneUrl(shape.cloneUrl);
-}
-
-// The canonical clone, fetched current for this run's refs: ensured, then
-// fetched with the credentialed URL so the clone stays fresh without a
-// persisted remote. The "--" ends option parsing: a ref name can never
-// become an option again.
-async function refreshCanonicalClone(
-  ctx: Ctx,
-  event: ReviewRequestedEvent,
-  shape: { headRef: string; baseRef: string; cloneUrl: string },
-): Promise<string> {
-  const cloneDir = await ensureCanonicalClone({
-    stateDir: ctx.config.stateDir,
-    repo: event.repo,
-    cloneUrl: shape.cloneUrl,
-  });
-  await fetchCanonicalClone({
-    dir: cloneDir,
-    cloneUrl: shape.cloneUrl,
-    refs: [shape.headRef, shape.baseRef],
-  });
-  return cloneDir;
-}
-
-// The per-PR worktree rebuilt at the head SHA: rm the old directory,
-// prune the clone's stale registrations, add, and on a stale-registration
-// refusal deregister through the cleanup helper and retry exactly once.
-async function addWorktreeWithRecovery(
-  ctx: Ctx,
-  event: ReviewRequestedEvent,
-  shape: { headSha: string },
-  cloneDir: string,
-  worktreeDir: string,
-): Promise<void> {
-  await mkdir(ctx.config.worktreesDir, { recursive: true });
-  await rm(worktreeDir, { recursive: true, force: true });
-  // A registration for this path can survive the rm above: a run
-  // that died between add and cleanup, a failed install, or a manual
-  // state-dir tidy leaves the clone holding an entry whose directory
-  // is gone, and `worktree add` then refuses the path. Prune first so
-  // the stale case needs no recovery attempt; if the add still fails,
-  // deregister through the cleanup helper and retry the add exactly
-  // once. A failure after that surfaces as any stage failure does.
-  await pruneCanonicalWorktrees({ canonicalCloneDir: cloneDir });
-  try {
-    await addReviewWorktree({
-      canonicalCloneDir: cloneDir,
-      worktreeDir,
-      sha: shape.headSha,
-    });
-  } catch (error) {
-    ctx.logger.info(
-      `the review worktree add for ${event.repo}#${event.pr} failed; deregistering and retrying once: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-    await removeReviewWorktree({
-      worktreesDir: ctx.config.worktreesDir,
-      worktreeDir,
-      canonicalCloneDir: cloneDir,
-    });
-    await addReviewWorktree({
-      canonicalCloneDir: cloneDir,
-      worktreeDir,
-      sha: shape.headSha,
-    });
-  }
-}
-
-// The checked-out SHA verified against the request: a mismatched
-// worktree is a clone fault, never a review input.
-async function verifyCheckedOutSha(
-  ctx: Ctx,
-  worktreeDir: string,
-  headSha: string,
-): Promise<void> {
-  const checkedOut = (
-    await git(["rev-parse", "HEAD"], { cwd: worktreeDir })
-  ).trim();
-  if (checkedOut !== headSha) {
-    throw new Error(
-      `checked-out SHA ${checkedOut} does not match requested ${headSha}`,
-    );
-  }
-}
-
-// The intake guard: the requester's login and the repo allowlists, and
-// the PR must not be a fork. A guard refusal is a GuardSkip — the run
-// settles skipped, and the journal keeps the why.
-async function intakeGuard(
-  ctx: Ctx,
-  event: ReviewRequestedEvent,
-  state: RunState,
-) {
-  const { config, forge } = ctx;
-  if (
-    !config.allowedLogins.some(
-      (login) => login.toLowerCase() === event.requesterLogin.toLowerCase(),
-    )
-  ) {
-    throw new GuardSkip(
-      `requester ${event.requesterLogin} is not in the allowed logins`,
-    );
-  }
-  const fetched = await forge.getPullRequest(event.repo, event.pr);
-  if (fetched.isFork) {
-    throw new GuardSkip(`PR ${event.repo}#${event.pr} is from a fork`);
-  }
-  if (
-    config.allowedRepos.length > 0 &&
-    !config.allowedRepos.includes(event.repo)
-  ) {
-    throw new GuardSkip(`repository ${event.repo} is not in the allowed repos`);
-  }
-  state.headSha = fetched.headSha;
-  return fetched;
 }
 
 // The review stage: one prompt, the session's own skill flow, its own
@@ -439,6 +194,76 @@ function degenerateReviewFailure(state: RunState): string | undefined {
   return `the landed review is degenerate: verdict ${state.verdict ?? "unknown"} with an empty body and no inline comments`;
 }
 
+// The resume run's staged body: the intake guard re-reads the PR shape
+// (the fresh head — the fold), the git stage rebuilds the worktree at
+// it, and the review stage re-prompts the parked or fresh seat. The
+// bookkeeping stage is the same read the initial run runs.
+async function reviewResumeBody(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  frame: ReturnType<typeof reviewFrame>,
+  state: RunState,
+  entry: RearmEntry,
+): Promise<void> {
+  const shape = await frame.stage("intake", () =>
+    intakeGuard(ctx, event, state),
+  );
+
+  const { dir } = await frame.stage("git", async () => {
+    if (frame.cancelled()) {
+      throw new Error("run cancelled");
+    }
+    return reviewWorktree(ctx, event, shape, state);
+  });
+
+  const finalReply = await frame.stage("review", () =>
+    resumeSession(ctx, event, entry, shape, dir, frame.controller, state),
+  );
+
+  await frame.stage("bookkeeping", () =>
+    bookkeep(
+      ctx,
+      event,
+      finalReply,
+      () => lookupPostedReview(ctx, event, state),
+      state,
+    ),
+  );
+}
+
+/**
+ * The resume run (DV-703): the re-arm ledger's dispatch, run to a
+ * settlement exactly as the initial review run is, under its own fresh
+ * deadline. The parked work rides the entry's fields until this run's
+ * own intake and git stages replace them.
+ */
+export async function runReviewResume(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  entry: RearmEntry,
+): Promise<RunSummary> {
+  const state: RunState = {
+    phases: [],
+    inlineComments: 0,
+    outcome: "failed",
+  };
+  const frame = reviewFrame(ctx, event, state);
+  try {
+    const bodyPromise = reviewResumeBody(ctx, event, frame, state, entry);
+    bodyPromise.catch(() => {});
+    await Promise.race([bodyPromise, frame.timeout]).catch((error) =>
+      settleRunFailure(ctx, event, error, frame.currentStage(), state),
+    );
+    return await settleRun(ctx, event, state, frame.startedAt, {
+      originalEventId: entry.originalEventId,
+      attempt: entry.attempt,
+    });
+  } finally {
+    frame.clearTimer();
+    await settleCleanup(ctx, event, state);
+  }
+}
+
 // The landed-content read both status paths run: the lookup, then the
 // degenerate check against a review it actually found. The found gate is
 // the tolerance — a thin record is the status line's word standing, not
@@ -463,6 +288,42 @@ async function lookupAndCheckDegenerate(
 // The bookkeeping stage: the status line is the run's outcome; the
 // adapter lookup fills the record with what actually landed, so the
 // runs table and the reply index keep their shape.
+// The reconcile rule (DV-703): the status line is the session's word;
+// the forge holds the truth. A reply with no review-status line, or one
+// reporting the review failed, is checked against a landed review
+// before the run fails: a review the bot posted at the run's head
+// leaves the review request answered, so no error post and no retry can
+// be owed, and the outcome is the landed truth. Answers true when the
+// read reconciled the run as posted.
+async function reconcileByLookup(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  status: "failed" | undefined,
+  lookupPostedReview: () => Promise<boolean>,
+  state: RunState,
+): Promise<boolean> {
+  const { found, degenerate } = await lookupAndCheckDegenerate(
+    lookupPostedReview,
+    state,
+  );
+  if (found && degenerate === undefined) {
+    state.outcome = "posted";
+    state.reconciled = true;
+    ctx.logger.info(
+      `bookkeeping for ${event.repo}#${event.pr}: ${
+        status === undefined
+          ? "the final reply carried no review-status line"
+          : "the session reported the review failed"
+      }, but a review the bot posted for head ${state.headSha ?? "unknown"} is on the forge; the run reconciles as posted`,
+    );
+    return true;
+  }
+  if (degenerate !== undefined) {
+    throw new Error(degenerate);
+  }
+  return false;
+}
+
 async function bookkeep(
   ctx: Ctx,
   event: ReviewRequestedEvent,
@@ -475,32 +336,37 @@ async function bookkeep(
     throw new Error("the session produced no reply");
   }
   const status = parseStatusReply(finalReply);
-  if (status === undefined) {
-    throw new Error(
-      `the final reply carried no review-status line: ${JSON.stringify(outputHead(finalReply))}`,
-    );
-  }
-  if (status === "posted") {
-    const { found, degenerate } = await lookupAndCheckDegenerate(
+  if (status !== "posted") {
+    const reconciled = await reconcileByLookup(
+      ctx,
+      event,
+      status,
       lookupPostedReview,
       state,
     );
-    if (degenerate !== undefined) {
-      throw new Error(degenerate);
+    if (reconciled) {
+      return;
     }
-    state.outcome = "posted";
-    if (!found) {
-      logger.info(
-        `bookkeeping for ${event.repo}#${event.pr}: the session reported posted and no landed review matched (repo, pr, head); the record stays thin and the reply index goes unfilled`,
+    if (status === undefined) {
+      throw new Error(
+        `the final reply carried no review-status line: ${JSON.stringify(outputHead(finalReply))}`,
       );
     }
-    return;
+    throw new Error("the session reported the review failed");
   }
-  // The failed-status path runs the same read: the flag and the landed
-  // shape ride when a degenerate review landed, and a failed lookup sets
-  // no flag. The session's own report is what settles the run.
-  await lookupAndCheckDegenerate(lookupPostedReview, state);
-  throw new Error("the session reported the review failed");
+  const { found, degenerate } = await lookupAndCheckDegenerate(
+    lookupPostedReview,
+    state,
+  );
+  if (degenerate !== undefined) {
+    throw new Error(degenerate);
+  }
+  state.outcome = "posted";
+  if (!found) {
+    logger.info(
+      `bookkeeping for ${event.repo}#${event.pr}: the session reported posted and no landed review matched (repo, pr, head); the record stays thin and the reply index goes unfilled`,
+    );
+  }
 }
 
 // The run's deadline: the race abandons the body on timeout but does not
@@ -684,13 +550,14 @@ async function settleLedger(
 // it fires. With the retention window on, the run leaves its session and
 // worktree standing and hands them to the sweep through the journal
 // record (it carries their ids and the finished stamp), which retires
-// them once they are older than the window. The abandoned promise's
-// eventual rejection is handled by the race above.
+// them once they are older than the window. A parked run (DV-703) leaves
+// both to the resume the chain scheduled: the teardown skips.
 async function settleCleanup(
   ctx: Ctx,
   event: ReviewRequestedEvent,
   state: RunState,
 ): Promise<void> {
+  if (state.parked) return;
   const { config, sessions, logger } = ctx;
   if (config.retentionWindowSeconds !== 0) return;
   if (state.sessionId !== undefined) {
@@ -748,14 +615,16 @@ export async function runReview(
   }
 }
 
-// The settle tail: the run's record, the ledger, and the head-move
-// notice (DV-371) that delivers the requester's why once the outcome is
-// on record.
+// The settle tail: the run's record, the ledger, and the failed run's
+// chain step (DV-703) that schedules the next resume or posts the
+// program's error comment. The resume param carries a resumed run's
+// chain identity and spent budget; the initial run carries neither.
 async function settleRun(
   ctx: Ctx,
   event: ReviewRequestedEvent,
   state: RunState,
   startedAt: number,
+  resume?: { originalEventId: string; attempt: number },
 ): Promise<RunSummary> {
   const record = reviewRecord(
     event,
@@ -769,11 +638,11 @@ async function settleRun(
   // and loadIndex counts it from the journal at the next boot.
   recordSettledRun(ctx, event, state.outcome);
   await settleLedger(ctx, record, state);
-  // A failed run whose head moved owes the requester a delivered why
-  // (DV-371): the record above is the run's record, and the notice is
-  // best-effort delivery that can never fail the settled outcome.
-  if (state.outcome === "failed" && state.headSha !== undefined) {
-    await deliverHeadMoveNotice(ctx, event, state.headSha);
+  if (
+    state.outcome === "failed" &&
+    (await chainFailedRun(ctx, event, state, resume))
+  ) {
+    state.parked = true;
   }
   return {
     outcome: state.outcome,
@@ -783,6 +652,34 @@ async function settleRun(
     phases: state.phases,
     failure: state.failure,
   };
+}
+
+// A failed run joins the rearm chain: a scheduled resume holds this
+// run's session and worktree until it fires (settleCleanup skips them),
+// and a spent budget posts the program's error comment. The chain's
+// identity stays the ORIGINAL event's id, whatever attempt the step
+// schedules next. Answers true when a chain entry now holds the parked
+// work.
+async function chainFailedRun(
+  ctx: Ctx,
+  event: ReviewRequestedEvent,
+  state: RunState,
+  resume?: { originalEventId: string; attempt: number },
+): Promise<boolean> {
+  return stepReviewFailureChain(
+    ctx,
+    event,
+    state.failure ?? { stage: "unknown", message: "the run failed" },
+    resume === undefined ? 0 : resume.attempt,
+    resume === undefined ? event.eventId : resume.originalEventId,
+    state.headSha,
+    {
+      ...(state.sessionId === undefined ? {} : { sessionId: state.sessionId }),
+      ...(state.worktreeDir === undefined
+        ? {}
+        : { worktreeDir: state.worktreeDir }),
+    },
+  );
 }
 
 // The stage tracker: one phase's duration rides the histogram at the
@@ -929,6 +826,7 @@ function reviewRecord(
     verdict: state.verdict,
     inlineComments: state.inlineComments,
     outcome: state.outcome,
+    reconciled: state.reconciled,
     failure: state.failure,
     body: state.body,
     comments: state.comments,

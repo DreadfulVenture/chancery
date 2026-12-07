@@ -284,6 +284,18 @@ export class ForgeDouble implements ForgeAdapter {
     return pending ?? null;
   }
 
+  /** The clears the program's post-exhaust leg asked for, in call order. */
+  readonly clearedRequests: Array<{ repo: string; pr: number }> = [];
+
+  async clearReviewRequest(
+    repo: string,
+    pr: number,
+    _opts?: { signal?: AbortSignal },
+  ): Promise<void> {
+    this.clearedRequests.push({ repo, pr });
+    this.setPendingReviewRequest(repo, pr, null);
+  }
+
   private postGate?: Promise<void>;
   /** Test hook counter: postReview calls currently parked on the gate. */
   parkedPosts = 0;

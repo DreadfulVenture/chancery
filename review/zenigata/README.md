@@ -8,9 +8,13 @@ next review. The bot never merges, never labels, and never publishes anything be
 A review is the reviewer session's own work: the pipeline dispatches one prompt with the pull request's material, and
 the session runs its shipped skill flow — `review-pr` for the two passes over the diff, `humanizer` for the prose — and
 posts the review itself with the forge tools the deployment passes it. The pipeline records what the session reports:
-the reply's final line is the run's outcome for the journal, the runs table, and the notifications. A requested review
-ends in a review or in a message: when a failed run's head moved mid-flight, one failure comment tells the requester why
-nothing landed and how to re-request (see `docs/deployment.md`, "The head-move notice").
+the reply's final line is the run's outcome for the journal, the runs table, and the notifications — and when the reply
+carries no status line, the forged review itself answers: a review that landed counts as posted whatever the reply said.
+A failed run is not the end of a request: the bot re-arms it — up to two resume attempts in the same reviewer session,
+re-prompting with what went wrong, and a moved-head resume folds in the new diff after a ten-minute de-bounce hold. When
+the budget is spent, the program posts one failure comment carrying what the error was and clears the request's pending
+review-request row — a re-request after that re-arms instantly (see `docs/deployment.md`, "The rearm chain and the
+program's error post").
 
 ## Architecture
 

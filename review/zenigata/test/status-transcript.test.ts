@@ -55,15 +55,33 @@ describe("the failed run's transcript view", () => {
     expect(page.runs[0]?.transcript?.state).toBe("swept");
   });
 
-  it("a window-0 run tears its session down at settle and offers no transcript", async () => {
+  it("a window-0 failed run parks its work and tears it down when the chain ends", async () => {
     const h = await harness({
+      // The same session carries every attempt: the parked resume
+      // re-prompts it, and only the chain's end tears the work down.
       script: failingScript(),
       env: { ZENIGATA_RETENTION_WINDOW_SECONDS: "0" },
     });
-    await postReviewEvent(h);
-    // The immediate teardown ran, and the record carried no session id,
-    // so the row offers no transcript view at all.
+    await postReviewEvent(h, { eventId: "evt-w0" });
+
+    // The immediate teardown did not run: the chain's resume holds the
+    // parked session and worktree for its re-prompt (DV-703). The
+    // window-0 record still carries no session id, so the row offers no
+    // transcript view.
+    expect(h.sessions.disposed).toHaveLength(0);
+
+    // The resume runs, fails, and parks again for the second attempt.
+    await h.handle.rearmSweep();
+    await h.handle.awaitSettled("rearm-evt-w0-1");
+    expect(h.sessions.disposed).toHaveLength(0);
+
+    // The second attempt fails too; the budget is spent, the program
+    // posts what the error was, and the teardown runs.
+    await h.handle.rearmSweep();
+    await h.handle.awaitSettled("rearm-evt-w0-2");
     expect(h.sessions.disposed).toHaveLength(1);
+    expect(h.forge.postedFailures).toHaveLength(1);
+    expect(h.forge.postedFailures[0]?.body).toContain("example-user");
 
     const page = await fetchPage(h);
     expect(page.runs[0]?.transcript).toBeUndefined();
