@@ -93,6 +93,24 @@ push"), check what already stands with `rule_recall`, then `rule_codify` it (the
 the row to grade or amend). Ask the store before gated actions too: `rule_recall` with the moment you are about to enter
 ("about to commit without an explicit word") surfaces the standing conduct before it applies.
 
+## People and agents
+
+The entity directory holds people, the agents that act for them, and bots. Before writing to or about a specific person
+— a review comment, a reply, a message — look them up with `memory_entity_get` (by id or alias) or `memory_entity_find`
+(by name) and adjust your framing to what their observations record. Framing only: the findings, their severity, and the
+evidence never change. These lookups are the entity tools' recall — do not skip them because a conversation is moving
+fast.
+
+An account is not a person. An agent can post from the account of the person it acts for, and only the text tells an
+agent's reply from its person's. Pass the account's alias and the text to `memory_entity_get`, and it resolves the
+speaker. An agent acting for a person has its own entry.
+
+Record what an interaction teaches you about how someone communicates with `memory_entity_observe`: one observation per
+call, filed under the entry that wrote or did the thing. Style and habits, never skill. A correction rides the
+`replaces` field rather than a second row that contradicts the first. Reading a person returns their agents'
+observations too — that is the read's shape, not something to do by hand. Observations never fold into the project
+knowledge base, so a note about a person belongs in the directory, not in a memory.
+
 ## What not to write
 
 Will this still be true and useful in a session that knows nothing about this branch, commit, or conversation? If not,
