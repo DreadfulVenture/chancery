@@ -18,6 +18,13 @@ for the bodies.
 **Continue without waiting.** Steering is already non-waiting: the coordinator moves on, and the wake notice finds this
 session when the turn settles. The coordinator does not wait on parked workers.
 
+The same non-waiting covers every wait this session does not need its hands on at this moment: a CI run, a timer check,
+or a parked worker turn waits in the background with its own wake — a turn's report, a registered watch's mail, or a
+background shell command that notifies on completion — and the session stays available to the operator while it runs.
+Foreground blocking is reserved for the turn this session is actively supervising right now; a wait held in the
+foreground instead freezes the session, and the operator's messages queue behind it. When a backgrounded wait lands,
+resume, verify what changed in the worktree, and report with a status computed fresh at send time.
+
 **Probe an idle worker.** Two sources, in this order:
 
 1. The session: `director_worker_status(sessionID)` reads the worker's live state — busy or idle, its last outcome, and

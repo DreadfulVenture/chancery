@@ -50,7 +50,13 @@ restart it.
 3. **Manifest**: write or append the run manifest with the fields dispatch-worker states. It is coordinator-managed run
    state and does not live in the repo tree; where it is stored is a separately tracked storage question, not something
    this loop builds. One manifest per run; the coordinator is its only writer. Workers never touch it.
-4. **Dispatch** each slice with dispatch-worker, and supervise turn by turn. On OpenCode, dispatch and steer return
+4. **Dispatch** each slice with dispatch-worker, and supervise turn by turn. A wait this session does not need its hands
+   on at this moment — a CI run, a timer check, a parked worker turn — runs in the background with its own wake: a
+   turn's report, a registered watch's mail, or a background shell command that notifies on completion. The session
+   stays available to the operator while the wait runs. Foreground blocking is reserved for the step this session is
+   actively supervising right now; a wait held in the foreground instead freezes the session, and the operator's
+   messages queue behind it. When a backgrounded wait lands, this session resumes, verifies what changed in the
+   worktree, and reports it with a status computed fresh at send time. On OpenCode, dispatch and steer return
    immediately and the worker's turn result arrives as delivered chat mail into this director session, so supervising
    means reading delivered mail and verifying the worktree before acting on it. The worker's first turn is plan-only:
    review and approve or steer the plan before execution proceeds, including whether the worker treated the ticket as a
