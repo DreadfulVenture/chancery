@@ -452,11 +452,19 @@ test("a second register on the same repo and number returns the claimed watch; a
 });
 
 // A github-pr watch registered while the api fails, with one review and
-// one comment as its backlog: `arrive` lands what the outage hides, then
-// the api recovers and the pass settles. Answers the mails and the row.
+// one comment as its backlog: `arrive` lands what the outage hides,
+// then the api recovers and the pass settles. The arrive's boundary
+// argument is the pending row's own split point, so the arrived stamps
+// it writes sit a full minute past it — the backlog side stays out of
+// reach under any load, where a wall-clock offset from the test start
+// can be overtaken by a slow boot and register. The recovery wait
+// reads the journal, never a clock: `settled` names the ids the pass
+// must have marked when the row is no longer pending, and the probe
+// drives the passes itself so the answer turns on the pass's work, not
+// on timer gaps.
 const pendingThenRecovered = async (
-  arrive: (state: ReturnType<typeof ghState>) => void,
-  wakes: number,
+  arrive: (state: ReturnType<typeof ghState>, boundary: number) => void,
+  settled: Record<string, boolean>,
 ) => {
   const state = ghState();
   state.pull = mkPull();
@@ -481,14 +489,28 @@ const pendingThenRecovered = async (
         const pending = ghRow(fixture, "ses-1", "github-pr")!;
         assert.equal(pending.baseline, "pending");
         assert.equal(typeof pending.baselineAt, "number");
-        arrive(state);
+        arrive(state, Number(pending.baselineAt));
         await settle(10);
         assert.equal(fixture.mails.length, 0);
         state.outage = false;
-        await waitFor(
-          () => ghRow(fixture, "ses-1", "github-pr")?.baseline === undefined,
-        );
-        await waitFor(() => fixture.mails.length >= wakes);
+        await waitFor(() => {
+          // The probe drives the passes itself: a wake while a pass is
+          // polling re-arms at its end, so the recovery pass runs
+          // back-to-back with the outage ones instead of waiting on the
+          // poll timer's own pacing. The property reads the journal —
+          // the stamps the pass wrote — never a clock. The budget is a
+          // tick count that outlasts the pass under a loaded runner;
+          // a healthy run still exits after a handful of ticks.
+          fixture.kernel?.wake();
+          row = ghRow(fixture, "ses-1", "github-pr");
+          const delivered = (row?.delivered ?? {}) as Record<string, boolean>;
+          return (
+            row !== undefined &&
+            row.baseline === undefined &&
+            row.baselineAt === undefined &&
+            Object.keys(settled).every((id) => delivered[id] === true)
+          );
+        }, 20000);
         await settle(60);
         row = ghRow(fixture, "ses-1", "github-pr")!;
         assert.equal(row.baselineAt, undefined);
@@ -504,12 +526,15 @@ const pendingThenRecovered = async (
 };
 
 test("a review and a comment made while the register's baseline read was failing each wake once when the api recovers; the backlog never does", async () => {
-  const later = new Date(Date.now() + 1000).toISOString();
-  const { mails, row } = await pendingThenRecovered((state) => {
-    state.reviews.push(mkReview(102, { submitted_at: later }));
-    state.comments.push(mkComment(202, { created_at: later }));
-    state.pull = mkPull({ updated_at: later });
-  }, 2);
+  const { mails, row } = await pendingThenRecovered(
+    (state, boundary) => {
+      const later = new Date(boundary + 60_000).toISOString();
+      state.reviews.push(mkReview(102, { submitted_at: later }));
+      state.comments.push(mkComment(202, { created_at: later }));
+      state.pull = mkPull({ updated_at: later });
+    },
+    { r101: true, c201: true, r102: true, c202: true },
+  );
   assert.equal(mails.length, 2, mails.join("\n---\n"));
   assert.ok(mails.some((text) => text.includes("review 102 by ada")));
   assert.ok(mails.some((text) => text.includes("comment 202")));
@@ -528,10 +553,13 @@ test("a review and a comment made while the register's baseline read was failing
 });
 
 test("a record bump no item accounts for, made while the register's baseline read was failing, wakes once as the change", async () => {
-  const later = new Date(Date.now() + 1000).toISOString();
-  const { mails, row } = await pendingThenRecovered((state) => {
+  let later = "";
+  const settled: Record<string, boolean> = { r101: true, c201: true };
+  const { mails, row } = await pendingThenRecovered((state, boundary) => {
+    later = new Date(boundary + 60_000).toISOString();
+    settled[`chg@${later}`] = true;
     state.pull = mkPull({ updated_at: later });
-  }, 1);
+  }, settled);
   assert.equal(mails.length, 1, mails.join("\n---\n"));
   assert.ok(mails[0].includes("— changed"), mails[0]);
   assert.deepEqual(row.delivered, {
