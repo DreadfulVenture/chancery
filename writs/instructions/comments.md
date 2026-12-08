@@ -8,6 +8,22 @@ someone can read themselves, it does not need to exist. Comments should be minim
 self-explanatory and generally sparse on commenting except in cases where someone needs to be aware of something
 unexpected.
 
+A restatement is more than a copy. A comment that retells what the code does in different words is a restatement too:
+renaming in prose what a declaration, directive, or setting already states, or narrating what the next lines show. To
+judge a comment, delete it and ask whether a reader loses anything; nothing lost means the comment dies, however well
+the prose reads.
+
+Four comments that two comment passes shipped anyway, all from one review, each a paraphrase that deleted to nothing:
+
+- a comment beside an agenix declaration, describing the declaration;
+- a comment on a launch wrapper, narrating what the wrapper's own code shows;
+- a comment beside a systemd directive, explaining the directive;
+- a comment beside an env line, restating the poll cadence the line sets ("the poll cadence, stated at the product
+  default of 30s").
+
+Delete any of them and a reader loses nothing: the declaration, the directive, the wrapper's code, and the env line each
+still say it.
+
 Never reference what goes stale: line numbers, "above" and "below", volatile file paths, module or symbol locations used
 as navigation, branch-local or uncommitted docs, plans, roadmaps, change history, internal wikis, and GitHub blob or
 line URLs.
