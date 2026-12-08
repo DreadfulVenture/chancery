@@ -112,6 +112,10 @@ export const adoptedWatchOf = (
     ...(Array.isArray(row.reviewers)
       ? { reviewers: row.reviewers.filter((r) => typeof r === "string") }
       : {}),
+    ...(typeof row.login === "string" && row.login ? { login: row.login } : {}),
+    ...(Array.isArray(row.teams)
+      ? { teams: row.teams.filter((t) => typeof t === "string") }
+      : {}),
   };
 };
 

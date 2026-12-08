@@ -2,7 +2,7 @@
 // source (github.ts) owns what a read means; this module owns how it
 // travels: the GET, the credential, the paging walks, and the errors.
 
-import { isRecord } from "../kernel/kernel.ts";
+import { isRecord, type Debug, type WatchCursor } from "../kernel/kernel.ts";
 import { lastPageOf } from "./parse.ts";
 
 // The reviews page: GitHub's per_page maximum. The Link walk reaches the
@@ -10,6 +10,16 @@ import { lastPageOf } from "./parse.ts";
 const GH_REVIEWS_PER_READ = 100;
 // The comments page: the newest window, newest-first on the wire.
 const GH_COMMENTS_PER_READ = 50;
+// The issues timeline: the live api honors per_page 100 on this route
+// (verified live, 2026-12), answers ascending by created_at, and pages
+// over Link headers — the reviews read's own walk.
+const GH_TIMELINE_PER_READ = 100;
+// The token user's teams (GET /user/teams): a bare array, paged. The
+// resolve walks every page to the end so the match set is complete —
+// a missed team is a missed wake — capped at five pages of 100, past
+// which a user's memberships are outside the design's population.
+const GH_TEAMS_PER_READ = 100;
+const GH_TEAMS_PAGES = 5;
 // The notifications feed: one read per pass. The user feed's own page
 // ceiling is 50 (docs.github.com, REST activity notifications), and the
 // api answers it sorted by most recently updated — the single page is
@@ -34,6 +44,18 @@ export type GitHubError = Error & {
   // is, not a transient refusal. The client reads the header so the
   // source never parses one.
   sso?: boolean;
+};
+
+// The per-pass collaborators the source class hands the moved poll
+// modules (record, notifications, reviewer): the reads, the debug, the
+// pass-memo'd read (one read per surface key, shared with the
+// lane-mates, the rate-limit note riding it), and the delivered map's
+// read. Built per pass in source.ts's passDeps.
+export type GithubPassDeps = {
+  reads: GitHubReads;
+  debug: Debug;
+  memoRead: (key: string, read: () => Promise<unknown>) => Promise<unknown>;
+  isSpent: (cursor: WatchCursor, id: string) => boolean;
 };
 
 function githubClient(source: { token: string; url: string }) {
@@ -128,6 +150,13 @@ export type GitHubReads = {
   ) => Promise<unknown>;
   reviews: (owner: string, repo: string, number: number) => Promise<unknown>;
   comments: (owner: string, repo: string, number: number) => Promise<unknown>;
+  // The issues timeline (the pulls twin of this route answers 404 —
+  // the timeline lives on the issues route only).
+  timeline: (owner: string, repo: string, number: number) => Promise<unknown>;
+  // The token user's identity reads: the login, and the teams the
+  // reviewer watch matches team-aimed requests against.
+  authedUser: () => Promise<unknown>;
+  userTeams: () => Promise<unknown>;
   notifications: () => Promise<unknown>;
   branch: (owner: string, repo: string, name: string) => Promise<unknown>;
   workflowRuns: (owner: string, repo: string, sha: string) => Promise<unknown>;
@@ -146,6 +175,9 @@ export const readsOf = (config: {
   const client = githubClient(config);
   return {
     ...recordReadsOf(client),
+    timeline: timelineReadOf(client),
+    authedUser: authedUserReadOf(client),
+    userTeams: userTeamsReadOf(client),
     notifications: notificationsReadOf(client),
     ...ciReadsOf(client),
   };
@@ -196,6 +228,62 @@ const recordReadsOf = (
   };
 
   return { record, reviews, comments };
+};
+
+// The issues timeline, the reviewer watch's read (GET
+// /repos/{owner}/{repo}/issues/{number}/timeline — the issues route;
+// the pulls twin answers 404). Verified live 2026-12: rows answer
+// ascending by created_at, per_page 100 is honored, and paging rides
+// the Link header's rel=next/rel=last — so the read is the reviews
+// read's own page-1-plus-tail walk: the tail page is the newest window
+// the api serves, and a row the window dropped wakes late if a later
+// read brings it back, the marker keeping every wake to one.
+const timelineReadOf = (client: ReturnType<typeof githubClient>) => {
+  return async (owner: string, repo: string, number: number) => {
+    const route = `/repos/${owner}/${repo}/issues/${number}/timeline`;
+    const first = await client.get(route, { per_page: GH_TIMELINE_PER_READ });
+    const last = lastPageOf(first.headers.get("link"));
+    if (last === null || last <= 1) return first.body;
+    const tail = await client.get(route, {
+      per_page: GH_TIMELINE_PER_READ,
+      page: last,
+    });
+    return tail.body;
+  };
+};
+
+// The token user's own record (GET /user): the login the reviewer
+// watch's aim filter matches against (docs.github.com, REST users,
+// "Get the authenticated user").
+const authedUserReadOf = (client: ReturnType<typeof githubClient>) => {
+  return async () => {
+    const answer = await client.get("/user");
+    return answer.body;
+  };
+};
+
+// The token user's team memberships (GET /user/teams — docs.github.com,
+// REST teams, "List teams for the authenticated user"): a bare array,
+// paged, walked to the end so the match set is complete (a missed team
+// is a missed wake), capped at GH_TEAMS_PAGES pages. A non-array page
+// throws — a drifted wire mid-walk must not answer a short set that
+// reads as the user's whole membership.
+const userTeamsReadOf = (client: ReturnType<typeof githubClient>) => {
+  return async () => {
+    const rows: unknown[] = [];
+    for (let page = 1; page <= GH_TEAMS_PAGES; page += 1) {
+      const answer = await client.get("/user/teams", {
+        per_page: GH_TEAMS_PER_READ,
+        page,
+      });
+      if (!Array.isArray(answer.body)) {
+        throw new Error("GET /user/teams → a page that is not an array");
+      }
+      rows.push(...answer.body);
+      if (answer.body.length < GH_TEAMS_PER_READ) break;
+    }
+    return rows;
+  };
 };
 
 // The token user's notifications feed, one read per pass. The read

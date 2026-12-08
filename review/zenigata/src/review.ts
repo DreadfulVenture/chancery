@@ -35,7 +35,8 @@ import {
 import { outputHead } from "./review/validate.js";
 
 /** Bounds so a finally block and the bookkeeping never await unbounded work. */
-const CLEANUP_TIMEOUT_MS = 15_000;
+/** The cleanup legs' timeout: settleCleanup, and the cancel's dispose. */
+export const CLEANUP_TIMEOUT_MS = 15_000;
 const LOOKUP_TIMEOUT_MS = 30_000;
 
 export interface RunSummary {
@@ -257,6 +258,10 @@ export async function runReviewResume(
     return await settleRun(ctx, event, state, frame.startedAt, {
       originalEventId: entry.originalEventId,
       attempt: entry.attempt,
+      ...(entry.sessionId === undefined ? {} : { sessionId: entry.sessionId }),
+      ...(entry.worktreeDir === undefined
+        ? {}
+        : { worktreeDir: entry.worktreeDir }),
     });
   } finally {
     frame.clearTimer();
@@ -618,13 +623,20 @@ export async function runReview(
 // The settle tail: the run's record, the ledger, and the failed run's
 // chain step (DV-703) that schedules the next resume or posts the
 // program's error comment. The resume param carries a resumed run's
-// chain identity and spent budget; the initial run carries neither.
+// chain identity, spent budget, and the entry's held seats — the
+// fallback the chain relays when the run died before the stage that
+// adopts them.
 async function settleRun(
   ctx: Ctx,
   event: ReviewRequestedEvent,
   state: RunState,
   startedAt: number,
-  resume?: { originalEventId: string; attempt: number },
+  resume?: {
+    originalEventId: string;
+    attempt: number;
+    sessionId?: string;
+    worktreeDir?: string;
+  },
 ): Promise<RunSummary> {
   const record = reviewRecord(
     event,
@@ -660,12 +672,25 @@ async function settleRun(
 // identity stays the ORIGINAL event's id, whatever attempt the step
 // schedules next. Answers true when a chain entry now holds the parked
 // work.
+//
+// The seats relay: the run's own stand where it reached the stage that
+// adopts them. A resumed run that died before its seat stage leaves
+// the entry's held seats pointing at work nothing else owns (DV-709):
+// at window 0 the journal stores no ids, so they ride forward onto the
+// next entry exactly as the last one held them.
 async function chainFailedRun(
   ctx: Ctx,
   event: ReviewRequestedEvent,
   state: RunState,
-  resume?: { originalEventId: string; attempt: number },
+  resume?: {
+    originalEventId: string;
+    attempt: number;
+    sessionId?: string;
+    worktreeDir?: string;
+  },
 ): Promise<boolean> {
+  const sessionId = state.sessionId ?? resume?.sessionId;
+  const worktreeDir = state.worktreeDir ?? resume?.worktreeDir;
   return stepReviewFailureChain(
     ctx,
     event,
@@ -674,10 +699,8 @@ async function chainFailedRun(
     resume === undefined ? event.eventId : resume.originalEventId,
     state.headSha,
     {
-      ...(state.sessionId === undefined ? {} : { sessionId: state.sessionId }),
-      ...(state.worktreeDir === undefined
-        ? {}
-        : { worktreeDir: state.worktreeDir }),
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(worktreeDir === undefined ? {} : { worktreeDir }),
     },
   );
 }

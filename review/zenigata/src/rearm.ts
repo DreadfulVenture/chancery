@@ -77,12 +77,24 @@ export interface ScheduleInput {
 /** The resume dispatch the drain hands due entries to (the pipeline); false defers the entry to the next tick. */
 export type RearmDispatch = (entry: RearmEntry) => boolean;
 
+/**
+ * A cancelled chain's disposal of its held session: fire-and-forget, as
+ * the cancel itself is. The window's condition rides the implementation
+ * (a parked session's only pointers are the entry and, at a non-zero
+ * window, the failed run's journal ids the sweep retires from — so only
+ * window 0 needs the cancel to dispose); the ledger calls it with
+ * whatever session id an entry carries.
+ */
+export type RearmDispose = (sessionId: string) => void;
+
 /** The ledger's bound dependencies: state dir, clock, log, and dispatch. */
 export interface LedgerIo {
   stateDir: string;
   clock: Clock;
   logger: Logger;
   dispatch: RearmDispatch;
+  /** The held-session disposal a cancel hands its entries' session to. */
+  dispose?: RearmDispose;
 }
 
 export interface RearmLedger {
@@ -214,9 +226,10 @@ const scheduleEntry = (
 ): void => {
   if (input.attempt < 1 || input.attempt > MAX_RESUME_ATTEMPTS) {
     // A refuse is not an error: past the budget the run's error post
-    // already answered the requester.
+    // already answered the requester, and an attempt the span never
+    // admits schedules nothing to run.
     io.logger.info(
-      `the rearm ledger refused a reschedule for ${input.repo}#${input.pr}: the attempt budget (0 left) is spent`,
+      `the rearm ledger refused a reschedule for ${input.repo}#${input.pr}: the attempt ${input.attempt} is outside the budget's span 1..${MAX_RESUME_ATTEMPTS}`,
     );
     return;
   }
@@ -241,6 +254,14 @@ const cancelEntry = (
     return;
   }
   live.delete(entryKey(repo, pr));
+  // The entry was the session's last pointer; where the cancel strands
+  // the session (window 0 stores no journal ids for the sweep to retire
+  // it from — DV-709), the cancel itself disposes. The io carries the
+  // window's condition; a dispose-less io (tests, the ledger without a
+  // pipeline) strands nothing it can reach.
+  if (entry.sessionId !== undefined) {
+    io.dispose?.(entry.sessionId);
+  }
   writeRecord(io, writes, {
     ts: new Date(io.clock.now()).toISOString(),
     type: "rearm-cancelled",

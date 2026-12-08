@@ -78,6 +78,61 @@ const ZBranchRecord = z.looseObject({
   commit: z.looseObject({ sha: z.string() }),
 });
 
+// The token user's record (GET /user): the login only — the aim
+// filter's spine.
+const ZAuthedUser = z.looseObject({ login: z.string().nullish() });
+
+// A team row of GET /user/teams: the three keys a team-aimed request
+// can be matched by. docs.github.com, REST teams, "List teams for the
+// authenticated user" documents id, name, and slug on every row.
+const ZTeamRow = z.looseObject({
+  id: z.number().nullish(),
+  name: z.string().nullish(),
+  slug: z.string().nullish(),
+});
+
+// The timeline row's boundary shape (GET
+// /repos/{owner}/{repo}/issues/{number}/timeline — the issues route;
+// the pulls twin answers 404). Every row carries the common event
+// properties — a server id, the event name, an actor, a created_at —
+// and per-type fields; only the two rows the reviewer watch wakes on
+// carry fields beyond the common shape here.
+//
+// - review_requested (docs.github.com, REST using-the-rest-api,
+//   "Issue event types", section review_requested): the common
+//   properties plus review_requester (the person who requested a
+//   review) and requested_reviewer (the person requested to review).
+//   requested_team — which rides the wire when the request aims at a
+//   team and names no individual, the live case that drove the kind
+//   (verified live 2026-12) — is absent from that docs page: the
+//   parser reads it loosely (id, name, slug, each optional), and the
+//   match keys it yields are the source's, not the docs'.
+// - mentioned: the docs' section sentence is the pin — "The `actor`
+//   was `@mentioned` in an issue or pull request body"
+//   (docs.github.com, same page, section mentioned; the same sentence
+//   stands in go-github's issues_timeline.go comment) — and the
+//   section documents no field beyond the common properties, so the
+//   user the mention names rides the row's `actor`. Marked unverified
+//   against a live payload: the page's generic common-properties table
+//   describes `actor` as "the person who generated the event", and
+//   only the section's own sentence says the actor is the person
+//   mentioned. The aim filter reads actor.login accordingly.
+const ZTimelineRow = z.looseObject({
+  id: z.union([z.string(), z.number()]),
+  event: z.string(),
+  actor: z.looseObject({ login: z.string().nullish() }).nullish(),
+  created_at: z.string().nullish(),
+  review_requester: z.looseObject({ login: z.string().nullish() }).nullish(),
+  requested_reviewer: z.looseObject({ login: z.string().nullish() }).nullish(),
+  requested_team: z
+    .looseObject({
+      id: z.number().nullish(),
+      name: z.string().nullish(),
+      slug: z.string().nullish(),
+    })
+    .nullish(),
+});
+
 // The workflow-run list's boundary shape (GET
 // /repos/{owner}/{repo}/actions/runs?head_sha=): one row per Actions
 // run on the head, each carrying its latest attempt, so a re-run
@@ -166,10 +221,12 @@ export type ParsedComment = {
 };
 
 // One parsed notification row, as the kind wakes on it: the thread's
-// identity and its bump time, and the pull request the subject names.
+// identity, its bump time, the pull request the subject names, and the
+// reason that woke it (the api's own spelling).
 export type ParsedNotification = {
   threadId: string;
   updatedAt: string;
+  reason: string;
   repo: string;
   number: number;
   url?: string;
@@ -288,6 +345,146 @@ export const parseCommentRows = (raw: unknown): ParsedComment[] | null => {
   return comments;
 };
 
+// The api's timestamps carry their offset, so they parse as absolute
+// times against the host's register time; the two clocks can drift, so
+// an item within the skew of the register can land on either side.
+export const arrivedAfter = (
+  ts: string | undefined,
+  at: number | null,
+): boolean => {
+  if (at === null || ts === undefined) return false;
+  const time = Date.parse(ts);
+  return Number.isFinite(time) && time > at;
+};
+
+// A team membership's match keys, prefixed per key type so a team
+// named "42" and a team whose id is 42 never fold into one key. The
+// reviewer watch caches these on the row (the t:/s:/n: strings) and
+// matches a timeline row's requested_team against the set — id first,
+// then slug, then name: the timeline's team object is docs-absent (the
+// review_requested section documents none), so the match accepts every
+// key GET /user/teams answers, name last because two teams can share a
+// name while a missed wake is the costlier fault.
+export const teamKeysOf = (team: {
+  id?: number;
+  name?: string;
+  slug?: string;
+}): string[] => [
+  ...(typeof team.id === "number" ? [`t:${team.id}`] : []),
+  ...(team.slug?.trim() ? [`s:${team.slug.trim()}`] : []),
+  ...(team.name?.trim() ? [`n:${team.name.trim()}`] : []),
+];
+
+// One parsed timeline row the reviewer watch can wake on. Both kinds
+// carry the row's server id (the marker's key) and its created_at (the
+// baseline split's point); a request carries who asked and either the
+// requested reviewer or the requested team; a mention carries the user
+// the docs' actor sentence names (the ZTimelineRow comment's citation).
+export type ParsedTimelineEvent =
+  | {
+      kind: "request";
+      id: string;
+      createdAt?: string;
+      requester?: string;
+      reviewer?: string;
+      team?: { id?: number; name?: string; slug?: string };
+    }
+  | { kind: "mention"; id: string; createdAt?: string; mentioned?: string };
+
+// The timeline down to the rows the reviewer watch wakes on: the
+// review requests and the mentions. Any other row type (a comment, a
+// commit, a label) never wakes and takes no marker — the kind's
+// wakes are the requests and the mentions, and a row that can never
+// wake spends nothing.
+//
+// A non-empty page whose every row fails the row shape is a drifted
+// wire, not a quiet timeline: it answers null — a failed read — so a
+// baseline-pending row keeps its flag instead of spending on nothing.
+export const parseTimelineRows = (
+  raw: unknown,
+): ParsedTimelineEvent[] | null => {
+  if (!Array.isArray(raw)) return null;
+  const rows: ParsedTimelineEvent[] = [];
+  let readable = 0;
+  for (const row of raw) {
+    const parsed = ZTimelineRow.safeParse(row);
+    if (!parsed.success) continue;
+    readable += 1;
+    const id = String(parsed.data.id).trim();
+    if (!id) continue;
+    const createdAt = parsed.data.created_at?.trim();
+    const event = parsed.data.event.trim();
+    if (event === "review_requested") {
+      const reviewer = parsed.data.requested_reviewer?.login?.trim();
+      const rawTeam = parsed.data.requested_team;
+      const team = rawTeam
+        ? {
+            ...(typeof rawTeam.id === "number" ? { id: rawTeam.id } : {}),
+            ...(rawTeam.name?.trim() ? { name: rawTeam.name.trim() } : {}),
+            ...(rawTeam.slug?.trim() ? { slug: rawTeam.slug.trim() } : {}),
+          }
+        : undefined;
+      rows.push({
+        kind: "request",
+        id,
+        ...(createdAt ? { createdAt } : {}),
+        ...(parsed.data.review_requester?.login?.trim()
+          ? { requester: parsed.data.review_requester.login.trim() }
+          : {}),
+        ...(reviewer ? { reviewer } : {}),
+        ...(team && Object.keys(team).length > 0 ? { team } : {}),
+      });
+    } else if (event === "mentioned") {
+      const mentioned = parsed.data.actor?.login?.trim();
+      rows.push({
+        kind: "mention",
+        id,
+        ...(createdAt ? { createdAt } : {}),
+        ...(mentioned ? { mentioned } : {}),
+      });
+    }
+  }
+  if (raw.length > 0 && readable === 0) return null;
+  return rows;
+};
+
+// The token user's identity, as the reviewer watch's rows cache it:
+// the login, and the team match keys (teamKeysOf's t:/s:/n: strings).
+export type ParsedIdentity = { login?: string; teams?: string[] };
+
+export const parseAuthedUser = (raw: unknown): string | null => {
+  const parsed = ZAuthedUser.safeParse(raw);
+  const login = parsed.success ? parsed.data.login?.trim() : undefined;
+  return login ? login : null;
+};
+
+// The user's team match keys off a /user/teams page: the keys of the
+// rows the boundary can name. A row that names no key at all drops; a
+// row any row-shape can read — the route's rows are loose objects, so
+// a drifted wire answers them — that still names no key adds nothing.
+// One dropped row is the row rule. A page that is not an array, and a
+// non-empty page that names no key at all, answer null — a failed read
+// the callers heal by re-reading, never a settled empty set: the api
+// documents id, name, and slug on every row, so a page that names
+// nothing is a drifted wire, not a user with no teams. A genuinely
+// empty page stays []:
+export const parseTeamRows = (raw: unknown): string[] | null => {
+  if (!Array.isArray(raw)) return null;
+  const keys: string[] = [];
+  for (const row of raw) {
+    const parsed = ZTeamRow.safeParse(row);
+    if (!parsed.success) continue;
+    const teamKeys = teamKeysOf({
+      ...(typeof parsed.data.id === "number" ? { id: parsed.data.id } : {}),
+      ...(parsed.data.name?.trim() ? { name: parsed.data.name.trim() } : {}),
+      ...(parsed.data.slug?.trim() ? { slug: parsed.data.slug.trim() } : {}),
+    });
+    if (teamKeys.length > 0) keys.push(...teamKeys);
+  }
+  if (raw.length > 0 && keys.length === 0) return null;
+  return keys;
+};
+
 // The pull request a notification subject's url names: the api url's
 // own path — /repos/{owner}/{repo}/pulls/{number} — under whatever host
 // the api answers from. Null when the path names anything else.
@@ -329,18 +526,30 @@ const labelOf = (raw: string | null | undefined): string | undefined => {
 };
 
 // One notifications page (GET /notifications), read down to the rows
-// the kind wakes on: a review request aimed at the token's own user, on
-// a pull request. A row with any other reason (a mention, an
-// authorship, a subscription) or any other subject type drops here —
-// the kind exists for review requests, and a row that can never wake
-// takes no marker. A row whose subject url does not name a pull request
-// drops with it. The subject url the mail prints takes the CI labels'
-// control-character fold — the pull request it names is read off the
-// raw url first.
+// the kind wakes on: a review request aimed at the token's own user,
+// or a mention of that user — both on a pull request. The reason set
+// is the two the kind serves (broadened 2026-12, after a live
+// re-review ask arrived as a comment plus a mention and the thread's
+// reason read mention): a row with any other reason (an authorship, a
+// subscription) or any other subject type drops here, and a row that
+// can never wake takes no marker. A row whose subject url does not
+// name a pull request drops with it. The subject url the mail prints
+// takes the CI labels' control-character fold — the pull request it
+// names is read off the raw url first.
 //
 // A non-empty page whose every row fails the row shape is a drifted
 // wire, not a healthy empty feed: it answers null — a failed read — so
 // a baseline-pending row keeps its flag instead of spending on nothing.
+//
+// The broadened reason set wakes stale rows once on upgrade (a settled
+// feed watch's spent markers are the poll's only filter — notification
+// rows the old reason filter dropped took no marker, so every unread
+// mention already sitting in a registered feed wakes on this build's
+// first pass over it; the notifications read's row window bounds it).
+// The upgrade note lives here with the split: no migration row rides
+// the watch, the alternative — spending unmarked old rows at the first
+// post-upgrade pass — would want a version stamp the row has no home
+// for.
 //
 // The reason is trusted not to survive unrelated bumps — unverified.
 // The wake reads a bumped review_requested row as a request arriving (a
@@ -365,8 +574,9 @@ export const parseNotificationRows = (
     readable += 1;
     const threadId = String(parsed.data.id).trim();
     const updatedAt = parsed.data.updated_at.trim();
+    const reason = parsed.data.reason.trim();
     if (!threadId || !updatedAt) continue;
-    if (parsed.data.reason.trim() !== "review_requested") continue;
+    if (reason !== "review_requested" && reason !== "mention") continue;
     const subjectUrl = parsed.data.subject?.url?.trim();
     if (parsed.data.subject?.type?.trim() !== "PullRequest" || !subjectUrl) {
       continue;
@@ -377,6 +587,7 @@ export const parseNotificationRows = (
     rows.push({
       threadId,
       updatedAt,
+      reason,
       repo: target.repo,
       number: target.number,
       ...(url ? { url } : {}),

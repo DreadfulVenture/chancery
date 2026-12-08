@@ -56,6 +56,14 @@ export type WatchEvent = {
   baseline?: boolean;
   /** The watch dissolves after this event's one terminal delivery. */
   terminal?: boolean;
+  /**
+   * Terminal-only: the dissolve is the whole delivery — no mail is
+   * rendered or sent, and the settle neither consults nor records the
+   * lane's dedup (a silent exit steals no lane-mate's mail). The
+   * reviewer watch's close rides this: the PR closed or merged
+   * dissolves the watch silently.
+   */
+  silent?: boolean;
 };
 
 // The cursor a poll reads: the watch's progress, kernel-persisted on the
@@ -89,11 +97,17 @@ export type RegisterRequest = {
 };
 
 // The canonical register request, validated by the source's normalize.
+// The login and teams fields ride only the reviewer watch's seed: the
+// register-time resolve of the token user's identity (the login) and
+// the team memberships the kind matches requests against, frozen on
+// the row at register. stampRegister spreads them onto the new row.
 export type WatchRowSeed = {
   kind: string;
   repo: string;
   ref: string;
   note: string | null;
+  login?: string;
+  teams?: string[];
 };
 
 // The batched wait's probe (PRJ-403): one reviews read at arm time,
@@ -146,6 +160,17 @@ export type AdoptedWatch = {
    * requests the arm read. Stamped on the row and restored on adoption.
    */
   reviewers?: string[];
+  /**
+   * The reviewer watch's token-user identity (the github-reviewer
+   * kind): the login the aim filter matches requests and mentions
+   * against, and the team match keys (prefixed t:/s:/n:) built from
+   * GET /user/teams at register — frozen there, by design. Stamped on
+   * the row and restored on adoption; a row without them re-resolves
+   * lazily in the source (an absent field means the register-time
+   * resolve never ran or never succeeded, not an empty set).
+   */
+  login?: string;
+  teams?: string[];
 };
 
 // The kernel's shared mutable state: the fields the factory's closures

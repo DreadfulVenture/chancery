@@ -54,6 +54,7 @@ interface Rig {
 const rig = async (
   startMs = 1_700_000_000_000,
   hook?: (dispatched: RearmEntry[]) => RearmDispatch,
+  dispose?: (sessionId: string) => void,
 ): Promise<Rig> => {
   const stateDir = await tempDir();
   const logger = capturingLogger();
@@ -79,6 +80,7 @@ const rig = async (
     clock: clock as Clock,
     logger,
     dispatch,
+    ...(dispose === undefined ? {} : { dispose }),
   });
   return { clock, logger, stateDir, ledger, dispatched };
 };
@@ -143,6 +145,46 @@ describe("rearm ledger", () => {
 
     expect(r.ledger.live()).toHaveLength(0);
     expect(await journalTypes(r.stateDir)).toEqual([]);
+    // The refusal says the span for both legs — a malformed attempt is
+    // a caller bug, not a spent budget, and the log never names one for
+    // the other (DV-709).
+    const span = r.logger.lines.filter((line) =>
+      line.includes("is outside the budget's span"),
+    );
+    expect(span).toHaveLength(2);
+    expect(span[0]).toContain("attempt 0");
+    expect(span[1]).toContain(`attempt ${MAX_RESUME_ATTEMPTS + 1}`);
+    expect(span[0]).not.toContain("budget (0 left) is spent");
+  });
+
+  it("cancels with the entry's disposal when a dispose hook stands", async () => {
+    const disposed: string[] = [];
+    const r = await rig(1_700_000_000_000, undefined, (sessionId) => {
+      disposed.push(sessionId);
+    });
+    r.ledger.schedule(scheduleInput()); // carries ses-parked-1
+    r.ledger.cancel(
+      "acme/widget",
+      1,
+      "a fresh review request replaced the chain",
+    );
+    // The entry was the session's last pointer; the cancel disposes it
+    // where the cancel strands it (window 0's leaked session, DV-709).
+    expect(disposed).toEqual(["ses-parked-1"]);
+    // A cancel with nothing standing disposes nothing further.
+    r.ledger.cancel("acme/widget", 1, "nothing stood");
+    expect(disposed).toEqual(["ses-parked-1"]);
+  });
+
+  it("cancels an entry without a session without calling the dispose hook", async () => {
+    const disposed: string[] = [];
+    const r = await rig(1_700_000_000_000, undefined, (sessionId) => {
+      disposed.push(sessionId);
+    });
+    r.ledger.schedule(scheduleInput({ sessionId: undefined }));
+    r.ledger.cancel("acme/widget", 1, "replaced");
+    expect(r.ledger.live()).toHaveLength(0);
+    expect(disposed).toEqual([]);
   });
 
   it("replaces the entry when the same PR schedules again", async () => {

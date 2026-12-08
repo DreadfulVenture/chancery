@@ -47,10 +47,17 @@ type SessionRow = {
 };
 
 type GhState = {
+  // The token user (GET /user) and the token user's teams
+  // (GET /user/teams) — the reviewer watch's identity reads.
+  user: Record<string, unknown> | null;
+  userTeams: Array<Record<string, unknown>>;
   pull: Record<string, unknown> | null;
   issue: Record<string, unknown> | null;
   reviews: Array<Record<string, unknown>>;
   comments: Array<Record<string, unknown>>;
+  // The PR's issue timeline (GET .../issues/N/timeline), the rows as
+  // the api carries them — ascending by created_at, Link-paged.
+  timeline: Array<Record<string, unknown>>;
   // Branch name to head sha; a name absent here answers 404.
   branches: Record<string, string>;
   // The token user's notifications feed (GET /notifications), the rows
@@ -102,10 +109,13 @@ type GhState = {
 
 export function ghState(): GhState {
   return {
+    user: null,
+    userTeams: [],
     pull: null,
     issue: null,
     reviews: [],
     comments: [],
+    timeline: [],
     branches: {},
     notifications: [],
     notificationsBad: false,
@@ -172,6 +182,42 @@ export async function startGithub(state: GhState) {
             ? [{ gone: "a row the boundary cannot read" }]
             : state.notifications,
       );
+      return;
+    }
+    if (url.pathname === "/user") {
+      if (state.user === null) {
+        reply(404, { message: "no such row" });
+        return;
+      }
+      reply(200, state.user);
+      return;
+    }
+    if (url.pathname === "/user/teams") {
+      const perPage = Math.max(
+        1,
+        Math.min(100, Number(url.searchParams.get("per_page") ?? 30)),
+      );
+      const page = Math.max(1, Number(url.searchParams.get("page") ?? 1));
+      reply(200, state.userTeams.slice((page - 1) * perPage, page * perPage));
+      return;
+    }
+    const timeline = /^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/timeline$/.exec(
+      url.pathname,
+    );
+    if (timeline) {
+      const perPage = Math.max(
+        1,
+        Math.min(100, Number(url.searchParams.get("per_page") ?? 30)),
+      );
+      const page = Math.max(1, Number(url.searchParams.get("page") ?? 1));
+      const slice = state.timeline.slice((page - 1) * perPage, page * perPage);
+      const headers: Record<string, string> = {};
+      if (state.timeline.length > page * perPage) {
+        const target = `http://${url.host}${url.pathname}?per_page=${perPage}`;
+        const last = Math.ceil(state.timeline.length / perPage);
+        headers.Link = `<${target}&page=${page + 1}>; rel="next", <${target}&page=${last}>; rel="last"`;
+      }
+      reply(200, slice, headers);
       return;
     }
     const branch = /^\/repos\/[^/]+\/[^/]+\/branches\/(.+)$/.exec(url.pathname);
@@ -570,6 +616,71 @@ export const mkNotification = (
   },
   ...over,
 });
+
+// The token user's record (GET /user): the login the reviewer watch's
+// aim filter matches against.
+export const USER_LOGIN = "lovelace";
+
+export const mkUser = (
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  login: USER_LOGIN,
+  id: 7,
+  type: "User",
+  ...over,
+});
+
+// A team row of GET /user/teams. name carries free text the mail must
+// never misread — it stands in for the display name.
+export const mkTeam = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  name: `team-${id}`,
+  slug: `team-${id}-slug`,
+  ...over,
+});
+
+// A timeline row (GET .../issues/N/timeline): the common event
+// properties, plus the per-type fields the row's event names. body
+// stands in for the free text the mail must never carry.
+export const mkTimelineRow = (
+  id: number,
+  event: string,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  id,
+  node_id: `node-${id}`,
+  event,
+  actor: { login: "grace" },
+  created_at: new Date(Date.now() - 60_000).toISOString(),
+  body: "the comment text the mail must never carry",
+  ...over,
+});
+
+// A review_requested timeline row: the docs' fields (review_requester
+// and requested_reviewer), or requested_team when the test says so.
+export const mkRequestRow = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> =>
+  mkTimelineRow(id, "review_requested", {
+    review_requester: { login: "grace" },
+    requested_reviewer: { login: USER_LOGIN },
+    ...over,
+  });
+
+// A mentioned timeline row: the docs' actor sentence is the pin — the
+// actor is the user mentioned.
+export const mkMentionRow = (
+  id: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> =>
+  mkTimelineRow(id, "mentioned", {
+    actor: { login: USER_LOGIN },
+    ...over,
+  });
 
 // A workflow run row; each id is its own workflow unless the test says
 // otherwise. display_title carries the commit or pull request title on

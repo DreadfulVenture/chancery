@@ -113,14 +113,11 @@ import {
 import { forgetOf, registerOf } from "./access.ts";
 import { waitReviewsOf } from "./wait.ts";
 // The lane dedup (DV-674, review 23627): the per-session event match
-// across the families' two id forms, and the settled record the close's
-// dissolve needs.
-import {
-  laneSettledEvent,
-  ownedDelivered,
-  recordLaneSettled,
-  twinDelivered,
-} from "./lane.ts";
+// across the families' two id forms.
+import { ownedDelivered, twinDelivered } from "./lane.ts";
+// The terminal path's machinery (the settle, the debug-op shim, the
+// mail leg) lives in terminal.ts beside this module's other arms.
+import { opsOf, sendVerdictMail, settleTerminal } from "./terminal.ts";
 // The registry's durable store and its kernel-side machinery (DV-689
 // half one): the write legs, the degraded refusal, the adoption walk,
 // and the list merge — the kernel is the sole writer, and these are the
@@ -145,7 +142,14 @@ const FIELD_KINDS = new Set(["id", "ref", "url", "status", "measure"]);
 // The event's and the field's full key sets: a key outside them is
 // refused like a bad kind — the event is the contract, exactly, and
 // nothing rides in under an unnamed key.
-const EVENT_KEYS = new Set(["id", "type", "fields", "baseline", "terminal"]);
+const EVENT_KEYS = new Set([
+  "id",
+  "type",
+  "fields",
+  "baseline",
+  "terminal",
+  "silent",
+]);
 const FIELD_KEYS = new Set(["kind", "name", "value"]);
 
 // The event's shape at the kernel's boundary: an id, a type, and fields
@@ -255,23 +259,6 @@ const holdBaselineless = (state: KernelState, watch: AdoptedWatch): void => {
   state.debug("watch.baseline.held", { id: watch.id });
 };
 
-const opsOf = (
-  state: KernelState,
-  source: WatchSource,
-  watch: AdoptedWatch,
-  event: WatchEvent,
-  checkpoint: DeliverCheckpoint,
-) => {
-  const named = source.debugOp?.(checkpoint, watch, event);
-  state.debug(
-    named?.op ?? `event.${checkpoint}`,
-    named?.attrs ?? {
-      id: watch.id,
-      event: event.id,
-    },
-  );
-};
-
 // A source event outside the contract: said on its own line, never
 // marked, never delivered. Its id is free to return well-formed on a
 // later pass.
@@ -287,43 +274,6 @@ const refuseEvent = (
       isRecord(event) && typeof event.id === "string" ? event.id : null,
     )} on watch ${watch.id}: ${why}`,
   );
-};
-
-// Remove the watch's row from its session's stamp: the poller's answer
-// to the close, so no forget follows. A removal that cannot commit
-// retries on the next pass — the delivered marker already stops any
-// second event meanwhile.
-const dissolveWatch = async (state: KernelState, watch: AdoptedWatch) => {
-  const next = await patchStamps(
-    state.ctx,
-    state.debug,
-    watch.session,
-    (rows) => rows.filter((candidate) => candidate?.id !== watch.id),
-  );
-  if (next === false) {
-    state.debug("watch.undissolved", { id: watch.id });
-    return;
-  }
-  state.registry.delete(watch.id);
-  storeDel(state, watch.id);
-  state.debug("watch.dissolved", { id: watch.id });
-};
-
-// The verdict's mail leg: the stamp write has committed, so the mail is
-// sent, stopped or not — a miss is said, never retried (the module's
-// mail rule).
-const sendVerdictMail = async (
-  state: KernelState,
-  watch: AdoptedWatch,
-  mail: string,
-) => {
-  try {
-    await state.ctx.session.synthetic({ sessionID: watch.session, text: mail });
-  } catch (error) {
-    console.error(
-      `[forgejo-watcher] mail delivery to ${watch.session} failed: ${error}`,
-    );
-  }
 };
 
 // Mark first, deliver second: a verdict is delivered once, ever — the
@@ -459,158 +409,6 @@ const deliver = async (
   const mail = source.render(watch, event, detail);
   await sendVerdictMail(state, watch, mail);
   opsOf(state, source, watch, event, "delivered");
-};
-
-// The close's stamp write: mark the terminal event, and when the row
-// was already marked, remove it on the same write — the mail decision
-// is made against failedWrites after it commits.
-const markTerminal = async (
-  state: KernelState,
-  watch: AdoptedWatch,
-  event: WatchEvent,
-): Promise<{ spentOrOwed: boolean; next: unknown }> => {
-  let spentOrOwed = false;
-  const next = await patchStamps(
-    state.ctx,
-    state.debug,
-    watch.session,
-    (rows) => {
-      const row = rows.find((candidate) => candidate?.id === watch.id);
-      if (!row) return null;
-      if (ownedDelivered(row.delivered, event.id)) {
-        // Marked before — by this instance's failed write, or by another
-        // pass or instance. Either way the removal rides this write; the
-        // mail decision is made against failedWrites after it commits.
-        spentOrOwed = true;
-        return rows.filter((candidate) => candidate?.id !== watch.id);
-      }
-      row.delivered = {
-        ...(isRecord(row.delivered) ? row.delivered : {}),
-        [event.id]: true,
-      };
-      return rows;
-    },
-  );
-  return { spentOrOwed, next };
-};
-
-// The dissolved row's legs: the registry drops it, the store's row goes
-// with it — the removal's one word, named once.
-const dropDissolvedRow = (state: KernelState, watch: AdoptedWatch): void => {
-  state.registry.delete(watch.id);
-  storeDel(state, watch.id);
-  state.debug("watch.dissolved", { id: watch.id });
-};
-
-// The forgotten row's legs: a verified forget (the fresh stamp read
-// succeeded and lacked the row) drops the registry entry and the store
-// row — the same legs the gone-session exit runs, because a
-// session-gone watch must not ride boot adoption as a zombie.
-const dropForgottenRow = (state: KernelState, watch: AdoptedWatch): void => {
-  state.registry.delete(watch.id);
-  storeDel(state, watch.id);
-  state.debug("watch.forgotten", { id: watch.id });
-};
-
-// The stamp write's answers on the terminal path, before the mail
-// decision: the gone session (the runtime drops the watch), the
-// verified forget, and the failed write (the marker may have applied —
-// the next pass re-reads it and mails it as its own failed write).
-const terminalAnswerOf = (
-  state: KernelState,
-  source: WatchSource,
-  watch: AdoptedWatch,
-  event: WatchEvent,
-  spentOrOwed: boolean,
-  next: unknown,
-): boolean => {
-  if (next === undefined) {
-    state.registry.delete(watch.id);
-    storeDel(state, watch.id);
-    state.debug("watch.inert", { id: watch.id });
-    return true;
-  }
-  if (next === null) {
-    dropForgottenRow(state, watch);
-    return true;
-  }
-  if (next === false) {
-    if (spentOrOwed) return true;
-    state.failedWrites.add(`${watch.id} ${event.id}`);
-    opsOf(state, source, watch, event, "unstamped");
-    return true;
-  }
-  return false;
-};
-
-// A terminal event's one mail, before the watch dissolves: the stamp
-// discipline is the verdict's, staged — mark the close on the row,
-// mail, then remove the row. The marker is the once-only record, so a
-// mail miss is said and never retried, and the dissolve is only ever
-// attempted after this pass's marker write committed.
-const settleTerminal = async (
-  state: KernelState,
-  source: WatchSource,
-  watch: AdoptedWatch,
-  event: WatchEvent,
-) => {
-  if (state.stopped) return;
-  const attempt = `${watch.id} ${event.id}`;
-  const { spentOrOwed, next } = await markTerminal(state, watch, event);
-  if (terminalAnswerOf(state, source, watch, event, spentOrOwed, next)) {
-    return;
-  }
-  if (spentOrOwed && !state.failedWrites.has(attempt)) {
-    // Another pass or instance marked the close and holds the mail:
-    // the removal (committed above) is this pass's whole job.
-    state.registry.delete(watch.id);
-    storeDel(state, watch.id);
-    opsOf(state, source, watch, event, "already");
-    return;
-  }
-  // This pass's write committed: any attempt it retired is spent, and a
-  // fresh mark carries the mail.
-  state.failedWrites.delete(attempt);
-  if (!spentOrOwed) watch.delivered[event.id] = true;
-  // One wake per event per session: a same-session watch that already
-  // carried this close's mail ends here — no second mail, the row still
-  // dissolving on its own terminal marker. The lane's settled record
-  // answers where the lane-mate dissolved with its markers: whichever
-  // watch took the queue's close delivery mails it, the other's REST
-  // word reads the record and stays silent (review 23627).
-  if (
-    twinDelivered(state, watch, event) ||
-    laneSettledEvent(state, watch, event)
-  ) {
-    if (spentOrOwed) dropDissolvedRow(state, watch);
-    else await dissolveWatch(state, watch);
-    recordLaneSettled(state, watch, event);
-    opsOf(state, source, watch, event, "deduped");
-    return;
-  }
-  await settleMailOf(state, source, watch, event, spentOrOwed);
-};
-
-// The settle's tail: the close's mail, the lane record (the next watch
-// of the lane reads it silent), and the dissolved row — the stamps
-// removal riding the mark's write or the dissolve's own.
-const settleMailOf = async (
-  state: KernelState,
-  source: WatchSource,
-  watch: AdoptedWatch,
-  event: WatchEvent,
-  spentOrOwed: boolean,
-) => {
-  const mail = source.render(watch, event, undefined);
-  await sendVerdictMail(state, watch, mail);
-  opsOf(state, source, watch, event, "delivered");
-  recordLaneSettled(state, watch, event);
-  if (!spentOrOwed) {
-    await dissolveWatch(state, watch);
-    return;
-  }
-  // Owed mail, retired above: the removal rode the same committed write.
-  dropDissolvedRow(state, watch);
 };
 
 // The baseline spend: a register whose own baseline read could not run

@@ -98,6 +98,7 @@ let
       ./kernel/block.ts
       ./kernel/registry.ts
       ./kernel/lane.ts
+      ./kernel/terminal.ts
       ./kernel/watch-store.ts
       ./forgejo/wait.ts
       ./forgejo/parse.ts

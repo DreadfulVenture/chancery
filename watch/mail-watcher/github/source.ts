@@ -43,19 +43,31 @@
 //   (GET /notifications), the review coordinator's feed. What wakes: a
 //   review request aimed at the token's user — a first request, or a
 //   re-request (the thread's updated_at bump is the re-request's new
-//   marker); a row with any other reason never wakes and takes no
-//   marker — the kind exists for review requests. The read asks the
-//   api's all=true — read threads stay in the answer, so a request the
-//   token user reads in their own GitHub ui never hides from the
-//   watcher — and the watcher still never marks a thread read: the
-//   user's unread state stays theirs. The delivered marker is the
-//   thread id and the updated_at together, so an unchanged row never
-//   re-wakes and a bumped one is a new wake. The register-time
-//   baseline spends the feed's review requests as the backlog; a feed
+//   marker) — or a mention of that user, both on a pull request (the
+//   reason set broadened 2026-12, after a live re-review ask arrived
+//   as a comment plus a mention and the thread's reason read mention);
+//   a row with any other reason never wakes and takes no marker. The
+//   wake and its mail carry the reason, so the consumer tells a
+//   request from a mention. The read asks the api's all=true — read
+//   threads stay in the answer, so a request the token user reads in
+//   their own GitHub ui never hides from the watcher — and the
+//   watcher still never marks a thread read: the user's unread state
+//   stays theirs. The delivered marker is the thread id and the
+//   updated_at together, so an unchanged row never re-wakes and a
+//   bumped one is a new wake. The register-time
+//   baseline spends the feed's waking rows as the backlog; a feed
 //   the register read could not see splits at the register time on its
 //   first successful read, by the rows' updated_at. The subject's PR
 //   title stops at the parser — the event and the mail carry ids, the
 //   pull request's ref, and the subject's url.
+//
+// - "github-reviewer" — one pull request by number, the reviewer
+//   watch: the timeline's review requests and mentions aimed at the
+//   token user, the identity resolve (the login and the team match
+//   keys, frozen on the row at register), and the silent dissolve at
+//   the close. Its full kind doc and poll live in reviewer.ts, beside
+//   notifications.ts for the feed's poll; the wake's events and mails
+//   live in events.ts.
 //
 // The CI verdict, on github-pr and github-branch alike, reads the head
 // sha's three surfaces — the GitHub Actions workflow runs, the check
@@ -87,7 +99,8 @@
 // is the once-only marker key, prefixed so the id namespaces can never
 // collide inside one row (`r<id>` for reviews, `c<id>` for comments,
 // `chg@<updated_at>` for the record's change, `ci@<sha>` for a head's CI
-// verdict, `n<thread>@<updated_at>` for a notifications row, the fixed
+// verdict, `n<thread>@<updated_at>` for a notifications row, `t<id>`
+// for the reviewer watch's timeline events, the fixed
 // `closed` for the terminal — a GitHub review id and comment id come
 // from two independent sequences). The register-time
 // baseline spends the backlog the watch already carries — the pages'
@@ -160,45 +173,31 @@ import {
   type WatchCursor,
   type WatchEvent,
   type WatchRowSeed,
+  type StampRow,
 } from "../kernel/kernel.ts";
 import { WatchSource } from "../kernel/source.ts";
 
+import { readsOf, type GitHubError, type GitHubReads } from "./reads.ts";
+import { parseNotificationRows, parseRecord } from "./parse.ts";
+import { notificationsPoll, notificationsSeedOf } from "./notifications.ts";
 import {
-  GH_LIST_CAP,
-  readsOf,
-  type GitHubError,
-  type GitHubReads,
-} from "./reads.ts";
+  reviewerBaselineSpend,
+  reviewerIdentitySeed,
+  reviewerPoll,
+  type ReviewerDeps,
+} from "./reviewer.ts";
+import { recordPoll } from "./record.ts";
 import {
-  ciVerdictOf,
-  parseBranchHead,
-  parseCheckRunPage,
-  parseCombinedStatus,
-  parseCommentRows,
-  parseNotificationRows,
-  parseRecord,
-  parseReviewRows,
-  parseWorkflowRunPage,
-  type ParsedComment,
-  type ParsedNotification,
-  type ParsedRecord,
-  type ParsedReview,
-} from "./parse.ts";
-import {
-  changeEventOf,
-  ciEventOf,
-  ciMail,
-  closedEventOf,
-  commentEventOf,
-  commentMail,
   changeMail,
+  ciMail,
   closedMail,
+  commentMail,
   eventValue,
-  notificationEventOf,
   notificationMarkerOf,
-  reviewEventOf,
   reviewMail,
   reviewRequestMail,
+  reviewerMentionMail,
+  reviewerRequestMail,
 } from "./events.ts";
 
 const GH_DEFAULT_URL = "https://api.github.com";
@@ -206,10 +205,7 @@ const GH_KIND_PR = "github-pr";
 const GH_KIND_ISSUE = "github-issue";
 const GH_KIND_BRANCH = "github-branch";
 const GH_KIND_NOTIFICATIONS = "github-notifications";
-// The notifications kind's register shape: the repo field is the
-// literal "github" (the slack-channel kind's "slack"), the ref the feed.
-const GH_NOTIFICATIONS_REPO = "github";
-const GH_NOTIFICATIONS_FEED = "notifications";
+const GH_KIND_REVIEWER = "github-reviewer";
 // The rate limit's backoff ceiling: the api's own reset, never trusted
 // further than fifteen minutes out (a bad clock must not park the
 // source past a plausible window).
@@ -303,21 +299,6 @@ const registerRecordOf = async (
   }
 };
 
-// The api's timestamps carry their offset, so they parse as absolute
-// times against the host's register time; the two clocks can drift, so
-// an item within the skew of the register can land on either side.
-const arrivedAfter = (ts: string | undefined, at: number | null): boolean => {
-  if (at === null || ts === undefined) return false;
-  const time = Date.parse(ts);
-  return Number.isFinite(time) && time > at;
-};
-
-const refUsable = (watch: AdoptedWatch): boolean => {
-  if (watch.kind === GH_KIND_BRANCH) return watch.ref.length > 0;
-  const number = Number(watch.ref);
-  return Number.isInteger(number) && number > 0;
-};
-
 // The GitHub source: the contract's class shape over the module's pure
 // boundary (the parsers, the event builders, the mail builders) and its
 // reads. The claim group gives github-pr one owner per repo+number — a
@@ -337,6 +318,12 @@ export class GitHubSource extends WatchSource {
   // The rate limit's in-memory state: a backoff-until said once when it
   // extends, reset by nothing (expiry reads normally again).
   private backoffUntil = 0;
+
+  // The token user's identity, resolved lazily for rows that carry no
+  // frozen cache (the reviewer watch's): the login and team match keys
+  // part-wise, filled by the reads that succeed. The reviewer module
+  // reads and fills it; the annotate hook persists it onto the row.
+  private identity: { login?: string; teams?: string[] } = {};
 
   constructor(deps: { debug: Debug }) {
     super(deps.debug);
@@ -402,62 +389,56 @@ export class GitHubSource extends WatchSource {
     return held;
   }
 
-  // The change wake's account rules, stateless: a spent chg@ marker at
-  // or past the bump means the change already woke (or an older bump
-  // did — the markers ratchet); an item carrying the bump's own
-  // timestamp means the item's wake is the bump's.
-  private changeOvertaken(
-    delivered: Record<string, boolean>,
-    updatedAt: string,
-  ): boolean {
-    for (const key of Object.keys(delivered)) {
-      if (!key.startsWith("chg@")) continue;
-      if (key.slice(4) >= updatedAt) return true;
-    }
-    return false;
-  }
-
-  private bumpAccounted(
-    record: ParsedRecord,
-    items: Array<{ ts?: string }>,
-  ): boolean {
-    return items.some(
-      (item) => item.ts !== undefined && item.ts === record.updatedAt,
-    );
-  }
-
   kinds(): readonly string[] {
-    return [GH_KIND_PR, GH_KIND_ISSUE, GH_KIND_BRANCH, GH_KIND_NOTIFICATIONS];
+    return [
+      GH_KIND_PR,
+      GH_KIND_ISSUE,
+      GH_KIND_BRANCH,
+      GH_KIND_NOTIFICATIONS,
+      GH_KIND_REVIEWER,
+    ];
   }
 
   // A branch claims in its own group: a branch named "12" and pull
   // request #12 are different watches. The notifications feed claims
-  // too: one owner per feed, so a second register returns the claimed watch.
+  // too: one owner per feed, so a second register returns the claimed
+  // watch. The reviewer watch claims in its own group as well — one
+  // owner per repo+number — and not github-pr's: the two kinds' wake
+  // sets differ (reviews, comments, CI against requests and mentions),
+  // so a session may hold both on one pull request and neither claim
+  // may swallow the other.
   claimGroupOf(kind: string): string | null {
     if (kind === GH_KIND_PR) return "github-pull";
     if (kind === GH_KIND_BRANCH) return "github-branch";
     if (kind === GH_KIND_NOTIFICATIONS) return "github-notifications";
+    if (kind === GH_KIND_REVIEWER) return "github-reviewer";
     return null;
   }
 
-  normalize(req: RegisterRequest): WatchRowSeed {
+  // The per-pass deps the moved kinds' functions take (notifications
+  // and reviewer): the reads, the debug, the pass-memo'd read one key
+  // per surface (shared with the lane-mates), and the delivered map's
+  // read.
+  private passDeps(pass: PassContext): Omit<ReviewerDeps, "identity"> {
+    return {
+      reads: this.githubReads,
+      debug: this.debug,
+      memoRead: (key, read) => this.throughMemo(pass.memo, key, read),
+      isSpent: (cursor, id) => this.isSpent(cursor, id),
+    };
+  }
+
+  async normalize(req: RegisterRequest): Promise<WatchRowSeed> {
     const kind = this.checkKind(req);
     const ref = String(req.ref || "").trim();
     // The notifications feed is not a repo record: its repo is the
-    // literal "github" and its ref names the one feed the kind reads.
+    // literal "github" and its ref names the one feed the kind reads
+    // (notificationsSeedOf owns the shape).
     if (kind === GH_KIND_NOTIFICATIONS) {
-      const repo = String(req.repo || "").trim();
-      if (repo !== GH_NOTIFICATIONS_REPO) {
-        throw new Error(
-          `watcher_register: for kind ${GH_KIND_NOTIFICATIONS}, repo must be "${GH_NOTIFICATIONS_REPO}" (got ${JSON.stringify(req.repo)})`,
-        );
-      }
-      if (ref !== GH_NOTIFICATIONS_FEED) {
-        throw new Error(
-          `watcher_register: for kind ${GH_KIND_NOTIFICATIONS}, ref must name the feed — "${GH_NOTIFICATIONS_FEED}" (got ${JSON.stringify(req.ref)})`,
-        );
-      }
-      return { kind, repo, ref, note: this.normalizeNote(req) };
+      return {
+        ...notificationsSeedOf(req, ref),
+        note: this.normalizeNote(req),
+      };
     }
     // The repo reads lowercase, the Forgejo pair's symmetric form: the
     // claim match is exact-equality on the repo, so a mixed-case
@@ -473,17 +454,36 @@ export class GitHubSource extends WatchSource {
         `watcher_register: repo must be owner/name (got ${JSON.stringify(req.repo)})`,
       );
     }
+    this.checkRef(kind, ref);
+    const note = this.normalizeNote(req);
+    // The reviewer watch's register-time resolve: the token user's
+    // login and team match keys, read once and frozen on the row (the
+    // identity resolve's rules are reviewerIdentitySeed's).
+    if (kind === GH_KIND_REVIEWER) {
+      const identity = await reviewerIdentitySeed(
+        this.githubReads,
+        this.debug,
+        this.identity,
+      );
+      return { kind, repo, ref, note, ...identity };
+    }
+    return { kind, repo, ref, note };
+  }
+
+  // The register's ref half, the record kinds': a branch needs a
+  // name; the numbered kinds a positive integer, named by the kind.
+  private checkRef(kind: string, ref: string): void {
     if (kind === GH_KIND_BRANCH) {
       if (!ref || ref.length > 200) {
         throw new Error("watcher_register: ref must be a branch name");
       }
-    } else if (!/^\d+$/.test(ref)) {
+      return;
+    }
+    if (!/^\d+$/.test(ref)) {
       throw new Error(
-        `watcher_register: ref must be the numeric ${kind === GH_KIND_PR ? "pull request" : "issue"} number (got ${JSON.stringify(req.ref)})`,
+        `watcher_register: ref must be the numeric ${kind === GH_KIND_ISSUE ? "issue" : "pull request"} number (got ${JSON.stringify(ref)})`,
       );
     }
-    const note = this.normalizeNote(req);
-    return { kind, repo, ref, note };
   }
 
   // The register-time baseline: the items the pages already carry and
@@ -496,7 +496,7 @@ export class GitHubSource extends WatchSource {
   // SSO challenge. The kind guard and the unread-to-pending mapping are
   // the base's template.
   protected baselineKinds(): readonly string[] {
-    return [GH_KIND_PR, GH_KIND_ISSUE, GH_KIND_NOTIFICATIONS];
+    return [GH_KIND_PR, GH_KIND_ISSUE, GH_KIND_NOTIFICATIONS, GH_KIND_REVIEWER];
   }
 
   protected noteBaselineUnread(_seed: WatchRowSeed, error: unknown): void {
@@ -508,9 +508,10 @@ export class GitHubSource extends WatchSource {
   protected async readBaseline(
     seed: WatchRowSeed,
   ): Promise<Record<string, boolean> | null> {
-    // The notifications feed's backlog: the review requests the feed
-    // already carries, spent at their own markers. A row of any other
-    // reason takes no marker — it can never wake.
+    // The notifications feed's backlog: the waking rows the feed
+    // already carries (a review request or a mention), spent at their
+    // own markers. A row of any other reason takes no marker — it can
+    // never wake.
     if (seed.kind === GH_KIND_NOTIFICATIONS) {
       const rows = parseNotificationRows(
         await this.githubReads.notifications(),
@@ -518,6 +519,19 @@ export class GitHubSource extends WatchSource {
       if (rows === null) return null;
       return Object.fromEntries(
         rows.map((row) => [notificationMarkerOf(row), true]),
+      );
+    }
+    // The reviewer watch's backlog: the timeline's rows, spent at
+    // their markers. The record read runs first — the same refusal
+    // gate the record kinds register under.
+    if (seed.kind === GH_KIND_REVIEWER) {
+      const [owner, repo] = seed.repo.split("/");
+      await registerRecordOf(this.githubReads, seed, true);
+      return reviewerBaselineSpend(
+        this.githubReads,
+        owner,
+        repo,
+        Number(seed.ref),
       );
     }
     const [owner, repo] = seed.repo.split("/");
@@ -565,397 +579,37 @@ export class GitHubSource extends WatchSource {
     // The notifications feed is not a repo record: its repo is the
     // literal "github", so it dispatches before the owner/name split.
     if (watch.kind === GH_KIND_NOTIFICATIONS) {
-      return this.pollNotifications(watch, cursor, pass);
+      return notificationsPoll(this.passDeps(pass), watch, cursor);
     }
-    return this.pollRecord(watch, cursor, pass);
-  }
-
-  // The notifications feed's pass: one /notifications read per pass,
-  // shared by every watch of this kind through the memo's key, and the
-  // review requests the markers have not spent.
-  private async pollNotifications(
-    watch: AdoptedWatch,
-    cursor: WatchCursor,
-    pass: PassContext,
-  ): Promise<WatchEvent[] | null> {
-    const rows = parseNotificationRows(
-      await this.throughMemo(
-        pass.memo,
-        `github notifications ${watch.repo}/${watch.ref}`,
-        () => this.githubReads.notifications(),
-      ),
-    );
-    if (rows === null) {
-      this.debug("notifications.unparsed", { id: watch.id, kind: watch.kind });
-      return null;
-    }
-    if (cursor.baselinePending) {
-      return this.notificationsSplit(rows, cursor.baselineAt);
-    }
-    return rows
-      .filter((row) => !this.isSpent(cursor, notificationMarkerOf(row)))
-      .map(notificationEventOf);
-  }
-
-  // The baseline-pending pass's split at the register time: a review
-  // request whose updated_at is past it arrived after the watch and
-  // wakes; the rest is the backlog, spent and waking nobody. A row with
-  // no parseable time is spent; a stamp with no register time never
-  // reaches this split — the kernel holds it before polling.
-  private notificationsSplit(
-    rows: ParsedNotification[],
-    baselineAt: number | null,
-  ): WatchEvent[] {
-    return rows.map((row) => {
-      const event = notificationEventOf(row);
-      return arrivedAfter(row.updatedAt, baselineAt)
-        ? event
-        : { ...event, baseline: true };
-    });
-  }
-
-  // The record kinds' pass: the pr, issue, and branch watches.
-  private async pollRecord(
-    watch: AdoptedWatch,
-    cursor: WatchCursor,
-    pass: PassContext,
-  ): Promise<WatchEvent[] | null> {
-    const [owner, repo] = watch.repo.split("/");
-    const branch = watch.kind === GH_KIND_BRANCH;
-    const number = Number(watch.ref);
-    const pr = watch.kind === GH_KIND_PR;
-    if (!owner || !repo || !refUsable(watch)) {
-      this.debug("watch.ref.unusable", { id: watch.id, kind: watch.kind });
-      return null;
-    }
-
-    if (branch) return this.pollBranch(watch, cursor, pass, owner, repo);
-
-    const recordKey = `github record ${pr ? "pulls" : "issues"} ${watch.repo}#${number}`;
-    const record = parseRecord(
-      await this.throughMemo(pass.memo, recordKey, () =>
-        this.githubReads.record(owner, repo, number, pr),
-      ),
-      pr,
-    );
-    if (!record) {
-      this.debug("record.unparsed", { id: watch.id, kind: watch.kind, number });
-      return null;
-    }
-    if (cursor.baselinePending) {
-      return this.baselineEvents(watch, cursor, pass, pr, number, record);
-    }
-    // The close ends a github-pr watch: the record read alone decides it
-    // (the Forgejo pr lifecycle's shape — the close pass reads no items),
-    // one terminal mail, then the row dissolves.
-    if (pr && record.state === "closed") {
-      return [closedEventOf(record)];
-    }
-    return this.freshEvents(watch, cursor, pass, pr, number, record);
-  }
-
-  // The baseline-pending pass: the reviews and comments the pages carry
-  // and the record's change, split at the register time.
-  private async baselineEvents(
-    watch: AdoptedWatch,
-    cursor: WatchCursor,
-    pass: PassContext,
-    pr: boolean,
-    number: number,
-    record: NonNullable<ReturnType<typeof parseRecord>>,
-  ): Promise<WatchEvent[] | null> {
-    const [owner, repo] = watch.repo.split("/");
-    const reviewRows = pr
-      ? parseReviewRows(
-          await this.throughMemo(
-            pass.memo,
-            `github reviews ${watch.repo}#${number}`,
-            () => this.githubReads.reviews(owner, repo, number),
-          ),
-        )
-      : [];
-    const commentRows = parseCommentRows(
-      await this.throughMemo(
-        pass.memo,
-        `github comments ${watch.repo}#${number}`,
-        () => this.githubReads.comments(owner, repo, number),
-      ),
-    );
-    if (reviewRows === null || commentRows === null) {
-      this.debug("items.unparsed", {
-        id: watch.id,
-        kind: watch.kind,
-        number,
-      });
-      return null;
-    }
-    return this.baselineSplit(cursor, record, reviewRows, commentRows);
-  }
-
-  // The baseline-pending pass's split at the register time: a review
-  // submitted, a comment created, or a record bump after it arrived after
-  // the watch and wakes; the rest is the backlog, spent and waking
-  // nobody. A post-register bump takes the open pass's change rule over
-  // the post-register items, so an item that accounts for it is its one
-  // wake. An item without a time that parses has no honest split point
-  // and is spent; a row with no register time never reaches this split —
-  // the kernel holds it before polling.
-  private baselineSplit(
-    cursor: WatchCursor,
-    record: ParsedRecord,
-    reviewRows: ParsedReview[],
-    commentRows: ParsedComment[],
-  ): WatchEvent[] {
-    const arrived = (ts: string | undefined) =>
-      arrivedAfter(ts, cursor.baselineAt);
-    const late = (event: WatchEvent, ts: string | undefined) =>
-      arrived(ts) ? event : { ...event, baseline: true };
-    const events = [
-      ...reviewRows.map((review) =>
-        late(reviewEventOf(review), review.submittedAt),
-      ),
-      ...commentRows.map((comment) =>
-        late(commentEventOf(comment), comment.createdAt),
-      ),
-    ];
-    if (!arrived(record.updatedAt)) {
-      events.push({ ...changeEventOf(record), baseline: true });
-      return events;
-    }
-    const change = this.changeEvent(
-      record,
-      cursor,
-      reviewRows.filter((review) => arrived(review.submittedAt)),
-      commentRows.filter((comment) => arrived(comment.createdAt)),
-    );
-    if (change) events.push(change);
-    return events;
-  }
-
-  // The open watch's fresh events: the reviews and comments neither
-  // marker spent, and the record's change when the bump is neither
-  // spent nor overtaken nor accounted for by a served item.
-  private async freshEvents(
-    watch: AdoptedWatch,
-    cursor: WatchCursor,
-    pass: PassContext,
-    pr: boolean,
-    number: number,
-    record: NonNullable<ReturnType<typeof parseRecord>>,
-  ): Promise<WatchEvent[]> {
-    const [owner, repo] = watch.repo.split("/");
-    const reviewsKey = `github reviews ${watch.repo}#${number}`;
-    const commentsKey = `github comments ${watch.repo}#${number}`;
-    const reviewRows = pr
-      ? parseReviewRows(
-          await this.throughMemo(pass.memo, reviewsKey, () =>
-            this.githubReads.reviews(owner, repo, number),
-          ),
-        )
-      : [];
-    const commentRows = parseCommentRows(
-      await this.throughMemo(pass.memo, commentsKey, () =>
-        this.githubReads.comments(owner, repo, number),
-      ),
-    );
-    if (reviewRows === null || commentRows === null) {
-      this.debug("items.unparsed", { id: watch.id, kind: watch.kind, number });
-      return [];
-    }
-    const events: WatchEvent[] = [
-      ...this.freshItems(cursor, reviewRows, commentRows),
-    ];
-    const change = this.changeEvent(record, cursor, reviewRows, commentRows);
-    if (change) events.push(change);
-    if (pr) {
-      events.push(
-        ...(await this.prCiEvents(watch, cursor, pass, record, owner, repo)),
-      );
-    }
-    return events;
-  }
-
-  // The pull request's head CI, read only while the head's verdict is
-  // unspent. A CI read that fails costs this pass its CI wake alone: the
-  // review, comment, and change wakes the pass already holds still go.
-  private async prCiEvents(
-    watch: AdoptedWatch,
-    cursor: WatchCursor,
-    pass: PassContext,
-    record: ParsedRecord,
-    owner: string,
-    repo: string,
-  ): Promise<WatchEvent[]> {
-    if (!record.headSha) {
-      this.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
-      return [];
-    }
-    try {
-      return await this.ciEvents(
+    // The reviewer watch: its own pass over the timeline, in
+    // reviewer.ts.
+    if (watch.kind === GH_KIND_REVIEWER) {
+      return reviewerPoll(
+        { ...this.passDeps(pass), identity: this.identity },
         watch,
         cursor,
         pass,
-        record.headSha,
-        owner,
-        repo,
       );
-    } catch (error) {
-      this.debug("head.ci.unread", { id: watch.id, error: String(error) });
-      return [];
     }
-  }
-
-  // The branch watch's pass: the head resolves fresh each pass, so a
-  // later push presents a new head and a fresh verdict to wait on. A
-  // deleted branch skips the pass and leaves the watch in place.
-  private async pollBranch(
-    watch: AdoptedWatch,
-    cursor: WatchCursor,
-    pass: PassContext,
-    owner: string,
-    repo: string,
-  ): Promise<WatchEvent[] | null> {
-    const sha = parseBranchHead(
-      await this.throughMemo(
-        pass.memo,
-        `github branch ${watch.repo}:${watch.ref}`,
-        () => this.githubReads.branch(owner, repo, watch.ref),
-      ),
-    );
-    if (!sha) {
-      this.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
-      return null;
-    }
-    return this.ciEvents(watch, cursor, pass, sha, owner, repo);
-  }
-
-  // The head's verdict, once per sha: nothing while the head has no CI
-  // or any of it is still running, and nothing once the sha's marker is
-  // spent — the reads stop there too.
-  private async ciEvents(
-    watch: AdoptedWatch,
-    cursor: WatchCursor,
-    pass: PassContext,
-    sha: string,
-    owner: string,
-    repo: string,
-  ): Promise<WatchEvent[]> {
-    if (this.isSpent(cursor, `ci@${sha}`)) return [];
-    const runs = parseWorkflowRunPage(
-      await this.throughMemo(
-        pass.memo,
-        `github workflow-runs ${watch.repo}@${sha}`,
-        () => this.githubReads.workflowRuns(owner, repo, sha),
-      ),
-    );
-    const checks = parseCheckRunPage(
-      await this.throughMemo(
-        pass.memo,
-        `github check-runs ${watch.repo}@${sha}`,
-        () => this.githubReads.checkRuns(owner, repo, sha),
-      ),
-    );
-    const status = parseCombinedStatus(
-      await this.throughMemo(
-        pass.memo,
-        `github status ${watch.repo}@${sha}`,
-        () => this.githubReads.combinedStatus(owner, repo, sha),
-      ),
-    );
-    if (!runs || !checks || !status) {
-      this.debug("head.ci.unparsed", { id: watch.id, sha });
-      return [];
-    }
-    const verdict = ciVerdictOf(runs, checks, status);
-    if (verdict.state === "incomplete") {
-      const reads = {
-        "workflow-runs": runs,
-        "check-runs": checks,
-        statuses: status,
-      };
-      this.noteIncomplete(watch, sha, verdict.surface, reads[verdict.surface]);
-      return [];
-    }
-    if (verdict.state !== "done") {
-      this.debug(`head.ci.${verdict.state}`, { id: watch.id, sha });
-      return [];
-    }
-    return [ciEventOf(sha, verdict)];
-  }
-
-  // A short read says why, so an operator can tell a head past the page
-  // cap, which never reaches a verdict, from a list that returned fewer
-  // rows than its own total (most likely the list changed between pages,
-  // and a later pass may read it whole) and from a row the parser dropped.
-  private noteIncomplete(
-    watch: AdoptedWatch,
-    sha: string,
-    surface: string,
-    read: { total: number; served: number },
-  ): void {
-    const { total, served } = read;
-    this.debug("head.ci.incomplete", {
-      id: watch.id,
-      sha,
-      surface,
-      reason:
-        total > GH_LIST_CAP
-          ? `the api's total of ${total} passes the ${GH_LIST_CAP}-row page cap`
-          : served < total
-            ? `the page walk returned ${served} rows of the api's total of ${total}`
-            : "a row the parser could not read",
+    return recordPoll(this.passDeps(pass), watch, cursor, pass, {
+      pr: watch.kind === GH_KIND_PR,
+      branch: watch.kind === GH_KIND_BRANCH,
     });
-  }
-
-  // The reviews and comments neither marker spent.
-  private freshItems(
-    cursor: WatchCursor,
-    reviewRows: NonNullable<ReturnType<typeof parseReviewRows>>,
-    commentRows: NonNullable<ReturnType<typeof parseCommentRows>>,
-  ): WatchEvent[] {
-    return [
-      ...reviewRows
-        .filter((review) => !this.isSpent(cursor, `r${review.id}`))
-        .map(reviewEventOf),
-      ...commentRows
-        .filter((comment) => !this.isSpent(cursor, `c${comment.id}`))
-        .map(commentEventOf),
-    ];
-  }
-
-  // The record's change event, when the bump is neither spent nor
-  // overtaken nor accounted for by a served item.
-  private changeEvent(
-    record: NonNullable<ReturnType<typeof parseRecord>>,
-    cursor: WatchCursor,
-    reviewRows: NonNullable<ReturnType<typeof parseReviewRows>>,
-    commentRows: NonNullable<ReturnType<typeof parseCommentRows>>,
-  ): WatchEvent | undefined {
-    const freshReviews = reviewRows.filter(
-      (review) => !this.isSpent(cursor, `r${review.id}`),
-    );
-    const freshComments = commentRows.filter(
-      (comment) => !this.isSpent(cursor, `c${comment.id}`),
-    );
-    if (
-      freshReviews.length === 0 &&
-      freshComments.length === 0 &&
-      !this.isSpent(cursor, `chg@${record.updatedAt}`) &&
-      !this.changeOvertaken(cursor.delivered, record.updatedAt) &&
-      !this.bumpAccounted(record, [
-        ...reviewRows.map((review) => ({ ts: review.submittedAt })),
-        ...commentRows.map((comment) => ({ ts: comment.createdAt })),
-      ])
-    ) {
-      return changeEventOf(record);
-    }
-    return undefined;
   }
 
   // The verdicts: the event's fields laid back out under the mail
   // builders' own names. A wake is a prompt, not a diff — the mail
-  // names what is knowable; the woken session fetches the rest.
+  // names what is knowable; the woken session fetches the rest. The
+  // reviewer watch's wakes render through the reviewer builders (the
+  // request's and mention's own mails; the silent terminal never
+  // renders — the kernel's settle skips the mail leg).
   render(watch: AdoptedWatch, event: WatchEvent): string {
+    if (watch.kind === GH_KIND_REVIEWER) {
+      if (event.type === "review-request")
+        return reviewerRequestMail(watch, event);
+      if (event.type === "mention") return reviewerMentionMail(watch, event);
+      return closedMail(watch, event);
+    }
     if (event.type === "review") return reviewMail(watch, event);
     if (event.type === "comment") return commentMail(watch, event);
     if (event.type === "change") return changeMail(watch, event);
@@ -966,10 +620,17 @@ export class GitHubSource extends WatchSource {
 
   // The delivery discipline's debug ops, source-named: review.* for a
   // review wake, comment.* for a comment, change.* for the record's
-  // change, ci.* for a head's CI verdict, review-request.* for a review
-  // request aimed at the user, lifecycle.* for the terminal close. The
-  // poll's own notes on a head's CI read are head.ci.*, so a filter on
-  // ci. sees only delivery.
+  // change, ci.* for a head's CI verdict, review-request.* for a
+  // review request aimed at the user (the feed's and the reviewer
+  // watch's), mention.* for a mention of the user, lifecycle.* for the
+  // terminal close — lifecycle.silent for the reviewer watch's
+  // silent dissolve, which delivers no mail. The unstamped checkpoint
+  // keeps its own op even when the dissolve is silent: the marker
+  // wasn't stamped and the watch dissolves again next pass — the one
+  // debug filter needs to tell it apart from a healthy close, so the
+  // silent flag rides the unstamped op's attrs. The poll's own notes
+  // on a head's CI read are head.ci.*, so a filter on ci. sees only
+  // delivery.
   debugOp(
     checkpoint: DeliverCheckpoint,
     watch: AdoptedWatch,
@@ -977,7 +638,19 @@ export class GitHubSource extends WatchSource {
   ) {
     if (event.terminal) {
       if (checkpoint === "unstamped") {
-        return { op: "lifecycle.unstamped", attrs: { id: watch.id } };
+        return {
+          op: "lifecycle.unstamped",
+          attrs: {
+            id: watch.id,
+            ...(event.silent === true ? { silent: true } : {}),
+          },
+        };
+      }
+      if (event.silent === true) {
+        return {
+          op: "lifecycle.silent",
+          attrs: { id: watch.id, how: eventValue(event, "how") },
+        };
       }
       return {
         op: `lifecycle.${checkpoint}`,
@@ -993,7 +666,27 @@ export class GitHubSource extends WatchSource {
             ? { id: watch.id, ci: event.id }
             : event.type === "review-request"
               ? { id: watch.id, request: event.id }
-              : { id: watch.id, change: event.id };
+              : event.type === "mention"
+                ? { id: watch.id, mention: event.id }
+                : { id: watch.id, change: event.id };
     return { op: `${event.type}.${checkpoint}`, attrs };
+  }
+
+  // The row hygiene inside the mark's stamp patch: the reviewer
+  // watch's lazy identity persist — a row that reached its wake
+  // without a frozen cache takes the process's resolve onto the row
+  // here, healing the absence on the stamp (the poll never writes
+  // stamps; this hook is the one source-to-stamp channel). A row that
+  // carries its own frozen set is left exactly as registered.
+  annotate(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
+    if (watch.kind !== GH_KIND_REVIEWER) return;
+    if (!watch.login && this.identity.login) {
+      row.login = this.identity.login;
+      watch.login = this.identity.login;
+    }
+    if (!watch.teams && this.identity.teams) {
+      row.teams = [...this.identity.teams];
+      watch.teams = [...this.identity.teams];
+    }
   }
 }

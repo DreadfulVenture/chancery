@@ -12,6 +12,7 @@ import {
   type ParsedNotification,
   type ParsedRecord,
   type ParsedReview,
+  type ParsedTimelineEvent,
 } from "./parse.ts";
 
 // The events the source's poll answers: the poll's reads, laid onto the
@@ -50,7 +51,9 @@ export const commentEventOf = (comment: ParsedComment): WatchEvent => ({
 // thread read — so an unchanged row must not re-wake, while a thread
 // whose updated_at bumps is a new marker and a new wake. The event's
 // type is the request's own, never a review variant: a request aimed
-// at the user is not a review.
+// at the user is not a review. The reason rides the event (the api's
+// own spelling) so the mail says what it is — a review request or a
+// mention.
 export const notificationMarkerOf = (row: ParsedNotification): string =>
   `n${row.threadId}@${row.updatedAt}`;
 
@@ -59,8 +62,84 @@ export const notificationEventOf = (row: ParsedNotification): WatchEvent => ({
   type: "review-request",
   fields: [
     { kind: "id", name: "thread", value: row.threadId },
+    { kind: "status", name: "reason", value: row.reason },
     { kind: "ref", name: "pr", value: `${row.repo}#${row.number}` },
     ...(row.url ? [{ kind: "url", name: "pr-url", value: row.url }] : []),
+  ],
+});
+
+// The reviewer watch's wakes (the github-reviewer kind). Each wake is
+// one timeline event, the marker prefixed t so the timeline's id space
+// can never collide with the other families' markers inside one row.
+// The PR identity and url ride every event; the request carries who
+// asked and who or what team was asked, plus the first-vs-re-request
+// round when the reviews read settled it; the mention carries that the
+// user was mentioned — never the comment that mentioned (free text
+// stops at the parser).
+
+export type ReviewerAim = { how: "user" } | { how: "team"; team: string };
+
+export const reviewerRequestEventOf = (
+  row: Extract<ParsedTimelineEvent, { kind: "request" }>,
+  pr: string,
+  aim: ReviewerAim,
+  round: "first" | "re-request" | undefined,
+  url: string | undefined,
+): WatchEvent => ({
+  id: `t${row.id}`,
+  type: "review-request",
+  fields: [
+    { kind: "id", name: "timeline-event", value: row.id },
+    { kind: "ref", name: "pr", value: pr },
+    ...(row.requester
+      ? [{ kind: "ref" as const, name: "requester", value: row.requester }]
+      : []),
+    ...(aim.how === "user"
+      ? [
+          {
+            kind: "ref" as const,
+            name: "requested-reviewer",
+            value: row.reviewer!,
+          },
+        ]
+      : [{ kind: "ref" as const, name: "requested-team", value: aim.team }]),
+    ...(round
+      ? [{ kind: "status" as const, name: "round", value: round }]
+      : []),
+    ...(url ? [{ kind: "url" as const, name: "pr-url", value: url }] : []),
+  ],
+});
+
+export const reviewerMentionEventOf = (
+  row: Extract<ParsedTimelineEvent, { kind: "mention" }>,
+  pr: string,
+  url: string | undefined,
+): WatchEvent => ({
+  id: `t${row.id}`,
+  type: "mention",
+  fields: [
+    { kind: "id", name: "timeline-event", value: row.id },
+    { kind: "ref", name: "pr", value: pr },
+    ...(url ? [{ kind: "url", name: "pr-url", value: url }] : []),
+  ],
+});
+
+// The reviewer watch's close: a silent terminal — the PR closed or
+// merged dissolves the watch with no mail (the operator's explicit
+// call; the github-pr watch's terminal mails, this one does not). The
+// how field rides only for the dissolve's debug line.
+export const reviewerClosedEventOf = (record: ParsedRecord): WatchEvent => ({
+  id: "closed",
+  type: "closed",
+  terminal: true,
+  silent: true,
+  fields: [
+    { kind: "id", name: "lifecycle", value: "closed" },
+    {
+      kind: "status",
+      name: "how",
+      value: record.merged ? "merged" : "closed unmerged",
+    },
   ],
 });
 
@@ -204,26 +283,77 @@ export const changeMail = (watch: AdoptedWatch, event: WatchEvent): string => {
   return mailEnvelope(lines);
 };
 
-// The review request's mail: what it is — a request aimed at the user,
-// never a review. The line states the request, never its arrival: the
-// wake reads a bumped review_requested row, and the parser's comment
-// carries the reason-trust caveat. The subject url is the api row's
-// own pointer; the PR title the feed carries has nowhere to ride and
-// must not. The url and the repo name it carries ride the wire, so
-// both take the CI labels' control-character fold — one clean line
-// each, no smuggled line break.
+// The feed's wake mail: what it is — a review request or a mention,
+// per the row's reason; never a review variant. The line states the
+// request, never its arrival: the wake reads a bumped review_requested
+// row, and the parser's comment carries the reason-trust caveat. The
+// subject url is the api row's own pointer; the PR title the feed
+// carries has nowhere to ride and must not. The url and the repo name
+// it carries ride the wire, so both take the CI labels'
+// control-character fold — one clean line each, no smuggled line break.
 export const reviewRequestMail = (
   watch: AdoptedWatch,
   event: WatchEvent,
 ): string => {
+  const mention = eventValue(event, "reason") === "mention";
+  const lines = [
+    mention ? "GitHub mail — mention" : "GitHub mail — review request",
+    watchHead(watch),
+    "",
+    `${mention ? "mention of you" : "review request for you"} on ${foldOf(eventValue(event, "pr") ?? "")}`,
+  ];
+  if (eventValue(event, "pr-url"))
+    lines.push(`url ${foldOf(eventValue(event, "pr-url")!)}`);
+  return mailEnvelope(lines);
+};
+
+// The reviewer watch's mails: what it is — a request or a mention,
+// never a review variant. A user-aimed request reads "review request
+// for you" (or "review re-request" when the round settled on a
+// re-request); a team-aimed one names the team; a mention reads
+// "mention of you". The who-asked line names the requester's login;
+// a mention's row carries no asker at all (the docs' actor sentence
+// names the mentioned user, and the comment that did the mentioning is
+// free text that stops at the parser).
+export const reviewerRequestMail = (
+  watch: AdoptedWatch,
+  event: WatchEvent,
+): string => {
+  const team = eventValue(event, "requested-team");
+  const reRequested = eventValue(event, "round") === "re-request";
   const lines = [
     "GitHub mail — review request",
     watchHead(watch),
     "",
-    `review request for you on ${foldOf(eventValue(event, "pr") ?? "")}`,
+    `${
+      team
+        ? `review request for your team ${team}`
+        : reRequested
+          ? "review re-request for you"
+          : "review request for you"
+    } on ${eventValue(event, "pr") ?? `${watch.repo}#${watch.ref}`}`,
+  ];
+  if (eventValue(event, "requester"))
+    lines.push(`asked by ${eventValue(event, "requester")}`);
+  if (eventValue(event, "round"))
+    lines.push(`round ${eventValue(event, "round")}`);
+  if (eventValue(event, "pr-url"))
+    lines.push(`url ${eventValue(event, "pr-url")}`);
+  return mailEnvelope(lines);
+};
+
+export const reviewerMentionMail = (
+  watch: AdoptedWatch,
+  event: WatchEvent,
+): string => {
+  const lines = [
+    "GitHub mail — mention",
+    watchHead(watch),
+    "",
+    `mention of you on ${eventValue(event, "pr") ?? `${watch.repo}#${watch.ref}`}`,
   ];
   if (eventValue(event, "pr-url"))
-    lines.push(`url ${foldOf(eventValue(event, "pr-url")!)}`);
+    lines.push(`url ${eventValue(event, "pr-url")}`);
   return mailEnvelope(lines);
 };
 

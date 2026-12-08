@@ -1,7 +1,8 @@
 // The github-notifications kind's scenarios: the token user's own
 // notifications feed (GET /notifications), waking once per review
-// request aimed at that user — first request or re-request — over the
-// loopback fake's notifications route.
+// request aimed at that user — first request or re-request — or per
+// mention of that user (the reason carried in the wake and its mail),
+// over the loopback fake's notifications route.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -147,14 +148,16 @@ test("a feed answer that is not a page of rows skips the pass and keeps the pend
   });
 });
 
-test("the feed's review requests at register are the spent backlog — none of them wakes", async () => {
+test("the feed's waking rows at register are the spent backlog — none of them wakes", async () => {
   const state = ghState();
-  // The live feed's shape the kind shipped against: seven review
-  // requests sitting in the feed, beside a mention and an issue row.
+  // The live feed's shape the kind shipped against, broadened: seven
+  // review requests and a mention sitting in the feed, beside an issue
+  // row the kind never wakes on.
   const backlog = Array.from({ length: 7 }, (_, i) => mkNotification(901 + i));
+  const mention = mkNotification(908, { reason: "mention" });
   state.notifications = [
     ...backlog,
-    mkNotification(908, { reason: "mention" }),
+    mention,
     mkNotification(909, {
       subject: {
         title: "the issue title the mail must never carry",
@@ -171,11 +174,14 @@ test("the feed's review requests at register are the spent backlog — none of t
     await settle(40);
     assert.equal(fixture.mails.length, 0, "the backlog never wakes");
     const row = feedRow(fixture);
-    assert.deepEqual(row.delivered, markersOf(backlog));
+    assert.deepEqual(row.delivered, {
+      ...markersOf(backlog),
+      ...markersOf([mention]),
+    });
     assert.equal(
       Object.keys(row.delivered!).length,
-      7,
-      "only the review requests took markers",
+      8,
+      "only the waking rows took markers",
     );
   });
 });
@@ -208,7 +214,7 @@ test("a feed row whose updated_at bumps wakes again — the re-request case — 
   });
 });
 
-test("a mention row never wakes and takes no marker; neither does a subject that is not a pull request", async () => {
+test("a mention row wakes with its reason — a mention, never a review request — and a subject that is not a pull request stays silent", async () => {
   const state = ghState();
   state.notifications = [];
   await withWatcher(state, async (fixture) => {
@@ -217,8 +223,38 @@ test("a mention row never wakes and takes no marker; neither does a subject that
     assert.equal(fixture.mails.length, 0);
     assert.deepEqual(feedRow(fixture).delivered, {});
 
+    // The mention case that drove the broadening: a re-review ask
+    // arrived as comment-plus-mention and the thread's reason read
+    // mention — the old filter dropped it.
     state.notifications = [
-      mkNotification(901, { reason: "mention" }),
+      mkNotification(901, {
+        reason: "mention",
+        updated_at: new Date().toISOString(),
+      }),
+    ];
+    await waitFor(() => fixture.mails.length === 1);
+    const mail = fixture.mails[0];
+    assert.equal(mail.sessionID, "ses-1");
+    const text = envelope(mail.text);
+    assert.ok(text.includes("GitHub mail — mention"), text);
+    assert.ok(
+      text.includes(`watch ${feedRow(fixture)!.id} — github-notifications`),
+      text,
+    );
+    assert.ok(text.includes("mention of you on acme/widgets#12"), text);
+    assert.ok(text.includes(`url ${PR_SUBJECT_URL}`), text);
+    assert.ok(!text.includes("the PR title the mail must never carry"), text);
+    assert.ok(
+      Object.keys(feedRow(fixture).delivered!).some((key) =>
+        key.startsWith("n901@"),
+      ),
+      "the mention row took its marker",
+    );
+
+    // A subject that is not a pull request, and a reason outside the
+    // kind's set: silent, no marker.
+    state.notifications = [
+      ...state.notifications,
       mkNotification(902, {
         subject: {
           title: "the issue title the mail must never carry",
@@ -226,21 +262,15 @@ test("a mention row never wakes and takes no marker; neither does a subject that
           type: "Issue",
         },
       }),
-      mkNotification(903, {
-        subject: {
-          title: "the unnamable subject's title",
-          url: "https://api.github.example.invalid/repos/acme/widgets/pulls/none",
-          type: "PullRequest",
-        },
-      }),
+      mkNotification(903, { reason: "authorship" }),
     ];
     await passesOver(state, "/notifications", 3);
-    assert.equal(fixture.mails.length, 0, "other reasons never wake");
-    assert.deepEqual(
-      feedRow(fixture).delivered,
-      {},
-      "a row that can never wake takes no marker",
+    assert.equal(
+      fixture.mails.length,
+      1,
+      "other reasons and subjects never wake",
     );
+    assert.equal(Object.keys(feedRow(fixture).delivered!).length, 1);
   });
 });
 

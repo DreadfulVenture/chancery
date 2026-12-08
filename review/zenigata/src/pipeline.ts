@@ -23,9 +23,10 @@ import { skipReply } from "./replies.js";
 import { skipReview } from "./review.js";
 import type { Ctx, Logger } from "./ctx.js";
 import type { LiveSessions } from "./status.js";
-import { runReview, runReviewResume } from "./review.js";
+import { runReview, runReviewResume, CLEANUP_TIMEOUT_MS } from "./review.js";
 import { dispatchFailureOf, stepReviewFailureChain } from "./review/chain.js";
 import { runReply } from "./replies.js";
+import { withTimeout } from "./with-timeout.js";
 
 export type ReviewRequestedEvent = Extract<
   ForgeEvent,
@@ -514,6 +515,31 @@ export class EventPipeline {
       (ctx, ev) => this.reviewPipeline(ctx, ev),
       (error) => this.chainRejectedRun(event, error, 0, event.eventId),
     );
+  }
+
+  /**
+   * A cancelled re-arm chain's disposal of its held session (DV-709).
+   * At window 0 the chain's entry was the session's only pointer — the
+   * failed run's journal record stores no ids for the sweep to retire
+   * it from — so the cancel itself disposes. At a non-zero window the
+   * sweep owns the id and this does nothing. Fire-and-forget: the
+   * cancel never awaits it, and a failed dispose is said and moves on.
+   */
+  disposeParkedSession(sessionId: string): void {
+    if (this.ctx.config.retentionWindowSeconds !== 0) return;
+    withTimeout(this.ctx.sessions.dispose(sessionId), CLEANUP_TIMEOUT_MS)
+      .then(() => {
+        this.logger.info(
+          `disposed the parked session a cancelled chain held: ${sessionId}`,
+        );
+      })
+      .catch((error) => {
+        this.logger.error(
+          `disposing the parked session a cancelled chain held failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
   }
 
   /**

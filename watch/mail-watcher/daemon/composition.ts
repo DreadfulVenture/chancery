@@ -44,7 +44,7 @@ import {
 } from "../slack/source.ts";
 // The GitHub source: the watcher's second source on the kernel contract
 // (github.ts) — tool-registered kinds (github-pr, github-issue,
-// github-branch, github-notifications) whose
+// github-branch, github-notifications, github-reviewer) whose
 // watches ride the registering session's stamp, the Forgejo source's
 // registration shape.
 import { GitHubSource } from "../github/source.ts";

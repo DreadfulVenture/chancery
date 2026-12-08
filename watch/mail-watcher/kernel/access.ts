@@ -95,6 +95,8 @@ const stampRegister = async (
       ? { baseline: "pending" as const, baselineAt: Date.now() }
       : {}),
     ...(seed.note ? { note: seed.note } : {}),
+    ...(seed.login ? { login: seed.login } : {}),
+    ...(seed.teams ? { teams: seed.teams } : {}),
     delivered: spentMap,
   };
   const stamped = await patchStamps(state.ctx, state.debug, caller, (rows) => [

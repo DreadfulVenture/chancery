@@ -275,6 +275,7 @@ function bootRearmLedger(
     clock: deps.rearmClock ?? systemClock,
     logger,
     dispatch: (entry) => pipeline()?.processResume(entry) ?? false,
+    dispose: (sessionId) => pipeline()?.disposeParkedSession(sessionId),
   });
 }
 

@@ -39,21 +39,31 @@ Forgejo runs and wakes its session when a pull-request review arrives after the 
 turns PagerDuty incidents into mail the same way; the Linear source turns ticket changes on watched Linear projects into
 mail under the same temporal rule — a ticket's changes wake only from its registration cursor onward, never the
 pre-registration backlog. The GitHub source follows pull requests (`github-pr`), issues (`github-issue`), pushed
-branches (`github-branch`), and the token user's own notifications feed (`github-notifications`) by polling the REST
-API. A `github-notifications` watch wakes once per review request aimed at the token's user — a first request or a
-re-request; a mention or any other reason never wakes, the feed's review requests at register are the spent backlog, the
-read includes read threads (the api's `all=true`) so a request the user reads in their own GitHub ui still wakes, and
-the watcher never marks a thread read — the user's unread state stays theirs. A `github-pr` or `github-branch` watch
-wakes once when its head commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that
-other apps post (a review bot, a security scanner), and the combined commit status, and holding while a workflow run or
-check run is still unfinished or a workflow run is awaiting a maintainer's approval. A new head pushed arms a fresh
-verdict. The director registers a `github-branch` watch at dispatch when a worktree's origin is on github.com, and the
-Forgejo `branch` watch for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each
-requested pull request's reviews once and answers per request immediately: a review request Forgejo still owes a verdict
-on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms its own watch row that mails once when the
-requested reviewer's verdict lands and dissolves, while a pull request whose latest interaction is already a verdict (or
-that carries no reviews) answers nothing-pending in the tool result and creates no row, so the register-backlog spend
-never eats a review that is pending right now. All of the reading and every source token live in the standalone daemon
+branches (`github-branch`), the token user's own notifications feed (`github-notifications`), and one pull request as
+the reviewer (`github-reviewer`) by polling the REST API. A `github-notifications` watch wakes once per review request
+aimed at the token's user — a first request or a re-request — or per mention of that user, the reason carried in the
+wake and its mail so a review request reads apart from a mention; any other reason never wakes, the waking rows at
+register are the spent backlog, the read includes read threads (the api's `all=true`) so a request the user reads in
+their own GitHub ui still wakes, and the watcher never marks a thread read — the user's unread state stays theirs. A
+feed watch upgrades with one burst of late mention mails: rows the old reason filter dropped took no spent marker, so
+the first pass after the upgrade wakes every unread mention still in the feed's read row window, once. A
+`github-reviewer` watch follows one GitHub pull request as the reviewer: one wake per review request aimed at the token
+user — directly, or through a team the user belonged to at register — and one wake per mention of that user, each
+carrying who asked and who or what team was asked (or that the user was mentioned), whether the request is a first
+request or a re-request where the pull request's reviews on record can settle it, and the pull request's number and url;
+no wake is ever a review, and no comment text rides one. The register reads the token user's login and team memberships
+once and freezes them on the watch — a team joined later takes a re-register — and a pull request that closes or merges
+dissolves the watch silently: no terminal mail, no forget. A `github-pr` or `github-branch` watch wakes once when its
+head commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that other apps post (a
+review bot, a security scanner), and the combined commit status, and holding while a workflow run or check run is still
+unfinished or a workflow run is awaiting a maintainer's approval. A new head pushed arms a fresh verdict. The director
+registers a `github-branch` watch at dispatch when a worktree's origin is on github.com, and the Forgejo `branch` watch
+for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each requested pull request's
+reviews once and answers per request immediately: a review request Forgejo still owes a verdict on — an unanswered
+REQUEST_REVIEW marker with no verdict after it — arms its own watch row that mails once when the requested reviewer's
+verdict lands and dissolves, while a pull request whose latest interaction is already a verdict (or that carries no
+reviews) answers nothing-pending in the tool result and creates no row, so the register-backlog spend never eats a
+review that is pending right now. All of the reading and every source token live in the standalone daemon
 (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and proxies the watch tools to the
 daemon's local route.
 
@@ -290,9 +300,9 @@ provides:
   `dbPath`, the slack, github, pagerduty, and linear blocks, and optionally `webhookUrl`). Keep tokens and the webhook
   secret out of it: each source reads its token from the environment first and the file wins per key, so a token in the
   file overrides the secret one, and a file in the nix store is world-readable. The GitHub kinds (`github-pr`,
-  `github-issue`, `github-branch`, `github-notifications`, and with them the director's GitHub CI watch at dispatch)
-  work only when the file carries the github block and a github token is set, in the block or `GITHUB_TOKEN` (the
-  environment is the place for it, as above); without them a register of a GitHub kind throws.
+  `github-issue`, `github-branch`, `github-notifications`, `github-reviewer`, and with them the director's GitHub CI
+  watch at dispatch) work only when the file carries the github block and a github token is set, in the block or
+  `GITHUB_TOKEN` (the environment is the place for it, as above); without them a register of a GitHub kind throws.
 - The GitHub token has to be able to read check runs on every watched repository, because the CI verdict reads them. A
   gh CLI OAuth token (for example the output of `gh auth token`), a classic personal access token with `repo` scope, or
   a GitHub App token can. A fine-grained personal access token cannot: GitHub's docs for the check-runs route
@@ -301,8 +311,8 @@ provides:
   `repo` scope on a private repository. On a fine-grained token every CI read fails, the watcher's debug log records
   GitHub's refusal on a `head.ci.unread` line, and no verdict arrives. Beyond check runs, the watcher reads branches,
   pull requests and their reviews and comments, issues and their comments, the token user's notifications feed, read
-  threads included (read only — it never marks a thread read), Actions workflow runs, and commit statuses, all
-  read-only.
+  threads included (read only — it never marks a thread read), the token user's own record and team memberships (the
+  reviewer watch's aim filter), pull request timelines, Actions workflow runs, and commit statuses, all read-only.
 
 - The secrets in the environment, from a file the service manager reads: `FORGEJO_TOKEN` (the watcher is off without
   it), `SLACK_TOKEN`, `GITHUB_TOKEN`, `PAGERDUTY_TOKEN`, `LINEAR_TOKEN`, `WATCHER_WEBHOOK_SECRET` (empty or unset makes

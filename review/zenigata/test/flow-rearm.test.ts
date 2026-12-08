@@ -94,6 +94,27 @@ const moveAfterIntake = (
   getReviewRequest: (repo, pr, opts) => inner.getReviewRequest(repo, pr, opts),
 });
 
+/** The adapter over the double whose intake read dies once the gate closes. */
+const failIntakeRead = (
+  inner: ForgeDouble,
+  gate: { closed: boolean },
+): ForgeAdapter => ({
+  getPullRequest: async (repo, pr, opts) => {
+    if (gate.closed) {
+      throw new Error("the intake read failed");
+    }
+    return inner.getPullRequest(repo, pr, opts);
+  },
+  getPostedReview: (repo, pr, headSha, opts) =>
+    inner.getPostedReview(repo, pr, headSha, opts),
+  getDiff: (repo, pr) => inner.getDiff(repo, pr),
+  postReview: (review, opts) => inner.postReview(review, opts),
+  postReply: (input) => inner.postReply(input),
+  postFailureComment: (input) => inner.postFailureComment(input),
+  listOpenPullRequests: (repo, opts) => inner.listOpenPullRequests(repo, opts),
+  getReviewRequest: (repo, pr, opts) => inner.getReviewRequest(repo, pr, opts),
+});
+
 /** A mutable Clock the test jumps between drain passes. */
 const stepClock = (start: number): Clock & { jump(ms: number): void } => {
   const clock = {
@@ -435,6 +456,83 @@ describe("the rearm chain", () => {
     expect(h.forge.clearedRequests).toEqual([]);
     const stillPending = await h.forge.getReviewRequest(REPO, PR);
     expect(stillPending).toMatchObject({ requestRowId: "row-1" });
+  });
+
+  it("a resume that dies before its seat stage schedules the next entry still holding the entry's seats", async () => {
+    const gate = { closed: false };
+    const h = await harness({
+      script: [FAILED_REPLY, FAILED_REPLY],
+      wrapForge: (inner) => failIntakeRead(inner, gate),
+    });
+
+    // The first run fails after its seat stage: the chain holds the
+    // parked session.
+    await postReviewEvent(h, { eventId: "evt-g" });
+    await h.handle.journalSettled();
+    const scheduled = h
+      .journalLines()
+      .filter((line) => line.type === "rearm-scheduled");
+    expect(scheduled).toHaveLength(1);
+    const parked = h.sessions.prompts[0]?.sessionId;
+    expect(scheduled[0]).toMatchObject({
+      originalEventId: "evt-g",
+      resumeEventId: "rearm-evt-g-1",
+      sessionId: parked,
+    });
+
+    // The resume dies in its intake stage, before any seat adoption:
+    // the run's own state carries no seats, so the chain relays the
+    // entry's — the next entry holds the same parked work (DV-709).
+    gate.closed = true;
+    expect(h.handle.rearmSweep()).toBe(1);
+    await h.handle.awaitSettled("rearm-evt-g-1");
+    await h.handle.journalSettled();
+    const next = h
+      .journalLines()
+      .filter((line) => line.type === "rearm-scheduled");
+    expect(next).toHaveLength(2);
+    expect(next[1]).toMatchObject({
+      originalEventId: "evt-g",
+      resumeEventId: "rearm-evt-g-2",
+      sessionId: parked,
+      attempt: 2,
+    });
+    // The parked session still stands; the next resume re-adopts it.
+    expect(h.sessions.disposed).not.toContain(parked);
+  });
+
+  it("a cancel disposes the parked session at window 0, where no journal ids stand for the sweep", async () => {
+    const h = await harness({
+      script: [FAILED_REPLY, POSTED_REPLY],
+      env: { ZENIGATA_RETENTION_WINDOW_SECONDS: "0" },
+    });
+
+    await postReviewEvent(h, { eventId: "evt-h" });
+    await h.handle.journalSettled();
+    const parked = h.sessions.prompts[0]?.sessionId;
+    expect(parked).toBeDefined();
+    // Window 0 journals the failed run with no ids: the chain's entry
+    // is the session's only pointer.
+    expect(h.sessions.disposed).not.toContain(parked);
+
+    // The fresh re-request cancels the chain: the cancel itself
+    // disposes the session the entry held.
+    const fresh = makeReviewRequested({
+      repo: REPO,
+      pr: PR,
+      eventId: "evt-h2",
+    });
+    const response = await h.source.postToIntake(
+      intakeUrl(h),
+      EVENT_TOKEN,
+      fresh,
+    );
+    expect(response.status).toBe(202);
+    await h.handle.awaitSettled(fresh.eventId);
+    expect(h.sessions.disposed).toContain(parked);
+    // The fresh run made its own seat: the dispose names the parked
+    // one only.
+    expect(h.sessions.prompts[1]?.sessionId).not.toBe(parked);
   });
 
   it("re-arms instantly when a fresh re-request lands during the hold", async () => {
