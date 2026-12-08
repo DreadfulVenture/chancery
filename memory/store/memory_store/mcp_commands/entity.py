@@ -28,7 +28,7 @@ import pydantic
 from pydantic import BaseModel, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from memory_store.capture import detect_repo
+from memory_store.capture import detect_project
 from memory_store.mcp_commands.command import Command, ToolContext, ToolError, commands
 from memory_store.store import ENTITY_ALIAS_TYPES, ENTITY_KINDS, UNRECORDED_CONVERSATION
 
@@ -297,12 +297,12 @@ def _session(ctx: ToolContext, args) -> dict:
     resolves agent and demotes the conversation for good (the memory
     write's own rule)."""
     conversation_id = (args.conversation_id or "").strip()
-    repo = detect_repo(args.cwd) if args.cwd else ""
+    project = detect_project(args.cwd) if args.cwd else ""
     triple = {
         "machine": ctx.machine_id,
         "tool": args.app,
         "conversation_id": conversation_id or UNRECORDED_CONVERSATION,
-        "project": repo if conversation_id else "",
+        "project": project if conversation_id else "",
     }
     ctx.store.get_or_create_session(
         machine=ctx.machine_id,

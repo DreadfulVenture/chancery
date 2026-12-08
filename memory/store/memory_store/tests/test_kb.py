@@ -57,7 +57,7 @@ class KbPassTests(unittest.TestCase):
                 "session_id": session,
                 "content": content,
                 "timestamp": timestamp,
-                "repo": project,
+                "project": project,
             }
         )
 
@@ -165,7 +165,7 @@ class KbPassTests(unittest.TestCase):
                 "session_id": session,
                 "content": "a global-neutral fact",
                 "timestamp": "2026-11-01T00:00:00Z",
-                "repo": "",
+                "project": "",
             }
         )
         result = kb.kb_build_pass(
@@ -176,7 +176,7 @@ class KbPassTests(unittest.TestCase):
     def test_behavioural_rows_cannot_reach_the_fold(self):
         # The hard line as a structural fact: the scan reads agent_memory
         # alone, so its row set is exactly the deliberate rows with a
-        # repo stamp — guidance-family rows never enter the query.
+        # project stamp — guidance-family rows never enter the query.
         self._deliberate("m1", "example", "a real fact", "2026-11-01T00:00:00Z")
         self._deliberate("m2", "example", "another fact", "2026-11-02T00:00:00Z")
         scan = kb.delta_scan(self.store)
@@ -1013,7 +1013,7 @@ class KbReadVerbTests(unittest.TestCase):
                 "session_id": session,
                 "content": "a fact",
                 "timestamp": "2026-11-01T00:00:00Z",
-                "repo": "example",
+                "project": "example",
             }
         )
         store.upsert_kb(
@@ -1055,7 +1055,7 @@ class EvictionConsumptionTests(unittest.TestCase):
                 "session_id": session,
                 "content": "the deploy gate rides the staging lane",
                 "timestamp": "2026-11-01T00:00:00Z",
-                "repo": "example",
+                "project": "example",
             }
         )
         # First build folds it; the standing doc carries the claim.

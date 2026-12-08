@@ -57,7 +57,7 @@ def rule_search(
     situation: str,
     limit: int = 8,
     threshold: float = PULL_THRESHOLD,
-    workspace: str | None = None,
+    project: str | None = None,
 ) -> list[dict]:
     """The agent-invoked ask: rules whose situation matches a composed
     situation, strongest first. Same engine as fire (embed + cosine, shared
@@ -77,7 +77,7 @@ def rule_search(
     for row, svec in zip(rows, situation_vecs, strict=True):
         sim = _cosine(query_vec, svec)
         score = sim
-        if workspace and row["scope"] and row["scope"] == workspace:
+        if project and row["scope"] and row["scope"] == project:
             score += 0.15
         if score < threshold:
             continue

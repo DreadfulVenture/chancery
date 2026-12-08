@@ -163,18 +163,18 @@ class ExplicitRecallTests(unittest.TestCase):
     def test_empty_query_returns_nothing(self):
         self.assertEqual(explicit_recall(self.store, "the of and", limit=5), [])
 
-    def test_workspace_scoped_recall_over_episodic_rows(self):
-        """Regression: the episodic leg fetched rows without the `repo`
-        column while the workspace boost reads `row["repo"]` — every
-        workspace-scoped recall touching an episodic FTS hit crashed with
+    def test_project_scoped_recall_over_episodic_rows(self):
+        """Regression: the episodic leg fetched rows without the `project`
+        column while the scoped boost reads `row["project"]` — every
+        project-scoped recall touching an episodic FTS hit crashed with
         IndexError ("No item with that key"). The working leg always
-        selected repo, which is why only scoped recalls died."""
-        results = explicit_recall(self.store, "gateway ownership", limit=5, workspace="example")
+        selected project, which is why only scoped recalls died."""
+        results = explicit_recall(self.store, "gateway ownership", limit=5, project="example")
         episodic = [r for r in results if r["tier"] == "episodic"]
-        self.assertTrue(episodic, "episodic hit must recall under a workspace")
+        self.assertTrue(episodic, "episodic hit must recall under a project")
 
-    def test_workspace_boost_prefers_same_repo(self):
-        results = explicit_recall(self.store, "gateway ownership", limit=5, workspace="example")
+    def test_workspace_boost_prefers_same_project(self):
+        results = explicit_recall(self.store, "gateway ownership", limit=5, project="example")
         for row in results:
             self.assertIn("score", row)
 
@@ -241,7 +241,7 @@ class AgentMemoryRecallTests(unittest.TestCase):
                 "author_id": "hal",
                 "author_type": "human",
                 "kind": "speech",
-                "repo": "example",
+                "project": "example",
                 "app": "opencode",
             }
         )
@@ -263,7 +263,7 @@ class AgentMemoryRecallTests(unittest.TestCase):
                 "timestamp": "2026-11-04T00:00:00Z",
                 "session_id": "ses_gw",
                 "kind": "speech",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "opencode",
                 "captured_by": "hal",

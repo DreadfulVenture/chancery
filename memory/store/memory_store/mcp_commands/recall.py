@@ -9,7 +9,7 @@ from __future__ import annotations
 import pydantic
 from pydantic import BaseModel, Field
 
-from memory_store.capture import resolve_workspace
+from memory_store.capture import resolve_project
 from memory_store.mcp_commands.command import Command, ToolContext, ToolError, commands
 from memory_store.recall import explicit_recall, fts_search_working
 from memory_store.store import elide_content
@@ -25,7 +25,7 @@ class RecallInput(BaseModel):
 
     query: str = Field(description="Natural-language query.")
     limit: int = Field(default=12, description="Maximum results.")
-    workspace: str | None = Field(
+    project: str | None = Field(
         default=None,
         description="Optional override; resolved from cwd by default.",
     )
@@ -52,7 +52,7 @@ class ListInput(BaseModel):
     origin: str | None = Field(
         default=None, description="Filter: capture | deliberate | consolidated."
     )
-    repo: str | None = Field(default=None, description="Filter by repo stamp.")
+    project: str | None = Field(default=None, description="Filter by project stamp.")
     source: str | None = Field(default=None, description="Filter by source label.")
     session_id: str | None = Field(
         default=None,
@@ -81,16 +81,16 @@ def recall(ctx: ToolContext, args: RecallInput) -> dict:
     turns are NOT content results — they surface as per-session pointers
     through memory_find_conversations, and full text is reached via
     memory_list(session_id=...) / memory_get. The length penalty does
-    not apply on this channel. Workspace from `cwd` (plugin-injected)
-    or explicit override; no context -> no workspace boost."""
+    not apply on this channel. Project stamp from `cwd` (plugin-injected)
+    or explicit override; no context -> no project boost."""
     if not (args.query or "").strip():
         raise ToolError("query is required")
-    resolved_workspace = args.workspace or (resolve_workspace(args.cwd) if args.cwd else None)
+    resolved_project = args.project or (resolve_project(args.cwd) if args.cwd else None)
     results = explicit_recall(
         ctx.store,
         args.query,
         limit=args.limit,
-        workspace=resolved_workspace,
+        project=resolved_project,
     )
     framed = []
     for result in results:
@@ -104,7 +104,7 @@ def recall(ctx: ToolContext, args: RecallInput) -> dict:
     return {
         "status": "ok",
         "count": len(framed),
-        "workspace": resolved_workspace,
+        "project": resolved_project,
         "results": framed,
     }
 
@@ -183,7 +183,7 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
     carrying the origin tag folded into the deliberate view."""
     table = args.table
     origin = args.origin
-    repo = args.repo
+    project = args.project
     source = args.source
     session_id = args.session_id
     if table not in MEMORY_TABLES:
@@ -205,9 +205,9 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
         # surfaces carry (the conversation id).
         clauses = ["1 = 1"]
         params: list = []
-        if repo:
-            clauses.append("repo = ?")
-            params.append(repo)
+        if project:
+            clauses.append("project = ?")
+            params.append(project)
         if source:
             clauses.append("source = ?")
             params.append(source)
@@ -216,7 +216,7 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
                    SELECT a.id AS id, a.source AS source, a.timestamp AS timestamp,
                           s.client_conversation_id AS session_id,
                           a.importance AS importance, a.veracity AS veracity,
-                          a.repo AS repo, 'deliberate' AS origin,
+                          a.project AS project, 'deliberate' AS origin,
                           a.app AS app, a.kind AS kind,
                           length(a.content) AS length,
                           substr(a.content, 1, {preview}) AS preview
@@ -225,7 +225,7 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
                    SELECT id AS id, source AS source, timestamp AS timestamp,
                           session_id AS session_id,
                           importance AS importance, veracity AS veracity,
-                          repo AS repo, origin AS origin, app AS app, kind AS kind,
+                          project AS project, origin AS origin, app AS app, kind AS kind,
                           length(content) AS length,
                           substr(content, 1, {preview}) AS preview
                    FROM working_memory
@@ -242,16 +242,16 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
         # pointer surfaces carry.
         drill = ["s.client_conversation_id = ?"]
         drill_params: list = [session_id]
-        if repo:
-            drill.append("a.repo = ?")
-            drill_params.append(repo)
+        if project:
+            drill.append("a.project = ?")
+            drill_params.append(project)
         if source:
             drill.append("a.source = ?")
             drill_params.append(source)
         rows = ctx.store.conn.execute(
             f"""SELECT a.id, a.source, a.timestamp,
                        s.client_conversation_id AS session_id,
-                       a.importance, a.veracity, a.repo, 'deliberate' AS origin,
+                       a.importance, a.veracity, a.project, 'deliberate' AS origin,
                        a.app, a.kind,
                        length(a.content) AS length,
                        substr(a.content, 1, {preview}) AS preview
@@ -279,9 +279,9 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
             # union instead of this branch, so the default here only
             # reaches episodic rows, which are all consolidated.
             clauses.append("origin = 'consolidated'")
-        if repo:
-            clauses.append("repo = ?")
-            params.append(repo)
+        if project:
+            clauses.append("project = ?")
+            params.append(project)
         if source:
             clauses.append("source = ?")
             params.append(source)
@@ -290,7 +290,7 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
         kind_select = "kind" if table == "working_memory" else "'' AS kind"
         rows = ctx.store.conn.execute(
             f"""SELECT id, source, timestamp, session_id, importance, veracity,
-                       repo, origin, app, {kind_select},
+                       project, origin, app, {kind_select},
                        length(content) AS length,
                        substr(content, 1, {preview}) AS preview
                 FROM {table}{where}
@@ -303,7 +303,7 @@ def list_rows(ctx: ToolContext, args: ListInput) -> dict:
             "id": r["id"],
             "source": r["source"],
             "tier": "episodic" if table == "episodic_memory" else "working",
-            "repo": r["repo"],
+            "project": r["project"],
             "origin": r["origin"],
             "app": r["app"],
             "kind": r["kind"],

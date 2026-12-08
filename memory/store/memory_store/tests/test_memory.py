@@ -20,10 +20,10 @@ from memory_store.sync import SyncClient
 
 
 def stub_repo(name):
-    """Patch detect_repo to a fixed name so tests don't touch the
+    """Patch detect_project to a fixed name so tests don't touch the
     filesystem. The handlers resolve it from the memory module's
     namespace."""
-    return mock.patch("memory_store.mcp_commands.memory.detect_repo", return_value=name)
+    return mock.patch("memory_store.mcp_commands.memory.detect_project", return_value=name)
 
 
 class RememberTests(unittest.TestCase):
@@ -45,7 +45,7 @@ class RememberTests(unittest.TestCase):
                 cwd="/tmp/opencode/some-worktree",
             )
         self.assertEqual(result["source"], "convention")
-        self.assertEqual(result["repo"], "example")
+        self.assertEqual(result["project"], "example")
 
     def test_remember_past_the_injection_budget_says_so(self):
         # Consolidating duplicates is what pushes rows over, and the loss
@@ -375,7 +375,7 @@ class UpdateTests(unittest.TestCase):
     def test_edit_preserves_untouched_provenance(self):
         self.h.call("memory_update", id=self.created["id"], content="reworded")
         row = self._row()
-        self.assertEqual(row["repo"], "example")
+        self.assertEqual(row["project"], "example")
         self.assertEqual(row["session_id"], self.setup_session_id)
         self.assertEqual(row["source"], "preference")
         self.assertEqual(row["importance"], 0.7)
@@ -413,7 +413,7 @@ class UpdateTests(unittest.TestCase):
         self.store.conn.execute(
             """INSERT INTO working_memory
                    (id, content, source, timestamp, session_id, importance,
-                    veracity, kind, repo, origin, app, captured_by)
+                    veracity, kind, project, origin, app, captured_by)
                VALUES ('mT1', 'stamped straggler', 'insight', '2026-01-01T00:00:00Z',
                        'default', 0.5, 'unknown', 'speech', 'example', 'deliberate',
                        'opencode', 'doyle')"""

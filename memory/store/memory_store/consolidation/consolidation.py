@@ -302,7 +302,7 @@ def consolidate_group(
     placeholders = ",".join("?" for _ in row_ids)
     with store._lock, store.conn:
         rows = store.conn.execute(
-            f"""SELECT id, content, source, repo, session_id,
+            f"""SELECT id, content, source, project, session_id,
                        consolidated_at, consolidation_claimed_at
                 FROM working_memory WHERE id IN ({placeholders})""",
             tuple(row_ids),
@@ -369,10 +369,10 @@ def consolidate_group(
         }
 
     with store._lock, store.conn:
-        # Provenance columns: the summary inherits the group's repo and
+        # Provenance columns: the summary inherits the group's project and
         # session (summary_of is the structured source-conversation link
         # the recall PRD wanted); app names the producing summarizer.
-        repos = {row["repo"] for row in rows if row["repo"]}
+        projects = {row["project"] for row in rows if row["project"]}
         episodic = {
             "id": f"ep{time.time_ns():x}",
             "content": summary,
@@ -385,7 +385,7 @@ def consolidate_group(
                 "rows": len(row_ids),
                 "consolidator_version": consolidator_version,
             },
-            "repo": rows[0]["repo"] if len(repos) == 1 else "",
+            "project": rows[0]["project"] if len(projects) == 1 else "",
             "origin": "consolidated",
             "app": "memory-store",
             "summary_of": source,

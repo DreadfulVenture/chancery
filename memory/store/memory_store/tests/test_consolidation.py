@@ -46,7 +46,7 @@ class ConsolidationTests(unittest.TestCase):
                 "source": "",
                 "kind": "speech",
                 "session_id": "ses_a",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "opencode",
             }
@@ -58,7 +58,7 @@ class ConsolidationTests(unittest.TestCase):
                 "source": "",
                 "kind": "speech",
                 "session_id": "ses_a",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "opencode",
             }
@@ -70,7 +70,7 @@ class ConsolidationTests(unittest.TestCase):
                 "source": "",
                 "kind": "fork_summary",
                 "session_id": "ses_c",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "opencode",
             }
@@ -82,7 +82,7 @@ class ConsolidationTests(unittest.TestCase):
                 "source": "",
                 "kind": "exhibit",
                 "session_id": "ses_d",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "opencode",
             }
@@ -112,9 +112,9 @@ class ConsolidationTests(unittest.TestCase):
         # Provenance columns: the summary names its producer and carries the
         # structured source-conversation link (summary_of).
         ep = self.store.conn.execute(
-            """SELECT repo, origin, app, summary_of FROM episodic_memory LIMIT 1"""
+            """SELECT project, origin, app, summary_of FROM episodic_memory LIMIT 1"""
         ).fetchone()
-        self.assertEqual(ep["repo"], "example")
+        self.assertEqual(ep["project"], "example")
         self.assertEqual(ep["origin"], "consolidated")
         self.assertEqual(ep["app"], "memory-store")
         self.assertEqual(ep["summary_of"], "ses_a")

@@ -284,6 +284,7 @@ class RuleRecallTests(unittest.TestCase):
             result = self.h.call("rule_recall", situation="about to commit", cwd="/tmp/opencode/x")
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["rules"][0]["id"], 1)
+        self.assertEqual(result["project"], "x")
 
     def test_write_when_store_finds_no_neighbor(self):
         with self._with_neighbors([]):

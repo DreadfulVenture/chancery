@@ -18,7 +18,7 @@ from typing import Literal
 import pydantic
 from pydantic import BaseModel, Field
 
-from memory_store.capture import detect_repo
+from memory_store.capture import detect_project
 from memory_store.mcp_commands.command import Command, ToolContext, ToolError, commands
 from memory_store.store import mint_tool_rule_ids, tool_key_id
 from memory_store.toolmatch import tokenize as toolmatch_tokenize
@@ -176,7 +176,7 @@ class CopyInput(BaseModel):
 
 def add_rule(ctx: ToolContext, args: AddInput) -> dict:
     """Enroll a rule for a tool key. The rule defaults to this session's
-    project — conservative, a repo-specific gate never leaks fleet-wide
+    project — conservative, a project-scoped gate never leaks fleet-wide
     by accident — and `scope='global'` is the deliberate widening. The
     enrollment is content-addressed, so re-adding the same
     key+note+scope lands on the same row and converges fleet-wide. A
@@ -186,7 +186,7 @@ def add_rule(ctx: ToolContext, args: AddInput) -> dict:
     tokens = _tokens(args.kind, args.key)
     # Global scope ignores projects everywhere — one row fleet-wide — so
     # the detected project is deliberately dropped, not stored.
-    project = "" if args.scope == "global" else (detect_repo(args.cwd) if args.cwd else "")
+    project = "" if args.scope == "global" else (detect_project(args.cwd) if args.cwd else "")
     if (args.scope or "project") == "project" and not project:
         raise ToolError(
             "no project resolved from cwd; a project-scoped rule must name its "
@@ -245,7 +245,7 @@ def lookup_rules(ctx: ToolContext, args: LookupInput) -> dict:
     unchanged. The label exists so a good gate one project invented can
     spread on judgment: read the note, then copy or promote deliberately."""
     tokens = _tokens(args.kind, args.key)
-    project = detect_repo(args.cwd) if args.cwd else ""
+    project = detect_project(args.cwd) if args.cwd else ""
     if not project:
         raise ToolError("no project resolved from cwd; visibility labels need a project — pass cwd")
     rows = ctx.store.tool_rules_for_key(args.kind, tokens)
@@ -381,7 +381,7 @@ def copy_rule(ctx: ToolContext, args: CopyInput) -> dict:
     content-addressed id, and the honest answer is that this project
     already carries the rule."""
     source = _source(ctx, args.rule_id)
-    project = detect_repo(args.cwd) if args.cwd else ""
+    project = detect_project(args.cwd) if args.cwd else ""
     if not project:
         raise ToolError(
             "no project resolved from cwd; a project-scoped copy must name its project — pass cwd"

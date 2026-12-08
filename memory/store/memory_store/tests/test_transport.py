@@ -98,7 +98,7 @@ class StatelessTransportTests(unittest.TestCase):
             response = self.client.post(
                 "/session-open",
                 headers=AUTH_HEADERS,
-                json={"prompt": "how does the deploy gate work?", "workspace": "example"},
+                json={"prompt": "how does the deploy gate work?", "project": "example"},
             )
         self.assertEqual(response.status_code, 200)
         body = response.json()
@@ -109,7 +109,7 @@ class StatelessTransportTests(unittest.TestCase):
         response = self.client.post(
             "/session-open",
             headers=AUTH_HEADERS,
-            json={"prompt": "anything", "workspace": "nowhere"},
+            json={"prompt": "anything", "project": "nowhere"},
         )
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json()["doc"])
@@ -121,7 +121,7 @@ class StatelessTransportTests(unittest.TestCase):
             response = self.client.post(
                 "/session-open",
                 headers=AUTH_HEADERS,
-                json={"prompt": "anything", "workspace": "example"},
+                json={"prompt": "anything", "project": "example"},
             )
         finally:
             gate.release()

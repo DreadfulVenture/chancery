@@ -167,7 +167,7 @@ class SaveCreateTests(EntityCommands):
         """The memory write's rule: a conversationless row belongs to no
         project, even when the cwd resolves one."""
         with mock.patch(
-            "memory_store.mcp_commands.entity.detect_repo", return_value="example"
+            "memory_store.mcp_commands.entity.detect_project", return_value="example"
         ) as detect:
             self.call("entity_save", kind="human", display_name="Jane Doe", cwd="/tmp/wt")
             self.assertEqual(self.queued()[0]["payload"]["session"]["project"], "")

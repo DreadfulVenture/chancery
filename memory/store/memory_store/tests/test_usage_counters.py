@@ -32,7 +32,7 @@ def seed(store: Store) -> None:
             "id": "del1",
             "content": "gateway unit ownership belongs to the service",
             "source": "fact",
-            "repo": "example",
+            "project": "example",
             "origin": "deliberate",
             "app": "opencode",
         }
@@ -43,7 +43,7 @@ def seed(store: Store) -> None:
             "content": "[USER] gateway ownership was discussed with the service team",
             "source": "cursor:example:ses_a",
             "session_id": "ses_a",
-            "repo": "example",
+            "project": "example",
             "origin": "capture",
             "app": "opencode",
         }
@@ -135,7 +135,7 @@ class AgentReadsStamp(unittest.TestCase):
                 "id": "del2",
                 "content": "the drop-in policy lives with the unit",
                 "source": "fact",
-                "repo": "example",
+                "project": "example",
                 "origin": "deliberate",
                 "app": "opencode",
             }
@@ -189,7 +189,7 @@ class DuplicateReadsStamp(unittest.TestCase):
                 "id": "del2",
                 "content": "gateway unit ownership belongs to the service, verbatim-ish",
                 "source": "fact",
-                "repo": "example",
+                "project": "example",
                 "origin": "deliberate",
                 "app": "opencode",
             }
@@ -254,13 +254,13 @@ class MachinePathsNeverStamp(unittest.TestCase):
             "embed",
             side_effect=lambda texts, origin=None: [[1.0, 0.0] for _ in texts],
         ):
-            self.state.session_open({"prompt": "gateway ownership", "workspace": "example"})
+            self.state.session_open({"prompt": "gateway ownership", "project": "example"})
             self.state.tool_recall({"command": "git push origin main", "delivery": "before"})
             self.state.tool_moment(
                 {
                     "event": {"kind": "command", "command": "git push origin main"},
                     "conversation_id": "c1",
-                    "workspace": "example",
+                    "project": "example",
                     "app": "opencode",
                 }
             )
@@ -268,7 +268,7 @@ class MachinePathsNeverStamp(unittest.TestCase):
                 {
                     "event": {"kind": "command", "command": "git push origin main"},
                     "conversation_id": "c1",
-                    "workspace": "example",
+                    "project": "example",
                     "app": "opencode",
                 }
             )

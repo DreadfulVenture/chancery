@@ -211,6 +211,6 @@ class PullSearchTests(unittest.TestCase):
                 "scope": "example",
             }
         )
-        rules = self._search("about to commit changes", limit=5, workspace="example")
+        rules = self._search("about to commit changes", limit=5, project="example")
         self.assertEqual(rules[0]["id"], 4)
         self.assertTrue(all(r.get("scope") is not None for r in rules))

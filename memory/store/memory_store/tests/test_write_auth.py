@@ -275,7 +275,7 @@ class CredentialedTransportTests(unittest.TestCase):
         opened = self.client.post(
             "/session-open",
             headers=MCP_HEADERS,
-            json={"prompt": "anything", "workspace": "nowhere"},
+            json={"prompt": "anything", "project": "nowhere"},
         )
         self.assertEqual(opened.status_code, 403)
 
@@ -283,7 +283,7 @@ class CredentialedTransportTests(unittest.TestCase):
         refused = self.client.post(
             "/session-open",
             headers=MCP_HEADERS,
-            json={"prompt": "anything", "workspace": "nowhere"},
+            json={"prompt": "anything", "project": "nowhere"},
         )
         self.assertEqual(refused.status_code, 403)
         self.assertIn(
@@ -293,7 +293,7 @@ class CredentialedTransportTests(unittest.TestCase):
         landed = self.client.post(
             "/session-open",
             headers={**MCP_HEADERS, "authorization": f"Bearer {AUTH_TOKEN}"},
-            json={"prompt": "anything", "workspace": "nowhere"},
+            json={"prompt": "anything", "project": "nowhere"},
         )
         self.assertEqual(landed.status_code, 200)
         self.assertIsNone(landed.json()["doc"])
@@ -348,7 +348,7 @@ class UnconfiguredFailSecureTests(unittest.TestCase):
         response = self.client.post(
             "/session-open",
             headers=MCP_HEADERS,
-            json={"prompt": "anything", "workspace": "nowhere"},
+            json={"prompt": "anything", "project": "nowhere"},
         )
         self.assertEqual(response.status_code, 403)
         self.assertIn("MEMORY_DAEMON_TOKEN", response.json()["error"])

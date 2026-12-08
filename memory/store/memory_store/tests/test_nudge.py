@@ -49,7 +49,7 @@ class StubEmbedTests(unittest.TestCase):
                 "source": "",
                 "kind": "speech",
                 "session_id": "ses_a",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "opencode",
             }
@@ -61,7 +61,7 @@ class StubEmbedTests(unittest.TestCase):
                 "source": "",
                 "kind": "fork_summary",
                 "session_id": "ses_b",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "opencode",
             }
@@ -71,7 +71,7 @@ class StubEmbedTests(unittest.TestCase):
                 "id": "del1",
                 "content": "gateway unit ownership belongs to the service",
                 "source": "fact",
-                "repo": "example",
+                "project": "example",
                 "origin": "deliberate",
                 "app": "opencode",
             }
@@ -81,7 +81,7 @@ class StubEmbedTests(unittest.TestCase):
                 "id": "del2",
                 "content": "docker compose is used for deployments",
                 "source": "convention",
-                "repo": "example",
+                "project": "example",
                 "origin": "deliberate",
                 "app": "opencode",
             }
@@ -91,7 +91,7 @@ class StubEmbedTests(unittest.TestCase):
                 "id": "e1",
                 "content": "session covered gateway ownership",
                 "source": "hub",
-                "repo": "example",
+                "project": "example",
                 "origin": "consolidated",
                 "app": "memory-store",
             }
@@ -116,13 +116,13 @@ class StubEmbedTests(unittest.TestCase):
         self.assertIn("del1", ids)
         self.assertIn("e1", ids)
 
-    def test_repo_column_drives_workspace_match(self):
+    def test_project_column_drives_project_match(self):
         # The provenance column replaced the compound source string: the
-        # repo boost keys on the repo column, no string parse.
-        pool = pool_query(self.store, workspace="example")
+        # workspace boost keys on the project column, no string parse.
+        pool = pool_query(self.store, project="example")
         compound = [r for r in pool if r["id"] == "del2"]
         self.assertEqual(len(compound), 1)
-        self.assertTrue(compound[0]["workspace_match"])
+        self.assertTrue(compound[0]["project_match"])
 
     def test_nudge_returns_matching_deliberate_not_captures(self):
         results = self._nudge("who owns the gateway unit?", limit=3, score_threshold=0.1)
@@ -173,7 +173,7 @@ class AgentPoolTests(unittest.TestCase):
                 ).fetchone()[0],
                 "content": "gateway unit ownership belongs to the agent home",
                 "importance": 0.9,
-                "repo": "example",
+                "project": "example",
                 "app": "opencode",
             }
         )
@@ -200,10 +200,10 @@ class AgentPoolTests(unittest.TestCase):
         results = self._nudge("who owns the gateway unit?", limit=3, score_threshold=0.1)
         self.assertIn("del1", [r["id"] for r in results])
 
-    def test_workspace_match_reaches_agent_rows(self):
-        pool = pool_query(self.store, workspace="example")
+    def test_project_match_reaches_agent_rows(self):
+        pool = pool_query(self.store, project="example")
         entry = next(r for r in pool if r["id"] == "del1")
-        self.assertTrue(entry["workspace_match"])
+        self.assertTrue(entry["project_match"])
 
 
 class StoredVectorTests(unittest.TestCase):
@@ -236,7 +236,7 @@ class StoredVectorTests(unittest.TestCase):
                 "id": "del1",
                 "content": "gateway unit ownership belongs to a client host",
                 "source": "fact",
-                "repo": "example",
+                "project": "example",
                 "origin": "deliberate",
                 "app": "opencode",
             }
@@ -246,7 +246,7 @@ class StoredVectorTests(unittest.TestCase):
                 "id": "e1",
                 "content": "session covered gateway ownership",
                 "source": "hub",
-                "repo": "example",
+                "project": "example",
                 "origin": "consolidated",
                 "app": "memory-store",
             }
@@ -399,7 +399,7 @@ class ParityTests(unittest.TestCase):
                         "id": row_id,
                         "content": f"consolidated summary number {i}",
                         "source": "hub",
-                        "repo": "example" if i % 4 == 1 else "actions",
+                        "project": "example" if i % 4 == 1 else "actions",
                         "origin": "consolidated",
                         "app": "memory-store",
                     }
@@ -410,7 +410,7 @@ class ParityTests(unittest.TestCase):
                         "id": row_id,
                         "content": f"deliberate decision number {i}",
                         "source": "rule" if i % 8 == 0 else "fact",
-                        "repo": "example" if i % 4 == 0 else "actions",
+                        "project": "example" if i % 4 == 0 else "actions",
                         "origin": "deliberate",
                         "app": "opencode",
                     }
@@ -428,7 +428,7 @@ class ParityTests(unittest.TestCase):
         self.store.vec_available = True
         for table, kind in (("vec_working", "working"), ("vec_episodes", "episodic")):
             rows = self.store.conn.execute(
-                f"SELECT rowid, content, {'repo' if kind == 'working' else 'id'} AS probe"
+                f"SELECT rowid, content, {'project' if kind == 'working' else 'id'} AS probe"
                 f" FROM {'working_memory' if kind == 'working' else 'episodic_memory'}"
             ).fetchall()
             for row in rows:
@@ -454,7 +454,7 @@ class ParityTests(unittest.TestCase):
             if vec is None:
                 continue
             score = cosine(prompt_vec, vec)
-            if row.get("workspace_match"):
+            if row.get("project_match"):
                 score += 0.15
             if row.get("source") == "rule":
                 score += 0.10

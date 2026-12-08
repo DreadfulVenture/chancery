@@ -506,12 +506,10 @@ _MIGRATIONS = [
     # rowid would be reissued to the next tool_rule_add once tool_rule_remove
     # frees it, and the old rule's grades would follow its replacement.
     "ALTER TABLE feedback_log ADD COLUMN tool_rule_id TEXT",
-    "ALTER TABLE working_memory ADD COLUMN repo TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE working_memory ADD COLUMN origin TEXT NOT NULL DEFAULT 'capture'",
     "ALTER TABLE working_memory ADD COLUMN app TEXT NOT NULL DEFAULT 'opencode'",
     "ALTER TABLE working_memory ADD COLUMN captured_by TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE working_memory ADD COLUMN consolidator_version TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE episodic_memory ADD COLUMN repo TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE episodic_memory ADD COLUMN origin TEXT NOT NULL DEFAULT 'consolidated'",
     "ALTER TABLE episodic_memory ADD COLUMN app TEXT NOT NULL DEFAULT 'memory-store'",
     # The KB eviction scan reads a forgotten row's text from its tombstone;
@@ -525,30 +523,30 @@ _MIGRATIONS = [
 
 # The legacy compound source grammar, parsed exactly once here (sync.apply
 # reuses this for old-shape wire payloads). Shapes seen in the wild:
-#   cursor:<repo>:<session8>   captured speech (work-deployment lineage)
-#   <label>:<repo>             deliberate write with repo
+#   cursor:<project>:<session8>   captured speech (work-deployment lineage)
+#   <label>:<project>            deliberate write with a project name
 #   <label>                    deliberate write, unscoped (or "sleep_consolidation")
 #   <arbitrary>                pre-grammar rows (e.g. "rehearsal")
 def parse_legacy_source(source: str | None) -> dict:
-    """Split a legacy compound source string into (origin, repo, session_id,
-    label). The single place the old grammar is understood."""
+    """Split a legacy compound source string into (origin, project,
+    session_id, label). The single place the old grammar is understood."""
     value = (source or "").strip()
     if not value:
-        return {"origin": "capture", "repo": "", "session_id": "default", "label": ""}
+        return {"origin": "capture", "project": "", "session_id": "default", "label": ""}
     parts = value.split(":")
     if parts[0] == "cursor":
-        # cursor:<repo>:<session8> — captured transcript
-        repo = parts[1] if len(parts) > 1 else ""
+        # cursor:<project>:<session8> — captured transcript
+        project = parts[1] if len(parts) > 1 else ""
         session = parts[2] if len(parts) > 2 else "default"
-        return {"origin": "capture", "repo": repo, "session_id": session, "label": ""}
+        return {"origin": "capture", "project": project, "session_id": session, "label": ""}
     if len(parts) == 2:
         return {
             "origin": "deliberate",
-            "repo": parts[1],
+            "project": parts[1],
             "session_id": "default",
             "label": parts[0],
         }
-    return {"origin": "deliberate", "repo": "", "session_id": "default", "label": value}
+    return {"origin": "deliberate", "project": "", "session_id": "default", "label": value}
 
 
 SCHEMA = """
@@ -567,7 +565,7 @@ CREATE TABLE IF NOT EXISTS working_memory (
     consolidated_at TEXT,
     consolidation_claimed_at TEXT,
     kind TEXT DEFAULT 'speech',
-    repo TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
     origin TEXT NOT NULL DEFAULT 'capture',
     app TEXT NOT NULL DEFAULT 'opencode',
     captured_by TEXT NOT NULL DEFAULT '',
@@ -591,7 +589,7 @@ CREATE TABLE IF NOT EXISTS episodic_memory (
     summary_of TEXT DEFAULT '',
     veracity TEXT DEFAULT 'unknown',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    repo TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
     origin TEXT NOT NULL DEFAULT 'consolidated',
     app TEXT NOT NULL DEFAULT 'memory-store'
 );
@@ -669,7 +667,7 @@ CREATE TABLE IF NOT EXISTS agent_memory (
     author_id TEXT,
     author_type TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    repo TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
     app TEXT NOT NULL DEFAULT 'opencode'
 );
 
@@ -1233,6 +1231,7 @@ class Store:
                         continue  # raced a peer connection's migration
                     raise
             self._rebuild_fts_if_legacy()
+            self._rename_repo_columns()
             self._migrate_proposed_personas()
             self._migrate_source_columns()
             self._backfill_legacy_initiators()
@@ -1423,22 +1422,59 @@ class Store:
         for row in rows:
             print(f"  {row['id']}: {row['head']}", flush=True)
 
+    def _rename_repo_columns(self) -> None:
+        """The one-pass rename of ADR 20261105-project-not-repo (DV-192):
+        `repo` becomes `project` on the three memory tables, every existing
+        row carried over intact — SQLite RENAME COLUMN rewrites no values.
+
+        The store opens in one of three states per table:
+
+        - fresh database: SCHEMA already names the column `project`; skip.
+        - pre-rename database: `repo` exists; rename it.
+        - neither column: a table that predates the whole provenance
+          column; add it in the renamed form, the same shape the earlier
+          migration gave `repo`.
+
+        No compatibility column survives. `_migrate_source_columns` runs
+        after this and fills the column, so it must never find it missing."""
+        for table in ("working_memory", "episodic_memory", "agent_memory"):
+            existing = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+            if "project" in existing:
+                continue
+            if "repo" not in existing:
+                try:
+                    self.conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN project TEXT NOT NULL DEFAULT ''"
+                    )
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error).lower():
+                        raise
+                    continue  # raced a peer connection's add
+                continue
+            try:
+                self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN repo TO project")
+            except sqlite3.OperationalError as error:
+                message = str(error)
+                if "no such column" in message or ("duplicate column" in message.lower()):
+                    continue  # raced a peer connection's rename
+                raise
+
     def _migrate_source_columns(self) -> None:
         """One-time parse of legacy compound source strings into the
-        provenance columns (repo, origin, app, session_id). Cursor ceases
+        provenance columns (project, origin, app, session_id). Cursor ceases
         to exist as data here.
 
         Gated on a meta flag rather than on the rows themselves: an empty
-        repo is the normal state of a globally-scoped row, so the row-level
-        predicate below never stops matching and the pass would re-run on
-        every open, overwriting app and origin each time."""
+        project is the normal state of a globally-scoped row, so the
+        row-level predicate below never stops matching and the pass would
+        re-run on every open, overwriting app and origin each time."""
         if self._meta_get("source_columns_migrated") == "1":
             return
         # Working memory: only rows still carrying a compound source need
         # parsing — deliberate rows already carry a bare label and stay.
         rows = self.conn.execute(
             """SELECT id, source, session_id FROM working_memory
-               WHERE repo = ''"""
+               WHERE project = ''"""
         ).fetchall()
         for row in rows:
             parsed = parse_legacy_source(row["source"])
@@ -1448,17 +1484,17 @@ class Store:
             label = parsed["label"] if parsed["origin"] == "deliberate" else ""
             self.conn.execute(
                 """UPDATE working_memory
-                   SET repo = ?, origin = ?, app = 'opencode', session_id = ?,
+                   SET project = ?, origin = ?, app = 'opencode', session_id = ?,
                        source = ?
                    WHERE id = ?""",
-                (parsed["repo"], parsed["origin"], parsed["session_id"], label, row["id"]),
+                (parsed["project"], parsed["origin"], parsed["session_id"], label, row["id"]),
             )
         # Episodic rows: consolidation output — origin/app are fixed, and
         # the source-conversation link in metadata_json.source_label
         # becomes the structured summary_of.
         ep_rows = self.conn.execute(
             """SELECT rowid, metadata_json, summary_of FROM episodic_memory
-               WHERE repo = ''"""
+               WHERE project = ''"""
         ).fetchall()
         for row in ep_rows:
             try:
@@ -1467,15 +1503,15 @@ class Store:
                 meta = {}
             label = meta.get("source_label", "")
             # source_label composes the legacy conversation source
-            # (cursor:<repo>:<session8>); recover repo from it.
+            # (cursor:<project>:<session8>); recover the project key from it.
             parsed = parse_legacy_source(label)
             summary_of = row["summary_of"] or parsed["session_id"]
             self.conn.execute(
                 """UPDATE episodic_memory
-                   SET repo = ?, origin = 'consolidated', app = 'memory-store',
+                   SET project = ?, origin = 'consolidated', app = 'memory-store',
                        summary_of = ?
                    WHERE rowid = ?""",
-                (parsed["repo"], summary_of, row["rowid"]),
+                (parsed["project"], summary_of, row["rowid"]),
             )
         self._meta_set("source_columns_migrated", "1")
 
@@ -1703,7 +1739,7 @@ class Store:
                 """INSERT INTO working_memory
                    (id, content, source, timestamp, session_id, importance,
                     metadata_json, veracity, author_id, author_type, kind,
-                     repo, origin, app, captured_by)
+                     project, origin, app, captured_by)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                      content = excluded.content,
@@ -1716,7 +1752,7 @@ class Store:
                      author_id = excluded.author_id,
                      author_type = excluded.author_type,
                      kind = excluded.kind,
-                      repo = excluded.repo,
+                      project = excluded.project,
                       origin = excluded.origin,
                       app = excluded.app,
                       captured_by = excluded.captured_by""",
@@ -1732,7 +1768,7 @@ class Store:
                     row.get("author_id"),
                     row.get("author_type"),
                     row.get("kind", "speech"),
-                    row.get("repo", ""),
+                    row.get("project", ""),
                     row.get("origin", "capture"),
                     row.get("app", "opencode"),
                     row.get("captured_by", ""),
@@ -1938,7 +1974,7 @@ class Store:
             machine=row.get("captured_by", "") or "",
             tool=row.get("app", "") or "",
             client_conversation_id=row.get("session_id") or "unknown",
-            project=row.get("repo", ""),
+            project=row.get("project", ""),
             # The originating drain resolved this session from the client's
             # declaration; the mirror carries the same value so a replayed
             # record cannot create an unidentified (agent-resolving) row
@@ -2016,7 +2052,7 @@ class Store:
                 """INSERT INTO agent_memory
                    (id, session_id, scope, content, source, kind, timestamp,
                     importance, metadata_json, veracity, author_id, author_type,
-                    repo, app, created_at)
+                    project, app, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                            COALESCE(?, CURRENT_TIMESTAMP))
                    ON CONFLICT(id) DO UPDATE SET
@@ -2031,7 +2067,7 @@ class Store:
                      veracity = excluded.veracity,
                      author_id = excluded.author_id,
                      author_type = excluded.author_type,
-                     repo = excluded.repo,
+                     project = excluded.project,
                      app = excluded.app""",
                 (
                     row["id"],
@@ -2051,7 +2087,7 @@ class Store:
                     row.get("veracity") or "unknown",
                     row.get("author_id"),
                     row.get("author_type"),
-                    row.get("repo", ""),
+                    row.get("project", ""),
                     row.get("app", "opencode"),
                     row.get("created_at"),
                 ),
@@ -2078,8 +2114,8 @@ class Store:
         row = self.conn.execute(
             """SELECT a.id, a.scope, a.content, a.source, a.kind, a.timestamp,
                       a.importance, a.veracity, a.author_id, a.author_type,
-                      a.repo, a.app, a.metadata_json,
-                      s.machine, s.tool, s.client_conversation_id, s.project
+                      a.project, a.app, a.metadata_json,
+                      s.machine, s.tool, s.client_conversation_id, s.project AS session_project
                FROM agent_memory a JOIN session s ON a.session_id = s.id
                WHERE a.id = ?""",
             (row_id,),
@@ -2092,7 +2128,7 @@ class Store:
             "machine": payload.pop("machine", ""),
             "tool": payload.pop("tool", ""),
             "conversation_id": payload.pop("client_conversation_id", ""),
-            "project": payload.pop("project", ""),
+            "project": payload.pop("session_project", ""),
         }
         return payload
 
@@ -2204,7 +2240,7 @@ class Store:
         with self._lock:
             rows = self.conn.execute(
                 """SELECT id, content, source, timestamp, kind, importance,
-                          metadata_json, veracity, author_id, author_type, repo, app,
+                          metadata_json, veracity, author_id, author_type, project, app,
                           created_at, captured_by
                    FROM working_memory
                    WHERE origin = 'deliberate'
@@ -2249,7 +2285,7 @@ class Store:
             drained = 0
             for survivor in self.conn.execute(
                 """SELECT id, source, timestamp, kind, importance,
-                          metadata_json, veracity, author_id, author_type, repo, app,
+                          metadata_json, veracity, author_id, author_type, project, app,
                           created_at, content
                    FROM working_memory WHERE origin = 'deliberate'"""
             ).fetchall():
@@ -2302,7 +2338,7 @@ class Store:
                     """UPDATE episodic_memory SET
                          content = ?, source = ?, timestamp = ?, session_id = ?,
                          importance = ?, metadata_json = ?, veracity = ?,
-                         repo = ?, origin = ?, app = ?, summary_of = ?
+                         project = ?, origin = ?, app = ?, summary_of = ?
                        WHERE id = ?""",
                     (
                         row["content"],
@@ -2312,7 +2348,7 @@ class Store:
                         row.get("importance", 0.5),
                         json.dumps(row.get("metadata") or {}),
                         row.get("veracity", "unknown"),
-                        row.get("repo", ""),
+                        row.get("project", ""),
                         row.get("origin", "consolidated"),
                         row.get("app", "memory-store"),
                         row.get("summary_of", ""),
@@ -2324,7 +2360,7 @@ class Store:
                 cursor = self.conn.execute(
                     """INSERT INTO episodic_memory
                        (id, content, source, timestamp, session_id, importance,
-                        metadata_json, veracity, repo, origin, app, summary_of)
+                        metadata_json, veracity, project, origin, app, summary_of)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         row["id"],
@@ -2335,7 +2371,7 @@ class Store:
                         row.get("importance", 0.5),
                         json.dumps(row.get("metadata") or {}),
                         row.get("veracity", "unknown"),
-                        row.get("repo", ""),
+                        row.get("project", ""),
                         row.get("origin", "consolidated"),
                         row.get("app", "memory-store"),
                         row.get("summary_of", ""),

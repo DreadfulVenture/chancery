@@ -241,6 +241,29 @@ mv "${REHEARSAL_PLUGIN}/memory.ts" "${REHEARSAL_PLUGIN}/index.ts"
 cat > "${REHEARSAL_PLUGIN}/package.json" <<'JSON'
 {"name": "memory-store-opencode-client", "private": true, "type": "module", "exports": {".": "./index.ts"}}
 JSON
+# The client's one runtime dependency (zod, the daemon-reply reader)
+# resolves from the plugin folder's own node_modules — the same vendoring
+# the deployed plugin package ships (package.nix). Stage it beside the
+# sources: a plain cp of the sources leaves the plugin unloadable ("Cannot
+# find package 'zod'" at load). The package build is local and cached; a
+# host without it keeps the current behavior, and the plugin's load
+# failure surfaces loudly at the first leg.
+REHEARSAL_PLUGIN_PACKAGE=$(
+  nix build --no-link --print-out-paths \
+    .#packages.x86_64-linux.memory-store-plugin 2>"${RUN_DIR}/staging-build.log" | tail -1
+)
+if [[ -d "$REHEARSAL_PLUGIN_PACKAGE/share/opencode/plugins/memory/node_modules" ]]; then
+  ln -s "$REHEARSAL_PLUGIN_PACKAGE/share/opencode/plugins/memory/node_modules" \
+    "${REHEARSAL_PLUGIN}/node_modules"
+else
+  # An empty result is ambiguous between the host lacking the package and
+  # the build breaking, and the symptom downstream is only the plugin's
+  # own load failure. Name the state here, and carry the build's stderr
+  # so the two are told apart before any leg runs.
+  echo "WARN: staging skipped — no built plugin package to link node_modules from" >&2
+  echo "WARN: the build's own output is in ${RUN_DIR}/staging-build.log" >&2
+  tail -3 "${RUN_DIR}/staging-build.log" >&2 || true
+fi
 cat > "${DEV_ROOT}/opencode-config/client.json" <<JSON
 {"daemon_url": "http://127.0.0.1:${MEMORY_MCP_PORT}", "queue_dir": "${MEMORY_QUEUE_DIR}", "log_level": "debug"}
 JSON
@@ -333,13 +356,13 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.environ["STORE_DIR"])
-from memory_store.capture import detect_repo  # noqa: E402
+from memory_store.capture import detect_project  # noqa: E402
 
 run_dir = os.environ["RUN_DIR"]
 connection = sqlite3.connect(f"{run_dir}/memory/data/memory.db")
 connection.row_factory = sqlite3.Row
 
-expected_project = detect_repo(os.environ["OPENCODE_PROJECT_DIR"])
+expected_project = detect_project(os.environ["OPENCODE_PROJECT_DIR"])
 sessions = connection.execute(
     "SELECT id, client_conversation_id, machine, tool, project, role "
     "FROM session ORDER BY created_at"
@@ -349,7 +372,7 @@ for row in sessions:
     assert row["machine"] == "rehearsal", row["machine"]
     assert row["tool"] == "opencode", row["tool"]
     assert row["project"] == expected_project, (
-        f"project {row['project']!r} != detect_repo {expected_project!r} "
+        f"project {row['project']!r} != detect_project {expected_project!r} "
         "(worktree basename leak?)"
     )
 
@@ -411,7 +434,7 @@ for i in range(3):
     connection.execute(
         """INSERT INTO working_memory
                (id, content, source, timestamp, session_id, importance,
-                veracity, kind, repo, origin, app)
+                veracity, kind, project, origin, app)
            VALUES (?, ?, 'insight', '2026-01-01T00:00:00Z', 'default',
                    0.6, 'unknown', 'speech', 'example', 'deliberate', 'opencode')""",
         (f"mL{i:x}", f"legacy rehearsal row {i}"),
@@ -422,7 +445,7 @@ for i in range(3):
 connection.execute(
     """INSERT INTO working_memory
            (id, content, source, timestamp, session_id, importance,
-            veracity, kind, repo, origin, app, captured_by)
+            veracity, kind, project, origin, app, captured_by)
        VALUES ('mS1', 'stamped rehearsal row', 'insight', '2026-01-01T00:00:00Z',
                'default', 0.6, 'unknown', 'speech', 'example', 'deliberate',
                'opencode', 'doyle')"""
@@ -485,7 +508,7 @@ import sys
 import urllib.request
 
 sys.path.insert(0, os.environ["STORE_DIR"])
-from memory_store.capture import detect_repo  # noqa: E402
+from memory_store.capture import detect_project  # noqa: E402
 
 run_dir = os.environ["RUN_DIR"]
 db = f"{run_dir}/memory/data/memory.db"
@@ -545,7 +568,7 @@ chain = connection.execute(
        WHERE a.id = ?""",
     (row["id"],),
 ).fetchone()
-expected_project = detect_repo(os.environ["ROOT_DIR"])
+expected_project = detect_project(os.environ["ROOT_DIR"])
 assert chain["machine"] == "rehearsal", chain["machine"]
 assert chain["tool"] == "opencode", chain["tool"]
 assert chain["project"] == expected_project, (
@@ -579,12 +602,12 @@ from memory_store.store import Store  # noqa: E402
 store = Store(db)
 try:
     project_row = store.conn.execute(
-        "SELECT repo FROM agent_memory WHERE content LIKE 'Rehearsal fact:%' LIMIT 1"
+        "SELECT project FROM agent_memory WHERE content LIKE 'Rehearsal fact:%' LIMIT 1"
     ).fetchone()
     assert project_row is not None, "no deliberate rehearsal row to build from"
-    project = project_row["repo"]
+    project = project_row["project"]
     deliberate_id = store.conn.execute(
-        "SELECT id FROM agent_memory WHERE repo = ? AND content LIKE 'Rehearsal fact:%' LIMIT 1",
+        "SELECT id FROM agent_memory WHERE project = ? AND content LIKE 'Rehearsal fact:%' LIMIT 1",
         (project,),
     ).fetchone()["id"]
 
@@ -888,9 +911,9 @@ os.environ.setdefault("MEMORY_DATA_DIR", "${RUN_DIR}/memory/data")
 import sys
 sys.path.insert(0, "${STORE_DIR}")
 from memory_store.store import Store, tool_key_id, tool_rule_id
-from memory_store.capture import resolve_workspace
+from memory_store.capture import resolve_project
 store = Store(os.path.join("${RUN_DIR}", "memory", "data", "memory.db"))
-project = resolve_workspace("${ROOT_DIR}")
+project = resolve_project("${ROOT_DIR}")
 tool = {
     "id": tool_key_id("command", ["git", "push"]),
     "kind": "command",
@@ -956,9 +979,9 @@ os.environ.setdefault("MEMORY_DATA_DIR", "${RUN_DIR}/memory/data")
 import sys
 sys.path.insert(0, "${STORE_DIR}")
 from memory_store.store import Store, tool_key_id, tool_rule_id
-from memory_store.capture import resolve_workspace
+from memory_store.capture import resolve_project
 store = Store(os.path.join("${RUN_DIR}", "memory", "data", "memory.db"))
-project_a = resolve_workspace("${ROOT_DIR}")
+project_a = resolve_project("${ROOT_DIR}")
 tool_id = tool_key_id("command", ["git", "push"])
 rule = {
     "id": tool_rule_id({"tool_id": tool_id, "note": "Second gate: confirm the remote is the expected forge before pushing.", "scope": "project", "project": project_a}),
@@ -974,6 +997,29 @@ store.close()
 print("second project-A rule seeded")
 PY
 
+# The leg's conversation: the lineage write-gate reads the registry before
+# any write, and the MCP connection below has no plugin layer to
+# register its session link. Seed the registry row the same machine the
+# daemon itself reports, human-initiated, under project A.
+uv run --frozen --no-sync --project "${STORE_DIR}" python3 - <<PY
+import os
+os.environ.setdefault("MEMORY_DATA_DIR", "${RUN_DIR}/memory/data")
+import sys
+sys.path.insert(0, "${STORE_DIR}")
+from memory_store.store import Store
+from memory_store.capture import resolve_project
+store = Store(os.path.join("${RUN_DIR}", "memory", "data", "memory.db"))
+store.get_or_create_session(
+    machine="rehearsal",
+    tool="opencode",
+    client_conversation_id="rehearse-curation",
+    project=resolve_project("${ROOT_DIR}"),
+    initiator="human",
+)
+store.close()
+print("curation conversation registered")
+PY
+
 # The curation verbs ride the daemon's MCP surface (JSON-RPC at /mcp; the
 # app query parameter is the client declaration the plugin's connection
 # carries). The leg speaks the real MCP client stack: initialize, then
@@ -983,6 +1029,7 @@ PY
 DAEMON_URL="http://127.0.0.1:${MEMORY_MCP_PORT}" \
 PROJECT_B="${PROJECT_B}" \
 PROJECT_A="${ROOT_DIR}" \
+CURATION_CONVERSATION="rehearse-curation" \
 uv run --frozen --no-sync --project "${STORE_DIR}" python3 - <<PY
 import asyncio
 import json
@@ -1009,7 +1056,15 @@ async def refused(session, name, arguments):
 
 
 async def main():
-    async with streamable_http_client(f"{DAEMON}/mcp?app=opencode&token=dev-token") as (read, write):
+    # The curation writes carry the leg's own registered conversation: the
+    # lineage write-gate (PRD 20261114-lineage-gated-writes) refuses a
+    # write whose conversation the registry has not seen, and this MCP
+    # client is a bare caller — the plugin's own channel would inject the
+    # session link, so this leg declares it itself.
+    arguments = {"conversation_id": os.environ["CURATION_CONVERSATION"]}
+    async with streamable_http_client(
+        f"{DAEMON}/mcp?app=opencode&initiator=human&token=dev-token"
+    ) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             lookup = await call(
@@ -1030,6 +1085,7 @@ async def main():
                 {
                     "rule_id": notes["Ship gate: run make test before pushing to main."],
                     "cwd": PROJECT_B,
+                    **arguments,
                 },
             )
             assert copy_result["status"] == "ok" and copy_result["project"] == "project-b", copy_result
@@ -1039,6 +1095,7 @@ async def main():
                 "tool_rule_promote",
                 {
                     "rule_id": notes["Second gate: confirm the remote is the expected forge before pushing."],
+                    **arguments,
                 },
             )
             assert promote_result["status"] == "ok", promote_result
@@ -1046,7 +1103,11 @@ async def main():
             assert await refused(
                 session,
                 "tool_rule_copy",
-                {"rule_id": notes["Ship gate: run make test before pushing to main."], "cwd": PROJECT_B},
+                {
+                    "rule_id": notes["Ship gate: run make test before pushing to main."],
+                    "cwd": PROJECT_B,
+                    **arguments,
+                },
             ), "the copy already lives in this project; the re-copy must refuse"
             print("lookup/copy/promote ok: both listed hidden here, one copied, one promoted, identical re-copy refused")
 
@@ -1062,10 +1123,10 @@ os.environ.setdefault("MEMORY_DATA_DIR", "${RUN_DIR}/memory/data")
 import sys
 sys.path.insert(0, "${STORE_DIR}")
 from memory_store.store import Store, tool_key_id, tool_rule_id
-from memory_store.capture import resolve_workspace
+from memory_store.capture import resolve_project
 from memory_store.sync import SyncClient
 store = Store(os.path.join("${RUN_DIR}", "memory", "data", "memory.db"))
-project_a = resolve_workspace("${ROOT_DIR}")
+project_a = resolve_project("${ROOT_DIR}")
 tool_id = tool_key_id("command", ["git", "push"])
 promoted_note = "Second gate: confirm the remote is the expected forge before pushing."
 tool = {"id": tool_id, "kind": "command", "key": ["git", "push"], "created_by": "rehearsal", "created_at": "2026-11-06T00:00:00Z"}
@@ -1098,7 +1159,10 @@ curl -s -X POST "http://127.0.0.1:${MEMORY_MCP_PORT}/tool-moment" \
   -d "{\"app\": \"opencode\", \"conversation_id\": \"rehearse-curation\", \"cwd\": \"${PROJECT_B}\", \"event\": {\"kind\": \"command\", \"command\": \"git push\"}}" \
   > "${RUN_DIR}/moment-b.json"
 CURATION_DB="${RUN_DIR}/memory/data/memory.db" MOMENT_B="${RUN_DIR}/moment-b.json" uv run --frozen --no-sync --project "${STORE_DIR}" python3 - <<PY
-import json, os, sqlite3
+import json, os, sqlite3, sys
+sys.path.insert(0, "${STORE_DIR}")
+from memory_store.capture import resolve_project
+
 body = json.load(open(os.environ["MOMENT_B"]))
 notes = {d["note"] for d in body["deliveries"]}
 assert "Ship gate: run make test before pushing to main." in notes, notes
@@ -1112,7 +1176,11 @@ connection.close()
 # Copy keeps its source (only promote retires it): the tool must carry
 # exactly the project-A original, the project-B copy, and the global twin.
 assert len(rows) == 3, rows
-assert sorted(rows) == [("global", ""), ("project", "memory-store"), ("project", "project-b")], rows
+assert sorted(rows) == [
+    ("global", ""),
+    ("project", resolve_project("${STORE_DIR}")),
+    ("project", "project-b"),
+], rows
 print("delivery ok: the copied and promoted rules deliver in project B's session without re-enrollment")
 PY
 echo "OK: cross-project curation — lookup labeled both hidden here, copy adopted one, promote widened the other, the replay stayed dead, and project B delivers both" >&2
@@ -1123,7 +1191,9 @@ echo "==> The publish-like leg: the REAL client executes a push-shaped command" 
 # hooks — so the seeded ["git","push"] binding fires end to end through
 # execute.before -> /tool-moment -> execute.after. The receipt is the
 # tool_fires row anchored to the REAL session's registry conversation,
-# not the fixtures' probe conversation. Holds are OFF: informational.
+# not the fixtures' probe conversation. The holds level is the
+# deployment's, not the leg's to pin: a held fire records the same row,
+# and the holds flip leg asserts the reject-once behavior separately.
 run_client "${PUBLISH_MARKER}: rehearsal session — confirm the bound rule speaks at a publish-like action." \
   >"${RUN_DIR}/run5.log" 2>&1 || { tail -30 "${RUN_DIR}/run5.log" >&2; exit 1; }
 sleep 2
@@ -1159,8 +1229,7 @@ try:
     )
     tool_id = tool_key_id("command", ["git", "push"])
     fires = store.conn.execute(
-        "SELECT held, app FROM tool_fires WHERE tool_id = ? AND conversation_id = ?",
-
+        "SELECT app FROM tool_fires WHERE tool_id = ? AND conversation_id = ?",
         (tool_id, conversation),
     ).fetchall()
     assert fires, (
@@ -1168,7 +1237,6 @@ try:
         f"conversation {conversation})"
     )
     assert fires[0]["app"] == "opencode", fires[0]
-    assert fires[0]["held"] == 0, fires[0]
     print(
         "OK: the real client's publish-like action fired the "
         f'["git","push"] binding for its own conversation ({conversation[:8]}…)'

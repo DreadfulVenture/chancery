@@ -646,7 +646,7 @@ class DaemonStateTest(unittest.TestCase):
 
     def test_drain_stamps_bare_when_the_turn_names_no_directory(self):
         # Resolving the daemon's own cwd for these stamped them 'unknown',
-        # which reads as a workspace and matches the recall boost. A window
+        # which reads as a project and matches the recall boost. A window
         # Cursor reports no roots for is unattributable, and saying so is
         # the honest stamp.
         capture_path = os.path.join(self.queue_dir, "capture.jsonl")
@@ -661,9 +661,9 @@ class DaemonStateTest(unittest.TestCase):
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             self.assertEqual(drain_captures(self.store, self.sync, self.queue_dir)["drained"], 1)
         row = self.store.conn.execute(
-            "SELECT repo FROM working_memory WHERE session_id = 'ses_noroots1'"
+            "SELECT project FROM working_memory WHERE session_id = 'ses_noroots1'"
         ).fetchone()
-        self.assertEqual(row["repo"], "")
+        self.assertEqual(row["project"], "")
 
     def test_drain_skips_a_turn_that_names_no_client(self):
         # A stored row inherits whatever client the store assumed, and
@@ -1316,21 +1316,21 @@ class SessionOpenTests(DaemonStateTest):
             }
         )
 
-    def _deliberate(self, row_id, content, repo="example"):
-        session = self.store.get_or_create_session("hal", "opencode", f"ses_{row_id}", repo)
+    def _deliberate(self, row_id, content, project="example"):
+        session = self.store.get_or_create_session("hal", "opencode", f"ses_{row_id}", project)
         self.store.upsert_agent(
             {
                 "id": row_id,
                 "session_id": session,
                 "content": content,
                 "timestamp": "2026-11-05T01:00:00Z",
-                "repo": repo,
+                "project": project,
             }
         )
 
-    def _open(self, prompt="how does the deploy gate work?", workspace="example", **extra):
+    def _open(self, prompt="how does the deploy gate work?", project="example", **extra):
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
-            return self.state.session_open({"prompt": prompt, "workspace": workspace, **extra})
+            return self.state.session_open({"prompt": prompt, "project": project, **extra})
 
     def test_exclusions_cannot_starve_the_block(self):
         # The regression that shaped the scorer contract: folded rows are
@@ -1348,13 +1348,15 @@ class SessionOpenTests(DaemonStateTest):
         self.assertEqual(sorted(row["id"] for row in result["topk"]), ["u1", "u2", "u3"])
 
     def test_a_busier_sibling_repo_cannot_crowd_the_block(self):
-        # The pool is cross-repo by design for the nudge, where a +0.15
+        # The pool is cross-project by design for the nudge, where a +0.15
         # boost is the scope's whole say; the block's facts come from the
         # project's own pool, so the scorer scopes before it ranks.
         self._seed_kb(inputs=("m1",))
-        self._deliberate("u1", "the deploy gate has a dry-run mode", repo="example")
+        self._deliberate("u1", "the deploy gate has a dry-run mode", project="example")
         for i in range(10):
-            self._deliberate(f"o{i}", f"deploy gate note from the sibling repo {i}", repo="busier")
+            self._deliberate(
+                f"o{i}", f"deploy gate note from the sibling repo {i}", project="busier"
+            )
         result = self._open()
         self.assertEqual([row["id"] for row in result["topk"]], ["u1"])
 
@@ -1376,9 +1378,9 @@ class SessionOpenTests(DaemonStateTest):
 
     def test_silence_for_unknown_repo_empty_prompt_and_no_repo(self):
         self._seed_kb()
-        self.assertIsNone(self._open(workspace="elsewhere")["doc"])
+        self.assertIsNone(self._open(project="elsewhere")["doc"])
         self.assertIsNone(self._open(prompt="")["doc"])
-        self.assertIsNone(self._open(workspace="")["doc"])
+        self.assertIsNone(self._open(project="")["doc"])
 
     def test_episodic_summaries_never_reach_the_block(self):
         self._seed_kb()
@@ -1387,7 +1389,7 @@ class SessionOpenTests(DaemonStateTest):
                 "id": "e1",
                 "content": "the deploy gate blocks merges",
                 "timestamp": "2026-11-05T01:00:00Z",
-                "repo": "example",
+                "project": "example",
                 "origin": "consolidated",
             }
         )
@@ -1409,7 +1411,7 @@ class SessionOpenTests(DaemonStateTest):
             self.store, "embed", side_effect=RuntimeError("embeddings disabled")
         ):
             result = self.state.session_open(
-                {"prompt": "how does the deploy gate work?", "workspace": "example"}
+                {"prompt": "how does the deploy gate work?", "project": "example"}
             )
         self.assertEqual([row["id"] for row in result["topk"]], ["m2"])
         self.assertIn("dry-run", result["topk"][0]["content"])
@@ -1427,7 +1429,7 @@ class SessionOpenTests(DaemonStateTest):
                 "content": "the deploy gate has a dry-run mode",
                 "source": "fact",
                 "origin": "deliberate",
-                "repo": "example",
+                "project": "example",
                 "app": "opencode",
                 "session_id": session,
             }
@@ -1441,7 +1443,7 @@ class SessionOpenTests(DaemonStateTest):
             self.store, "embed", side_effect=RuntimeError("embeddings disabled")
         ):
             result = self.state.session_open(
-                {"prompt": "how does the deploy gate work?", "workspace": "example"}
+                {"prompt": "how does the deploy gate work?", "project": "example"}
             )
         self.assertEqual([row["id"] for row in result["topk"]], ["w1"])
 
@@ -1452,7 +1454,7 @@ class SessionOpenTests(DaemonStateTest):
             self.store, "embed", side_effect=RuntimeError("embeddings disabled")
         ):
             result = self.state.session_open(
-                {"prompt": "how does the deploy gate work?", "workspace": "example"}
+                {"prompt": "how does the deploy gate work?", "project": "example"}
             )
         self.assertEqual([row["id"] for row in result["topk"]], [])
 
@@ -1716,7 +1718,7 @@ class ToolMomentTests(DaemonStateTest):
     def test_a_global_binding_is_one_row_from_any_repo(self):
         # Global scope drops the detected project: the same note bound
         # from two repos is the same content-hash id, so the fleet
-        # converges on one binding instead of one per enrolling repo.
+        # converges on one binding instead of one per enrolling project.
         self._bind(key="git push", note="n", scope="global", project="")
         moment = self._moment("git push", cwd="/tmp/other")
         self.assertTrue(moment["deliveries"])

@@ -493,7 +493,7 @@ class RoundTripTests(_ContractCase):
                 "importance": 0.6,
                 "timestamp": "2026-09-19T12:00:00Z",
                 "session_id": "ses_rt",
-                "repo": "example",
+                "project": "example",
                 "origin": "consolidated",
                 "app": "memory-store",
                 "summary_of": "ses_rt",
@@ -501,7 +501,7 @@ class RoundTripTests(_ContractCase):
         )
         payload = dict(
             self.store.conn.execute(
-                "SELECT id, content, source, timestamp, session_id, repo, origin, "
+                "SELECT id, content, source, timestamp, session_id, project, origin, "
                 "app, summary_of FROM episodic_memory WHERE id = 'ep-rt'"
             ).fetchone()
         )
@@ -755,6 +755,158 @@ class RoundTripTests(_ContractCase):
         result = self.client.push()
         self.assertEqual(result["rejected"], 1)
         self.assertEqual(result["pushed"], 1)
+
+
+class PreCutoverReplayTests(_ContractCase):
+    """The hub's durable log still carries every shape its machines ever
+    emitted, and a machine that joins late rebuilds from cursor 0 and
+    re-applies them. Each pre-cutover shape carries its project in the
+    `repo` field, with the source slot either empty or a bare label — and
+    apply must land the row under the key it carried, not the blank a
+    grammar parse alone would yield."""
+
+    def _apply(self, kind: str, payload: dict) -> None:
+        self.client.apply(
+            {
+                "record_id": f"pre-cutover-{kind}",
+                "kind": kind,
+                "machine_id": "host-old",
+                "occurred_at": "2026-12-06T00:00:00Z",
+                "payload": payload,
+            }
+        )
+
+    def test_capture_record_replays_under_its_repo_key(self):
+        self._apply(
+            "capture",
+            {
+                "id": "cpre",
+                "content": "a pre-cutover captured turn",
+                "source": "",
+                "timestamp": "2026-12-06T00:00:00Z",
+                "session_id": "ses_pre",
+                "kind": "speech",
+                "repo": "example",
+                "origin": "capture",
+                "app": "opencode",
+            },
+        )
+        row = self.store.conn.execute(
+            "SELECT project, origin, app, source FROM working_memory WHERE id = 'cpre'"
+        ).fetchone()
+        self.assertEqual(row["project"], "example")
+        self.assertEqual(row["origin"], "capture")
+        self.assertEqual(row["app"], "opencode")
+        self.assertEqual(row["source"], "")
+
+    def test_capture_record_replays_its_app(self):
+        # The pre-cutover shape carried app explicitly (this host's own
+        # durable log holds captures stamped with a reviewing bot's app);
+        # the alias branch preserves it with setdefault — an overwrite by
+        # the kind's default would re-stamp every replayed row opencode.
+        self._apply(
+            "capture",
+            {
+                "id": "capp",
+                "content": "a pre-cutover capture from another client",
+                "source": "",
+                "timestamp": "2026-12-06T00:00:00Z",
+                "session_id": "ses_pre",
+                "kind": "speech",
+                "repo": "example",
+                "origin": "capture",
+                "app": "zenigata",
+            },
+        )
+        row = self.store.conn.execute(
+            "SELECT project, app, origin FROM working_memory WHERE id = 'capp'"
+        ).fetchone()
+        self.assertEqual(row["project"], "example")
+        self.assertEqual(row["app"], "zenigata")
+        self.assertEqual(row["origin"], "capture")
+
+    def test_memory_record_replays_its_label_and_project(self):
+        self._apply(
+            "memory",
+            {
+                "id": "mpre",
+                "content": "a pre-cutover deliberate write",
+                "source": "fact",
+                "timestamp": "2026-12-06T00:00:00Z",
+                "session_id": "default",
+                "kind": "speech",
+                "importance": 0.7,
+                "repo": "example",
+                "origin": "deliberate",
+                "app": "opencode",
+            },
+        )
+        row = self.store.conn.execute(
+            "SELECT project, origin, source FROM working_memory WHERE id = 'mpre'"
+        ).fetchone()
+        self.assertEqual(row["project"], "example")
+        # The clean label rides back into the source slot, the way the
+        # pre-cutover emitter wrote it.
+        self.assertEqual(row["source"], "fact")
+        self.assertEqual(row["origin"], "deliberate")
+
+    def test_episodic_record_replays_under_its_repo_key(self):
+        self._apply(
+            "episodic",
+            {
+                "id": "epre",
+                "content": "a pre-cutover consolidated summary",
+                "source": "sleep_consolidation",
+                "timestamp": "2026-12-06T00:00:00Z",
+                "session_id": "ses_pre",
+                "importance": 0.6,
+                "repo": "example",
+                "origin": "consolidated",
+                "app": "memory-store",
+                "summary_of": "ses_pre",
+            },
+        )
+        row = self.store.conn.execute(
+            "SELECT project, origin, summary_of FROM episodic_memory WHERE id = 'epre'"
+        ).fetchone()
+        self.assertEqual(row["project"], "example")
+        self.assertEqual(row["origin"], "consolidated")
+        self.assertEqual(row["summary_of"], "ses_pre")
+
+    def test_agent_record_replays_under_its_repo_key(self):
+        # The agent branch never routed through normalization: the
+        # upsert's force=True would stamp the migrated value blank unless
+        # the replay aliases the pre-cutover field itself.
+        self._apply(
+            "agent_memory",
+            {
+                "id": "apre",
+                "content": "a pre-cutover deliberate agent row",
+                "scope": "project",
+                "source": "fact",
+                "kind": "speech",
+                "timestamp": "2026-12-06T00:00:00Z",
+                "importance": 0.6,
+                "repo": "example",
+                "app": "opencode",
+                "session": {
+                    "machine": "host-old",
+                    "tool": "opencode",
+                    "conversation_id": "ses_pre",
+                    "project": "example",
+                },
+            },
+        )
+        row = self.store.agent_row("apre")
+        self.assertEqual(row["project"], "example")
+        self.assertEqual(row["source"], "fact")
+        # The registry triple kept its own project on this shape: the
+        # pre-cutover payload already keyed it `project`.
+        session = self.store.conn.execute(
+            """SELECT s.project FROM agent_memory a JOIN session s ON a.session_id = s.id
+               WHERE a.id = 'apre'"""
+        ).fetchone()
+        self.assertEqual(session["project"], "example")
 
 
 class InvalidRecordTests(_ContractCase):

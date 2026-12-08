@@ -305,7 +305,7 @@ def _projects(store) -> list[str]:
     rows, plus any project that already has a KB version (a forget-only
     delta must still build)."""
     rows = store.conn.execute(
-        """SELECT DISTINCT repo FROM agent_memory WHERE repo != ''
+        """SELECT DISTINCT project FROM agent_memory WHERE project != ''
            UNION
            SELECT DISTINCT project FROM knowledge_base
            ORDER BY 1"""
@@ -319,7 +319,7 @@ def delta_scan(
     """Deliberate rows past each project's composite cursor, the fold's
     only new-content input.
 
-    Rows with no repo stamp belong to no project and fold nowhere. Two
+    Rows with no project stamp belong to no project and fold nowhere. Two
     caps bound a pass, and both cut deterministically in (timestamp, id)
     order: the chunk cap bounds a first build over a legacy pool, and
     the char budget bounds the fold prompt — overflow leaves the NEWEST
@@ -334,7 +334,7 @@ def delta_scan(
         cursor_ts, cursor_id = _cursor_pair(store, project)
         rows = store.conn.execute(
             """SELECT id, content, timestamp FROM agent_memory
-                WHERE repo = ? AND (timestamp, id) > (?, ?)
+                WHERE project = ? AND (timestamp, id) > (?, ?)
                   AND (author_type IS NULL OR author_type != 'agent')
                   AND id NOT IN (SELECT row_id FROM forget_tombstones
                                  WHERE table_name = 'agent_memory')

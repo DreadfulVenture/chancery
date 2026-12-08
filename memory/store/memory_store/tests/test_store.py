@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from unittest import mock
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
 from memory_store import spans
+from memory_store.recall import explicit_recall
 from memory_store.store import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
@@ -149,7 +151,7 @@ class SessionRegistryTests(unittest.TestCase):
             "timestamp": "2026-11-04T10:00:00Z",
             "session_id": "ses_1",
             "kind": "speech",
-            "repo": "example",
+            "project": "example",
             "origin": "capture",
             "app": "opencode",
             "captured_by": "hal",
@@ -240,7 +242,7 @@ class AgentMemoryTests(unittest.TestCase):
                 "scope": "global",
                 "content": "the fact",
                 "source": "insight",
-                "repo": "example",
+                "project": "example",
                 "app": "opencode",
             }
         )
@@ -575,7 +577,7 @@ class AgentMemoryTests(unittest.TestCase):
                     "importance": 0.8,
                     "source": "preference",
                     "app": "opencode",
-                    "repo": "example",
+                    "project": "example",
                 },
             }
         )
@@ -617,7 +619,7 @@ class DeliberateMigrationTests(unittest.TestCase):
             self.store.conn.execute(
                 """INSERT INTO working_memory
                        (id, content, source, timestamp, session_id, importance,
-                        veracity, kind, repo, origin, app)
+                        veracity, kind, project, origin, app)
                    VALUES (?, ?, 'insight', ?, 'default', 0.5, 'unknown',
                            'speech', 'example', 'deliberate', ?)""",
                 (f"mL{app[0]}{i:x}", f"legacy {app} {i}", f"2026-01-0{i + 1}T00:00:00Z", app),
@@ -673,7 +675,7 @@ class DeliberateMigrationTests(unittest.TestCase):
         self.store.conn.execute(
             """INSERT INTO working_memory
                    (id, content, source, timestamp, session_id, importance,
-                    veracity, kind, repo, origin, app, captured_by)
+                    veracity, kind, project, origin, app, captured_by)
                VALUES ('mS1', 'stamped straggler', 'insight', '2026-01-01T00:00:00Z',
                        'default', 0.5, 'unknown', 'speech', 'example', 'deliberate',
                        'opencode', 'doyle')"""
@@ -742,7 +744,7 @@ class DeliberateMigrationTests(unittest.TestCase):
         self.store.conn.execute(
             """INSERT INTO working_memory
                    (id, content, source, timestamp, session_id, importance,
-                    veracity, kind, repo, origin, app, created_at)
+                    veracity, kind, project, origin, app, created_at)
                VALUES ('mC1', 'old write', 'insight', '2025-03-01T00:00:00Z',
                        'default', 0.5, 'unknown', 'speech', 'example', 'deliberate',
                        'opencode', '2025-03-01 00:00:00')"""
@@ -761,7 +763,7 @@ class DeliberateMigrationTests(unittest.TestCase):
         self.store.conn.execute(
             """INSERT INTO working_memory
                    (id, content, source, timestamp, session_id, importance,
-                    veracity, kind, repo, origin, app, metadata_json)
+                    veracity, kind, project, origin, app, metadata_json)
                VALUES ('mJ1', 'junk metadata row', 'insight', '2026-01-01T00:00:00Z',
                        'default', 0.5, 'unknown', 'speech', 'example', 'deliberate',
                        'opencode', 'not json')"""
@@ -795,11 +797,11 @@ class DeliberateMigrationTests(unittest.TestCase):
             }
         )
         got = self.store.conn.execute(
-            "SELECT origin, source, repo, app, captured_by FROM working_memory WHERE id = 'mO1'"
+            "SELECT origin, source, project, app, captured_by FROM working_memory WHERE id = 'mO1'"
         ).fetchone()
         self.assertEqual(got["origin"], "deliberate")
         self.assertEqual(got["source"], "insight")
-        self.assertEqual(got["repo"], "example")
+        self.assertEqual(got["project"], "example")
         self.assertEqual(got["app"], "opencode")
         # A payload that names no host is attributed to the record's
         # submitting daemon (DV-210): the replayed write lands owned —
@@ -859,7 +861,7 @@ class DeliberateMigrationTests(unittest.TestCase):
             {"id": "mO2", "session_id": session, "content": "old shape write", "source": "insight"}
         )
         self.store.conn.execute(
-            """INSERT INTO working_memory (id, content, origin, source, repo, app)
+            """INSERT INTO working_memory (id, content, origin, source, project, app)
                VALUES ('mO2', 'old shape write', 'deliberate', 'insight', 'example', 'opencode')"""
         )
         self.store.conn.commit()
@@ -893,7 +895,7 @@ class DeliberateMigrationTests(unittest.TestCase):
             {"id": "mT1", "session_id": session, "content": "twin", "source": "insight"}
         )
         self.store.conn.execute(
-            """INSERT INTO working_memory (id, content, origin, source, repo, app)
+            """INSERT INTO working_memory (id, content, origin, source, project, app)
                VALUES ('mT1', 'twin', 'deliberate', 'insight', 'example', 'opencode')"""
         )
         self.store.conn.commit()
@@ -1029,13 +1031,13 @@ class DeliberateMigrationTests(unittest.TestCase):
                 "session_id": session,
                 "content": "original content",
                 "source": "insight",
-                "repo": "example",
+                "project": "example",
                 "app": "opencode",
             }
         )
         self.store.conn.execute(
             """INSERT INTO working_memory
-                   (id, content, origin, source, timestamp, kind, repo, app)
+                   (id, content, origin, source, timestamp, kind, project, app)
                VALUES ('mD1', 'edited content', 'deliberate', 'insight',
                        '2026-01-02T00:00:00Z', 'speech', 'example', 'opencode')"""
         )
@@ -1060,7 +1062,7 @@ class DeliberateMigrationTests(unittest.TestCase):
         self.store.conn.execute(
             """INSERT INTO working_memory
                    (id, content, source, timestamp, session_id, importance,
-                    veracity, kind, repo, origin, app)
+                    veracity, kind, project, origin, app)
                VALUES ('mN1', 'nullish legacy row', 'insight', '2026-01-01T00:00:00Z',
                        'default', NULL, NULL, NULL, 'example', 'deliberate', 'opencode')"""
         )
@@ -1804,7 +1806,7 @@ class MigrationTests(unittest.TestCase):
 
     def _make_compound_source_db(self, path: Path) -> None:
         """Pre-columns store: compound source strings, junk session ids,
-        no repo/origin/app columns."""
+        no project/origin/app columns."""
 
         conn = sqlite3.connect(path)
         conn.executescript(
@@ -1847,24 +1849,24 @@ class MigrationTests(unittest.TestCase):
             rows = {
                 row["id"]: row
                 for row in store.conn.execute(
-                    "SELECT id, repo, origin, app, session_id, source FROM working_memory"
+                    "SELECT id, project, origin, app, session_id, source FROM working_memory"
                 )
             }
             # Captured row: columns populated, session id real, source label
             # slot empty (kind already says speech), app stamped.
-            self.assertEqual(rows["c1"]["repo"], "example")
+            self.assertEqual(rows["c1"]["project"], "example")
             self.assertEqual(rows["c1"]["origin"], "capture")
             self.assertEqual(rows["c1"]["app"], "opencode")
             self.assertEqual(rows["c1"]["session_id"], "ses_f496")
-            # Deliberate compound: repo from tail, label intact.
-            self.assertEqual(rows["d1"]["repo"], "example")
+            # Deliberate compound: project from tail, label intact.
+            self.assertEqual(rows["d1"]["project"], "example")
             self.assertEqual(rows["d1"]["origin"], "deliberate")
             self.assertEqual(rows["d1"]["source"], "fact")
             d2 = store.conn.execute(
-                "SELECT source, repo, origin FROM working_memory WHERE id = 'd2'"
+                "SELECT source, project, origin FROM working_memory WHERE id = 'd2'"
             ).fetchone()
             self.assertEqual(d2["source"], "insight")
-            self.assertEqual(d2["repo"], "")
+            self.assertEqual(d2["project"], "")
             self.assertEqual(d2["origin"], "deliberate")
             # cursor ceases to exist as data:
             n = store.conn.execute(
@@ -1873,9 +1875,9 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(n, 0)
             # Episodic: consolidated provenance + structured summary_of.
             ep = store.conn.execute(
-                "SELECT repo, origin, app, summary_of FROM episodic_memory WHERE id = 'e1'"
+                "SELECT project, origin, app, summary_of FROM episodic_memory WHERE id = 'e1'"
             ).fetchone()
-            self.assertEqual(ep["repo"], "example")
+            self.assertEqual(ep["project"], "example")
             self.assertEqual(ep["origin"], "consolidated")
             self.assertEqual(ep["app"], "memory-store")
             self.assertEqual(ep["summary_of"], "ses_f496")
@@ -1883,7 +1885,7 @@ class MigrationTests(unittest.TestCase):
             store.close()
 
     def test_source_migration_leaves_later_writes_alone(self):
-        """A globally-scoped row has an empty repo forever, so the pass
+        """A globally-scoped row has an empty project forever, so the pass
         cannot use that as its own has-it-run signal. Reopening must not
         re-stamp app and origin over what a later write set."""
         tmp = Path(tempfile.mkdtemp())
@@ -1900,7 +1902,7 @@ class MigrationTests(unittest.TestCase):
                     "source": "rule",
                     "origin": "deliberate",
                     "app": "mnemosyne",
-                    "repo": "",
+                    "project": "",
                 }
             )
         finally:
@@ -2107,6 +2109,264 @@ class VecStoreTests(unittest.TestCase):
                 self.assertEqual(reopened._meta_get("embedding_dim"), str(EMBEDDING_DIM))
             finally:
                 reopened.close()
+
+
+class LegacyRepoColumnBootTests(unittest.TestCase):
+    """DV-192's verified-by clause: a boot against a live-shaped database —
+    repo-named columns over populated rows, in the deployed pre-rename
+    schema — renames in place, carries every value over intact, and leaves
+    row counts unchanged. One deliberate row deliberately carries the raw
+    worktree path the old resolution era wrote, so the data-preserving
+    property is asserted on the shape that motivated the rename."""
+
+    RAW_PATH = "/home/operator/worktrees/synthetic-token/pretty-ferret"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db_path = Path(self.tmp) / "legacy.db"
+        self._seed_legacy_shape()
+
+    def tearDown(self):
+        if hasattr(self, "store"):
+            self.store.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _seed_legacy_shape(self):
+        """The pre-rename tables, repo-named, with the populated rows the
+        live store carried: captured turns (one modern, one ancient
+        compound-source row with an empty repo), deliberate agent rows (one
+        honest project name, one raw worktree path), a consolidated summary,
+        and a session registry row. Everything the fixture omits (FTS, vec,
+        the other registries) is born empty by the boot's own SCHEMA."""
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                client_conversation_id TEXT NOT NULL,
+                machine TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '',
+                parent_session_id TEXT REFERENCES session(id),
+                role TEXT NOT NULL DEFAULT 'main',
+                initiator TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                UNIQUE(machine, tool, client_conversation_id)
+            );
+            CREATE TABLE working_memory (
+                id TEXT PRIMARY KEY, content TEXT NOT NULL, source TEXT,
+                timestamp TEXT, session_id TEXT DEFAULT 'default',
+                importance REAL DEFAULT 0.5, metadata_json TEXT,
+                veracity TEXT DEFAULT 'unknown', author_id TEXT,
+                author_type TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                consolidated_at TEXT, consolidation_claimed_at TEXT,
+                kind TEXT DEFAULT 'speech', repo TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'capture',
+                app TEXT NOT NULL DEFAULT 'opencode',
+                captured_by TEXT NOT NULL DEFAULT '',
+                consolidator_version TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE episodic_memory (
+                rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+                content TEXT NOT NULL, source TEXT, timestamp TEXT,
+                session_id TEXT DEFAULT 'default', importance REAL DEFAULT 0.5,
+                metadata_json TEXT, summary_of TEXT DEFAULT '',
+                veracity TEXT DEFAULT 'unknown',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                repo TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'consolidated',
+                app TEXT NOT NULL DEFAULT 'memory-store'
+            );
+            CREATE TABLE agent_memory (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES session(id),
+                scope TEXT NOT NULL DEFAULT 'project', content TEXT NOT NULL,
+                source TEXT, kind TEXT NOT NULL DEFAULT 'speech', timestamp TEXT,
+                importance REAL DEFAULT 0.5, metadata_json TEXT,
+                veracity TEXT DEFAULT 'unknown', author_id TEXT, author_type TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                repo TEXT NOT NULL DEFAULT '', app TEXT NOT NULL DEFAULT 'opencode'
+            );
+            CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE VIRTUAL TABLE fts_agent USING fts5(id UNINDEXED, content);
+            CREATE VIRTUAL TABLE fts_working USING fts5(id UNINDEXED, content);
+            CREATE VIRTUAL TABLE fts_episodes USING fts5(
+                content, content='episodic_memory', content_rowid='rowid'
+            );
+            INSERT INTO store_meta (key, value) VALUES ('fts_rebuilt', '1');
+            INSERT INTO session (id, client_conversation_id, machine, tool, project, initiator)
+                VALUES ('s1', 'ses_gateway1', 'hal', 'opencode', 'example', 'human');
+            INSERT INTO working_memory (id, content, source, timestamp, session_id,
+                                        kind, repo, origin, app)
+                VALUES ('c1', 'a captured turn about the deploy gate', '',
+                        '2026-11-01T00:00:00Z', 'ses_gateway1', 'speech',
+                        'example', 'capture', 'opencode');
+            -- The ancient row: a compound source predating the provenance
+            -- columns, repo left empty. The boot's source-columns pass
+            -- parses cursor:<project>:<session> into project/origin/app.
+            INSERT INTO working_memory (id, content, source, timestamp, session_id,
+                                        kind, repo, origin, app)
+                VALUES ('c2', 'an ancient captured turn', 'cursor:example:abc12345',
+                        '2026-09-01T00:00:00Z', 'default', 'speech',
+                        '', 'capture', 'opencode');
+            INSERT INTO agent_memory (id, session_id, scope, content, source, kind,
+                                      timestamp, veracity, author_type, repo, app)
+                VALUES ('mA1', 's1', 'project', 'the deploy gate has a dry-run mode',
+                        'fact', 'speech', '2026-11-02T00:00:00Z', 'stated',
+                        'human', 'example', 'opencode');
+            INSERT INTO episodic_memory (id, content, source, timestamp, session_id,
+                                         repo, origin, app, summary_of)
+                VALUES ('e1', 'a consolidated summary of the deploy gate talk',
+                        'sleep_consolidation', '2026-11-03T00:00:00Z',
+                        'ses_gateway1', 'example', 'consolidated',
+                        'memory-store', 'ses_gateway1');
+            -- The FTS tiers, populated the way the live store carries them:
+            -- standalone tables over the trigger-written rows, and the
+            -- external episodic index over its content table. The
+            -- fts_rebuilt flag stands for the once-per-database rebuild the
+            -- live store already consumed.
+            INSERT INTO fts_agent (id, content)
+                VALUES ('mA1', 'the deploy gate has a dry-run mode'),
+                       ('mA2', 'the raw-path era stamped a worktree directory name as the project');
+            INSERT INTO fts_working (id, content)
+                VALUES ('c1', 'a captured turn about the deploy gate'),
+                       ('c2', 'an ancient captured turn');
+            INSERT INTO fts_episodes (rowid, content)
+                SELECT rowid, content FROM episodic_memory
+            """
+        )
+        # The raw-path row goes in bound: the value is data, and building
+        # it here keeps the pytest-fixture string free of placeholders.
+        conn.execute(
+            "INSERT INTO agent_memory (id, session_id, scope, content, source, kind,"
+            "  timestamp, veracity, author_type, repo, app)"
+            " VALUES ('mA2', 's1', 'project', ?, 'decision', 'speech',"
+            "         '2026-10-16T21:53:18Z', 'stated', '', ?, 'opencode')",
+            ("the raw-path era stamped a worktree directory name as the project", self.RAW_PATH),
+        )
+        conn.commit()
+        conn.close()
+
+    def _pragma_columns(self, table: str) -> set:
+        return {row["name"] for row in self.store.conn.execute(f"PRAGMA table_info({table})")}
+
+    def test_boot_renames_with_row_counts_unchanged(self):
+        # The legacy shape's own counts, read before the boot.
+        raw = sqlite3.connect(self.db_path)
+        before = {
+            table: raw.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("working_memory", "agent_memory", "episodic_memory")
+        }
+        raw.close()
+        self.assertEqual(before, {"working_memory": 2, "agent_memory": 2, "episodic_memory": 1})
+
+        self.store = Store(self.db_path)
+
+        # RENAME COLUMN: the new name exists everywhere, the old nowhere,
+        # and no compatibility column was left behind.
+        for table in ("working_memory", "agent_memory", "episodic_memory"):
+            existing = self._pragma_columns(table)
+            self.assertIn("project", existing, table)
+            self.assertNotIn("repo", existing, table)
+        after = {
+            table: self.store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("working_memory", "agent_memory", "episodic_memory")
+        }
+        self.assertEqual(after, before)
+
+    def test_every_value_is_carried_over_intact(self):
+        self.store = Store(self.db_path)
+        # The honest project name survives byte for byte.
+        carried = self.store.conn.execute(
+            "SELECT project, app FROM agent_memory WHERE id = 'mA1'"
+        ).fetchone()
+        self.assertEqual(carried["project"], "example")
+        self.assertEqual(carried["app"], "opencode")
+        # The raw worktree path is carried as data, not rewritten: the
+        # rename preserves values, and the resolver clause governs future
+        # writes, not history.
+        raw = self.store.conn.execute(
+            "SELECT project FROM agent_memory WHERE id = 'mA2'"
+        ).fetchone()
+        self.assertEqual(raw["project"], self.RAW_PATH)
+        # The ancient compound-source row parses into the renamed column:
+        # cursor:<project>:<session> fills project/origin/app.
+        ancient = self.store.conn.execute(
+            "SELECT project, origin, app, source FROM working_memory WHERE id = 'c2'"
+        ).fetchone()
+        self.assertEqual(ancient["project"], "example")
+        self.assertEqual(ancient["origin"], "capture")
+        self.assertEqual(ancient["app"], "opencode")
+        self.assertEqual(ancient["source"], "")  # the label slot is clean
+        # The consolidated summary kept its project and its session link.
+        episodic = self.store.conn.execute(
+            "SELECT project, origin, summary_of FROM episodic_memory WHERE id = 'e1'"
+        ).fetchone()
+        self.assertEqual(episodic["project"], "example")
+        self.assertEqual(episodic["origin"], "consolidated")
+        self.assertEqual(episodic["summary_of"], "ses_gateway1")
+
+    def test_boot_skips_a_project_named_store_it_reopens(self):
+        # Reopen pattern: the first boot does the rename, the second boot
+        # takes the skip branch (project already present, repo gone) and
+        # moves nothing — no stranded column, no second rename, no error.
+        Store(self.db_path).close()
+        reopened = Store(self.db_path)
+        try:
+            for table in ("working_memory", "agent_memory", "episodic_memory"):
+                columns = {
+                    row["name"] for row in reopened.conn.execute(f"PRAGMA table_info({table})")
+                }
+                self.assertIn("project", columns, table)
+                self.assertNotIn("repo", columns, table)
+            self.assertEqual(
+                reopened.conn.execute("SELECT COUNT(*) FROM agent_memory").fetchone()[0], 2
+            )
+            self.assertEqual(
+                reopened.conn.execute(
+                    "SELECT project FROM agent_memory WHERE id = 'mA1'"
+                ).fetchone()["project"],
+                "example",
+            )
+        finally:
+            reopened.close()
+
+    def test_the_renamed_store_reads_and_writes(self):
+        self.store = Store(self.db_path)
+        # Recall over the migrated deliberate pool: the FTS rebuild at boot
+        # indexed the carried rows, and the renamed column ranks.
+        rows = explicit_recall(self.store, "deploy gate dry-run", limit=5, project="example")
+        self.assertIn("mA1", [row["id"] for row in rows])
+        # A fresh deliberate write lands in the renamed column.
+        session = self.store.get_or_create_session(
+            "hal", "opencode", "ses_gateway1", project="example"
+        )
+        self.store.upsert_agent(
+            {
+                "id": "mB1",
+                "session_id": session,
+                "content": "the gate accepts a --yes flag",
+                "source": "fact",
+                "project": "example",
+                "app": "opencode",
+            }
+        )
+        got = self.store.agent_row("mB1")
+        self.assertEqual(got["project"], "example")
+        # The wire payload reads the renamed column, and the session
+        # resolution triple stays the triple.
+        payload = self.store.agent_record_payload("mA1")
+        self.assertEqual(payload["project"], "example")
+        self.assertEqual(
+            payload["session"],
+            {
+                "machine": "hal",
+                "tool": "opencode",
+                "conversation_id": "ses_gateway1",
+                "project": "example",
+            },
+        )
 
 
 if __name__ == "__main__":

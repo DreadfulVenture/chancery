@@ -91,27 +91,27 @@ class PersonaWireTests(unittest.TestCase):
             self.h.call("persona_update", rule_id=99999, statement="x")
 
 
-class RepoPatchMixin:
-    """Patch detect_repo in BOTH namespaces the tools reach it through —
+class ProjectPatchMixin:
+    """Patch detect_project in BOTH namespaces the tools reach it through —
     tools' direct import (memory_remember) and capture's own reference
-    (resolve_workspace, used by rule_codify/memory_recall) — and clear the
+    (resolve_project, used by rule_codify/memory_recall) — and clear the
     resolution memo around the patch window."""
 
-    def patched_repo(self, name="example"):
-        capture._repo_cache.clear()
+    def patched_project(self, name="example"):
+        capture._project_cache.clear()
         patchers = [
-            mock.patch.object(memory_commands, "detect_repo", return_value=name),
-            mock.patch.object(capture, "detect_repo", return_value=name),
+            mock.patch.object(memory_commands, "detect_project", return_value=name),
+            mock.patch.object(capture, "detect_project", return_value=name),
         ]
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.addCleanup(capture._repo_cache.clear)
+        self.addCleanup(capture._project_cache.clear)
 
 
-class ScopeTests(RepoPatchMixin, unittest.TestCase):
+class ScopeTests(ProjectPatchMixin, unittest.TestCase):
     """Binding-time scope: the directory is the only source, and a name the
-    model supplies is not one. detect_repo is patched to a fixed name and the
+    model supplies is not one. detect_project is patched to a fixed name and the
     memo is cleared per test so tests stay isolated."""
 
     def setUp(self):
@@ -124,13 +124,13 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        capture._repo_cache.clear()
+        capture._project_cache.clear()
 
     def test_codify_stamps_workspace_from_cwd(self):
-        # The plugin injects cwd; the tool resolves repo from it. (The old
+        # The plugin injects cwd; the tool resolves the project from it. (The old
         # premise — omitted scope resolves from the daemon's cwd — is the
         # fabrication bug this suite now forbids.)
-        self.patched_repo()
+        self.patched_project()
         result = self.harness.call(
             "rule_codify",
             situation="about to commit",
@@ -148,7 +148,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
     def test_codify_ignores_a_named_scope(self):
         # `scope` is off the signature, and **_ absorbs one that still
         # arrives rather than raising, so the cwd has to win anyway.
-        self.patched_repo()
+        self.patched_project()
         result = self.harness.call(
             "rule_codify",
             situation="s",
@@ -164,12 +164,12 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
         self.assertEqual(row["scope"], "example")
 
     def test_workspace_memoized_per_cwd(self):
-        # Same cwd resolves once (one detect_repo call); the memo serves
+        # Same cwd resolves once (one detect_project call); the memo serves
         # repeats. A different cwd resolves its own entry.
-        with mock.patch.object(capture, "detect_repo", return_value="example") as detector:
-            first = capture.resolve_workspace("/tmp/opencode/memo-probe")
-            second = capture.resolve_workspace("/tmp/opencode/memo-probe")
-            third = capture.resolve_workspace("/tmp/other/probe")
+        with mock.patch.object(capture, "detect_project", return_value="example") as detector:
+            first = capture.resolve_project("/tmp/opencode/memo-probe")
+            second = capture.resolve_project("/tmp/opencode/memo-probe")
+            third = capture.resolve_project("/tmp/other/probe")
             self.assertEqual(first, "example")
             self.assertEqual(second, "example")
             self.assertEqual(third, "example")
@@ -184,7 +184,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
                 "content": "mcp stack test memory",
                 "kind": "speech",
                 "source": "preference",
-                "repo": "example",
+                "project": "example",
                 "origin": "deliberate",
             }
         )
@@ -194,7 +194,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
                 "content": "mcp stack test memory other",
                 "kind": "speech",
                 "source": "preference",
-                "repo": "other",
+                "project": "other",
                 "origin": "deliberate",
             }
         )
@@ -202,7 +202,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
             self.store,
             "mcp stack test",
             limit=5,
-            workspace="example",
+            project="example",
         )
         ids = [r["id"] for r in results]
         self.assertIn("in1", ids)
@@ -211,7 +211,7 @@ class ScopeTests(RepoPatchMixin, unittest.TestCase):
         self.assertGreater(in_score, out_score)
 
 
-class SessionContextTests(RepoPatchMixin, unittest.TestCase):
+class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
     """Session context (cwd) resolution: injected by the plugin, overridden
     by the agent, or absent — and NEVER fabricated. No cwd -> bare label,
     empty scope, no workspace boost."""
@@ -226,10 +226,10 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        capture._repo_cache.clear()
+        capture._project_cache.clear()
 
     def test_remember_stamps_repo_from_cwd(self):
-        self.patched_repo()
+        self.patched_project()
         result = self.harness.call(
             "memory_remember",
             app="test",
@@ -238,24 +238,24 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
             cwd="/tmp/opencode/some-worktree",
         )
         self.assertEqual(result["source"], "convention")
-        self.assertEqual(result["repo"], "example")
-        # The deliberate home carries repo/app; origin is the tier, and the
+        self.assertEqual(result["project"], "example")
+        # The deliberate home carries project/app; origin is the tier, and the
         # write anchors to the provenance-unrecorded placeholder session
         # (no conversation id arrived with the call).
         row = self.store.conn.execute(
-            """SELECT a.repo, a.app, s.machine, s.tool,
+            """SELECT a.project, a.app, s.machine, s.tool,
                       s.client_conversation_id AS conversation
                FROM agent_memory a JOIN session s ON a.session_id = s.id
                WHERE a.id = ?""",
             (result["id"],),
         ).fetchone()
-        self.assertEqual(row["repo"], "example")
+        self.assertEqual(row["project"], "example")
         self.assertEqual(row["app"], "test")
         self.assertEqual(row["conversation"], UNRECORDED_CONVERSATION)
 
     def test_remember_bare_when_no_context(self):
         # The fabrication regression: no cwd, no repo -> bare label, never
-        # a daemon-cwd-derived wrong repo. The session anchor is the
+        # a daemon-cwd-derived wrong project. The session anchor is the
         # placeholder, never a fabricated conversation.
         result = self.harness.call(
             "memory_remember", app="test", content="no context write", source="insight"
@@ -271,7 +271,7 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
         # hook that injects cwd; the write links the conversation's
         # registry row (created if it did not exist yet) — provenance as
         # structure, the write's session resolvable for the walk.
-        self.patched_repo()
+        self.patched_project()
         result = self.harness.call(
             "memory_remember",
             app="opencode",
@@ -295,7 +295,7 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
     def test_remember_ignores_a_named_repo(self):
         # `repo` is off the signature, and **_ absorbs one that still
         # arrives rather than raising, so the cwd has to win anyway.
-        self.patched_repo()
+        self.patched_project()
         result = self.harness.call(
             "memory_remember",
             app="test",
@@ -305,14 +305,14 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
             cwd="/tmp/opencode/some-worktree",
         )
         self.assertEqual(result["source"], "fact")
-        self.assertEqual(result["repo"], "example")
+        self.assertEqual(result["project"], "example")
 
     def test_remember_resolves_the_directory_it_was_given(self):
-        # The other tests stub detect_repo to a fixed name, which would pass
+        # The other tests stub detect_project to a fixed name, which would pass
         # even if the stamp ignored cwd entirely. Mapping the path to its own
         # basename is what shows the directory reaching the resolver.
         with mock.patch.object(
-            memory_commands, "detect_repo", side_effect=lambda cwd: Path(cwd).name
+            memory_commands, "detect_project", side_effect=lambda cwd: Path(cwd).name
         ):
             result = self.harness.call(
                 "memory_remember",
@@ -321,10 +321,10 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
                 source="fact",
                 cwd="/tmp/checkouts/llm-proxy",
             )
-        self.assertEqual(result["repo"], "llm-proxy")
+        self.assertEqual(result["project"], "llm-proxy")
 
     def test_codify_scope_from_cwd(self):
-        self.patched_repo()
+        self.patched_project()
         result = self.harness.call(
             "rule_codify",
             situation="about to commit",
@@ -348,17 +348,17 @@ class SessionContextTests(RepoPatchMixin, unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["scope"], "")
 
-    def test_recall_echoes_workspace(self):
-        self.patched_repo()
+    def test_recall_echoes_project(self):
+        self.patched_project()
         result = self.harness.call(
             "memory_recall", query="wire contract", cwd="/tmp/opencode/some-worktree"
         )
-        self.assertEqual(result["workspace"], "example")
+        self.assertEqual(result["project"], "example")
         self.assertIn("results", result)
 
-    def test_recall_workspace_none_when_no_context(self):
+    def test_recall_project_none_when_no_context(self):
         result = self.harness.call("memory_recall", query="wire contract")
-        self.assertIsNone(result["workspace"])
+        self.assertIsNone(result["project"])
 
 
 class GroundsTests(unittest.TestCase):

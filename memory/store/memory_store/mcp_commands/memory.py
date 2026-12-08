@@ -19,7 +19,7 @@ import pydantic
 from pydantic import BaseModel, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from memory_store.capture import detect_repo
+from memory_store.capture import detect_project
 from memory_store.mcp_commands.command import Command, ToolContext, ToolError, commands
 from memory_store.store import MAX_MEMORY_CHARS, UNRECORDED_CONVERSATION
 
@@ -71,11 +71,11 @@ def record_payload(store, table: str, row_id: str) -> dict | None:
         "working_memory": (
             "id, content, source, timestamp, session_id, importance, "
             "metadata_json, veracity, author_id, author_type, kind, "
-            "repo, origin, app, captured_by"
+            "project, origin, app, captured_by"
         ),
         "episodic_memory": (
             "id, content, source, timestamp, session_id, importance, "
-            "metadata_json, veracity, repo, origin, app, summary_of"
+            "metadata_json, veracity, project, origin, app, summary_of"
         ),
     }.get(table)
     if table == "agent_memory":
@@ -119,7 +119,7 @@ class RememberInput(BaseModel):
         description=(
             "Session working directory; the client injects it and "
             "the project is resolved from it. Pass it only when a "
-            "result came back with an empty repo."
+            "result came back with an empty project stamp."
         ),
     )
     app: SkipJsonSchema[str] = Field(
@@ -171,8 +171,8 @@ def remember(ctx: ToolContext, args: RememberInput) -> dict:
     links to, so "why was this written?" walks row -> session ->
     history. A call with no conversation (bare scripts) anchors to the
     provenance-unrecorded placeholder instead of fabricating one. The
-    repo column is resolved from `cwd`, never fabricated and never
-    taken as a name. No context -> empty repo.
+    project column is resolved from `cwd`, never fabricated and never
+    taken as a name. No context -> empty project.
     `author_type` and `initiator` arrive daemon-decided (the gate
     strips any model-supplied value): attribution and lineage are the
     daemon's call, never the writer's (PRD 20261114-lineage-gated-writes)."""
@@ -182,7 +182,7 @@ def remember(ctx: ToolContext, args: RememberInput) -> dict:
     label = (args.source or "").strip() or "fact"
     if label not in DELIBERATE_LABELS:
         raise ToolError(f"unknown source label {label!r}; use one of {sorted(DELIBERATE_LABELS)}")
-    repo = detect_repo(args.cwd) if args.cwd else ""
+    project = detect_project(args.cwd) if args.cwd else ""
     conversation_id = (args.conversation_id or "").strip() or None
     session_id = ctx.store.get_or_create_session(
         # The machine is this daemon's, always — even a contextless
@@ -192,7 +192,7 @@ def remember(ctx: ToolContext, args: RememberInput) -> dict:
         machine=ctx.machine_id,
         tool=args.app,
         client_conversation_id=conversation_id or UNRECORDED_CONVERSATION,
-        project=repo if conversation_id else "",
+        project=project if conversation_id else "",
         # The gate decided this value (client-declared when it had to
         # create an unregistered conversation, else the stored one);
         # defaulting here would stamp a fresh row legacy-human and
@@ -221,7 +221,7 @@ def remember(ctx: ToolContext, args: RememberInput) -> dict:
             # a conversation with no human voice in it); the model has
             # no author argument to fill (PRD 20261114).
             "author_type": args.author_type,
-            "repo": repo,
+            "project": project,
             "app": args.app,
         }
     )
@@ -229,7 +229,7 @@ def remember(ctx: ToolContext, args: RememberInput) -> dict:
         "status": "ok",
         "id": row_id,
         "source": label,
-        "repo": repo,
+        "project": project,
         "similar_to": ctx.store.similar_to(row_id, content),
     }
     hints = [RECONCILE_HINT] if result["similar_to"] else []

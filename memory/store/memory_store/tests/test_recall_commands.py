@@ -17,10 +17,10 @@ from memory_store.store import Store
 
 
 def stub_repo(name):
-    """Patch detect_repo to a fixed name so tests don't touch the
+    """Patch detect_project to a fixed name so tests don't touch the
     filesystem. The handlers resolve it from the memory module's
     namespace."""
-    return mock.patch("memory_store.mcp_commands.memory.detect_repo", return_value=name)
+    return mock.patch("memory_store.mcp_commands.memory.detect_project", return_value=name)
 
 
 class GetTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class GetTests(unittest.TestCase):
         self.store.conn.execute(
             """INSERT INTO episodic_memory
                    (id, content, source, timestamp, session_id, importance,
-                    veracity, created_at, repo, origin, app)
+                    veracity, created_at, project, origin, app)
                VALUES ('ep17d6a30000test00', ?, 'summary',
                        '2026-09-19T00:00:00Z', 'default', 0.6, 'tool',
                        '2026-09-19 00:00:00', 'example', 'consolidated',
@@ -62,7 +62,7 @@ class GetTests(unittest.TestCase):
         self.assertEqual(record["content"], "deploy-dev branch rule")
         self.assertEqual(record["source"], "convention")
         self.assertEqual(record["importance"], 0.8)
-        self.assertEqual(record["repo"], "example")
+        self.assertEqual(record["project"], "example")
 
     def test_get_routes_episodic_by_prefix(self):
         self._insert_episodic("folder resembles the arc of a session")
@@ -139,10 +139,10 @@ class RecallContractTests(unittest.TestCase):
         self.assertNotIn("cx1", ids)
         self.assertNotIn("fx1", ids)
 
-    def test_recall_workspace_none_is_honest(self):
+    def test_recall_project_none_is_honest(self):
         self._deliberate("gateway ownership settled")
         result = self.h.call("memory_recall", query="gateway ownership", limit=5)
-        self.assertIsNone(result["workspace"])
+        self.assertIsNone(result["project"])
 
 
 class FindConversationsTests(unittest.TestCase):
@@ -329,7 +329,7 @@ class ListTests(unittest.TestCase):
             "id",
             "source",
             "tier",
-            "repo",
+            "project",
             "origin",
             "app",
             "kind",
@@ -359,8 +359,8 @@ class ListTests(unittest.TestCase):
                 source="insight",
                 cwd="/tmp/elsewhere",
             )
-        result = self.h.call("memory_list", repo="other")
-        self.assertEqual([r["repo"] for r in result["rows"]], ["other"])
+        result = self.h.call("memory_list", project="other")
+        self.assertEqual([r["project"] for r in result["rows"]], ["other"])
         self.assertEqual([r["origin"] for r in result["rows"]], ["deliberate"])
 
     def test_drill_down_end_to_end_reachability(self):

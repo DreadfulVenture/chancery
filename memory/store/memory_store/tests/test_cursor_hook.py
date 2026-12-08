@@ -451,7 +451,7 @@ class DebugSinkTests(_HookCase):
 class ToolProvenanceTests(_HookCase):
     """What preToolUse adds to a memory tool's arguments.
 
-    The daemon never fabricates a repo or a session, so a write arriving
+    The daemon never fabricates a project or a session, so a write arriving
     without them is stored unattributed. The OpenCode plugin adds both to
     the memory calls from its own hook; Cursor's MCP arguments have no such
     channel, so the hook rewrites them on the way past.
@@ -513,7 +513,7 @@ class ToolProvenanceTests(_HookCase):
     def test_a_window_with_no_root_adds_nothing(self):
         # A saved multi-root workspace reports no roots at all, so there is
         # nothing to attribute the write to and a fabricated directory would
-        # tag it with the wrong repo.
+        # tag it with the wrong project.
         self.assertEqual(
             self._tool("MCP:memory_remember", {"content": "a fact"}, roots=()),
             {"permission": "allow"},

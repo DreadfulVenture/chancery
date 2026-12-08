@@ -591,7 +591,7 @@ class UnanchoredReadRedactionTests(unittest.TestCase):
                 "content": "deploy via make targets",
                 "source": "",
                 "kind": "speech",
-                "repo": "example",
+                "project": "example",
                 "origin": "capture",
                 "app": "test",
                 "captured_by": "test-machine",
@@ -729,7 +729,7 @@ class CaptureAndLearningTests(unittest.TestCase):
                 "id": "m-human",
                 "session_id": session_id,
                 "content": "the gateway owns the docs",
-                "repo": "example",
+                "project": "example",
                 "timestamp": "2026-11-14T00:00:00Z",
                 "author_type": None,
             }
@@ -739,7 +739,7 @@ class CaptureAndLearningTests(unittest.TestCase):
                 "id": "m-bot",
                 "session_id": session_id,
                 "content": "the bot observed something",
-                "repo": "example",
+                "project": "example",
                 "timestamp": "2026-11-14T00:00:01Z",
                 "author_type": "agent",
             }

@@ -265,7 +265,7 @@ def explicit_recall(
     vec_weight: float = 0.5,
     fts_weight: float = 0.3,
     importance_weight: float = 0.2,
-    workspace: str | None = None,
+    project: str | None = None,
 ) -> list[dict]:
     """Hybrid explicit recall over the judged tiers (dict-out contract).
 
@@ -278,8 +278,8 @@ def explicit_recall(
     vector cosine fused by the configurable weights, each carrying its
     source-conversation link.
 
-    Scope ranks retrieval (curated-rules PRD): same-workspace rows get a
-    soft additive bump so current-repo + global rise; it never filters.
+    Scope ranks retrieval (curated-rules PRD): same-project rows get a
+    soft additive bump so current-project + global rise; it never filters.
     """
     query_lower = query.lower()
     query_toks = recall_tokens(query)
@@ -304,7 +304,7 @@ def explicit_recall(
             + row["importance"] * importance_weight
             + relevance * relevance * 0.08
         )
-        if workspace and row["repo"] == workspace:
+        if project and row["project"] == project:
             score += 0.15
         candidates[f"wm:{row['id']}"] = {
             "id": row["id"],
@@ -326,7 +326,7 @@ def explicit_recall(
         row = store.conn.execute(
             """SELECT a.id, a.content, a.source, a.timestamp,
                       s.client_conversation_id AS session_id, a.importance,
-                      a.veracity, a.author_id, a.author_type, a.kind, a.repo
+                      a.veracity, a.author_id, a.author_type, a.kind, a.project
                FROM agent_memory a LEFT JOIN session s ON a.session_id = s.id
                WHERE a.id = ?""",
             (hit["id"],),
@@ -337,7 +337,7 @@ def explicit_recall(
     for hit in fts_search_working(store.conn, query, k=120):
         row = store.conn.execute(
             """SELECT id, content, source, timestamp, session_id, importance,
-                      veracity, author_id, author_type, kind, repo
+                      veracity, author_id, author_type, kind, project
                FROM working_memory
                WHERE id = ?
                  AND origin = 'deliberate'
@@ -353,7 +353,7 @@ def explicit_recall(
     for hit in ep_hits:
         row = store.conn.execute(
             """SELECT rowid, id, content, source, timestamp, session_id, importance,
-                      veracity, summary_of, repo
+                      veracity, summary_of, project
                FROM episodic_memory WHERE rowid = ?""",
             (hit["rowid"],),
         ).fetchone()
@@ -403,7 +403,7 @@ def explicit_recall(
         fts_norm = 1.0 - (abs(rank) / max_rank) if max_rank else 0.0
         vec_sim = vec_closeness.get(row_id, 0.0)
         score = fts_norm * fts_weight + vec_sim * vec_weight + row["importance"] * importance_weight
-        if workspace and row["repo"] == workspace:
+        if project and row["project"] == project:
             score += 0.15
         source_session = row["summary_of"] or ""
         candidates[f"ep:{row_id}"] = {

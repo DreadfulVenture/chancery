@@ -46,7 +46,7 @@ section below.
 Recall before substantive work in an unfamiliar area, and again mid-task when you need specifics you do not have.
 `memory_recall` searches the judged tiers — deliberate memories and episodic summaries — and phrase the query as a
 question. Results are head+tail elided at 1200 chars (`truncated: true`); fetch a full row with `memory_get`. Episodic
-results carry `source_conversation`, the session they summarize. Pass `workspace` to scope recall to one repo. An empty
+results carry `source_conversation`, the session they summarize. Pass `project` to scope recall to one project. An empty
 result means nothing matched, not that nothing is known.
 
 Raw captured conversation turns are not recall results. To reach the transcript: `memory_find_conversations` (one
@@ -128,9 +128,9 @@ on the first occurrence. Memory is for facts you can afford to look up.
 ## Session context
 
 Repo and scope provenance resolve from the session's working directory, which the client attaches to the call — you do
-not supply them. Tool results echo the stamp used (`source`, `workspace`, `scope`); if an echo comes back bare (no
-repo), pass `cwd` explicitly on the next call. Never assume a repo or scope when the context is missing — a bare label
-is correct and honest.
+not supply them. Tool results echo the stamp used (`source`, `project`, `scope`); if an echo comes back bare (no
+project), pass `cwd` explicitly on the next call. Never assume a project or scope when the context is missing — a bare
+label is correct and honest.
 
 ## The approval boundary
 

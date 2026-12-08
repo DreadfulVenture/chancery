@@ -51,11 +51,11 @@ def length_penalty(
     return max(floor, 1.0 / (1.0 + decay))
 
 
-def pool_query(store, workspace: str | None = None) -> list[dict]:
+def pool_query(store, project: str | None = None) -> list[dict]:
     """Fetch nudge-pool rows: deliberate writes + episodic summaries.
 
-    Provenance is columns (repo/origin/app) — no string surgery. `workspace`
-    (the resolved repo name) boosts same-repo rows — scope participates in
+    Provenance is columns (project/origin/app) — no string surgery. `project`
+    (the resolved project name) boosts same-project rows — scope participates in
     retrieval, never in deletion (sync ADR). Rows carry `db_rowid` (the
     rowid in their own table) plus `vec_table` (which vec table keys it) so
     callers can join into the vec0 tables; a deliberate row's vec table is
@@ -70,20 +70,20 @@ def pool_query(store, workspace: str | None = None) -> list[dict]:
         for row in store.conn.execute(
             """SELECT rowid AS db_rowid, id, content, source, timestamp, created_at,
                       importance, veracity, author_id, author_type, kind,
-                      repo, app
+                      project, app
                FROM agent_memory"""
         ).fetchall():
             entry = dict(row)
             entry["tier"] = "working"
             entry["vec_table"] = "vec_agent"
             entry.setdefault("origin", "deliberate")
-            if workspace and entry["repo"] == workspace:
-                entry["workspace_match"] = True
+            if project and entry["project"] == project:
+                entry["project_match"] = True
             rows.append(entry)
         for row in store.conn.execute(
             """SELECT rowid AS db_rowid, id, content, source, timestamp, created_at,
                       importance, veracity, author_id, author_type, kind,
-                      repo, origin
+                      project, origin
                FROM working_memory
                WHERE origin = 'deliberate'
                  AND id NOT IN (SELECT id FROM agent_memory)"""
@@ -91,12 +91,12 @@ def pool_query(store, workspace: str | None = None) -> list[dict]:
             entry = dict(row)
             entry["tier"] = "working"
             entry["vec_table"] = "vec_working"
-            if workspace and entry["repo"] == workspace:
-                entry["workspace_match"] = True
+            if project and entry["project"] == project:
+                entry["project_match"] = True
             rows.append(entry)
         for row in store.conn.execute(
             """SELECT rowid AS db_rowid, id, content, source, timestamp, created_at,
-                      veracity, repo, origin
+                      veracity, project, origin
                FROM episodic_memory"""
         ).fetchall():
             entry = dict(row)
@@ -105,8 +105,8 @@ def pool_query(store, workspace: str | None = None) -> list[dict]:
             entry["tier"] = "episodic"
             entry["vec_table"] = "vec_episodes"
             entry["kind"] = None
-            if workspace and entry["repo"] == workspace:
-                entry["workspace_match"] = True
+            if project and entry["project"] == project:
+                entry["project_match"] = True
             rows.append(entry)
     return rows
 
@@ -179,20 +179,20 @@ def _pool_vectors(store, pool: list[dict]) -> dict[tuple[str, int], list[float]]
 def nudge_score(
     store,
     prompt: str,
-    workspace: str | None = None,
+    project: str | None = None,
     limit: int = 3,
     score_threshold: float = 0.5,
     *,
-    scope_to_workspace: bool = False,
+    scope_to_project: bool = False,
     exclude_ids: set | None = None,
     include_episodic: bool = True,
 ) -> list[dict]:
     """Score the nudge pool against the prompt. Returns top results with
     framing data attached.
 
-    - `scope_to_workspace`: rank only the workspace's rows instead of
+    - `scope_to_project`: rank only the project's rows instead of
       boosting them — the session-start block's facts come from the
-      project's pool, and a busier sibling repo must not crowd it out.
+      project's pool, and a busier sibling project must not crowd it out.
     - `exclude_ids`: rows skipped before the limit, so a caller filtering
       post-hoc (folded rows, already-shown rows) cannot starve the result
       below `limit` while eligible matches exist.
@@ -202,9 +202,9 @@ def nudge_score(
 
     with spans.span("nudge.score", pool_size=0) as node:
         with spans.span("nudge.pool") as pool_node:
-            pool = pool_query(store, workspace=workspace)
-            if scope_to_workspace and workspace:
-                pool = [row for row in pool if row["repo"] == workspace]
+            pool = pool_query(store, project=project)
+            if scope_to_project and project:
+                pool = [row for row in pool if row["project"] == project]
             vectors_by_rowid = _pool_vectors(store, pool)
             pool_node.set(rows=len(pool))
         node.set(pool_size=len(pool))
@@ -232,7 +232,7 @@ def nudge_score(
                 continue
 
             score = sim
-            if row.get("workspace_match"):
+            if row.get("project_match"):
                 score += 0.15
             if row.get("source") == "rule":
                 score += 0.10

@@ -17,10 +17,10 @@ from memory_store.store import EMBEDDING_DIM, Store
 
 
 def stub_repo(name):
-    """Patch detect_repo to a fixed name so tests don't touch the
+    """Patch detect_project to a fixed name so tests don't touch the
     filesystem. The handlers resolve it from the memory module's
     namespace."""
-    return mock.patch("memory_store.mcp_commands.memory.detect_repo", return_value=name)
+    return mock.patch("memory_store.mcp_commands.memory.detect_project", return_value=name)
 
 
 class DedupCycleTests(unittest.TestCase):

@@ -9,7 +9,7 @@ sync client as separate services) with one process:
     connection has to survive this process restarting under it.
   - POST /session-open: the session-start KB delivery — the project's
     standing doc plus the opening request's top-k deliberate facts, no
-    LLM call, nothing when the repo has no KB.
+    LLM call, nothing when the project has no KB.
   - A capture-drain timer: the plugin writes raw turns to a queue file;
     the daemon classifies them (speech|exhibit|fork_summary), upserts,
     and enqueues capture records.
@@ -51,7 +51,7 @@ from starlette.routing import Route
 from memory_store.capture import (
     classify_capture,
     is_title_gen_template,
-    resolve_workspace,
+    resolve_project,
 )
 from memory_store.consolidation.client_consolidation import ClientConsolidator
 from memory_store.consolidation.consolidation import pending_backlog, stamped
@@ -678,7 +678,7 @@ def drain_captures(
                 app = (turn.get("app") or "").strip()
                 if app and conversation_id:
                     parent = (turn.get("parent_conversation_id") or "").strip() or None
-                    project = resolve_workspace(turn.get("cwd"))
+                    project = resolve_project(turn.get("cwd"))
                     initiator = (turn.get("initiator") or "").strip().lower()
                     store.get_or_create_session(
                         machine=machine_id,
@@ -708,7 +708,7 @@ def drain_captures(
                 continue
             if is_title_gen_template(content):
                 continue
-            repo = resolve_workspace(turn.get("cwd"))
+            project = resolve_project(turn.get("cwd"))
             conversation_id = turn.get("conversation_id") or "unknown"
             # Naming the client is the queueing client's job. Storing one
             # under a guess is worse than losing it: the row looks authored
@@ -733,7 +733,7 @@ def drain_captures(
                 machine=machine_id,
                 tool=app,
                 client_conversation_id=conversation_id,
-                project=repo,
+                project=project,
                 initiator=initiator,
             )
             if not was_registered:
@@ -744,7 +744,7 @@ def drain_captures(
                             "machine": machine_id,
                             "tool": app,
                             "conversation_id": conversation_id,
-                            "project": repo,
+                            "project": project,
                             "initiator": initiator,
                         },
                     )
@@ -761,7 +761,7 @@ def drain_captures(
                 "content": content,
                 # source is the label slot; captures carry no label
                 # (kind says speech/exhibit/fork). Provenance is
-                # columns: origin/repo/app.
+                # columns: origin/project/app.
                 "source": "",
                 "timestamp": time.strftime(
                     "%Y-%m-%dT%H:%M:%SZ",
@@ -769,7 +769,7 @@ def drain_captures(
                 ),
                 "session_id": conversation_id,
                 "kind": kind,
-                "repo": repo,
+                "project": project,
                 "origin": "capture",
                 "app": app,
                 "captured_by": machine_id,
@@ -1075,7 +1075,7 @@ class DaemonState:
                 }
             if kind == "tool":
                 return {"status": "ok", "deliveries": [], "held": False, "facts_gate": "clear"}
-            project = body.get("workspace") or resolve_workspace(body.get("cwd"))
+            project = body.get("project") or resolve_project(body.get("cwd"))
             deliveries: list[dict] = []
             held_any = False
             # The seen-check and fire-record are one decision: under the
@@ -1245,8 +1245,8 @@ class DaemonState:
         and no daemon-side once-per-session state — the plugin owns the
         gate, so a daemon restart cannot re-inject mid-session.
 
-        Silence is the honest answer for a repo with no KB, an unknown
-        repo, or an empty request: `{doc: None}`, which the plugin renders
+        Silence is the honest answer for a project with no KB, an unknown
+        project, or an empty request: `{doc: None}`, which the plugin renders
         as nothing."""
         prompt = (body.get("prompt") or "").strip()
         # Lineage registration rides the first prompt (PRD
@@ -1255,7 +1255,7 @@ class DaemonState:
         # any tool call the opening turn makes — closes the window where a
         # fresh session's writes would gate on a registry row that has not
         # drained yet. Registration happens before the KB early-returns: a
-        # repo with no standing doc still gets its session on the books.
+        # project with no standing doc still gets its session on the books.
         conversation_id = str(body.get("conversation_id") or "").strip()
         app = (body.get("app") or "").strip()
         initiator = (body.get("initiator") or "").strip().lower()
@@ -1264,16 +1264,16 @@ class DaemonState:
                 self.machine_id,
                 app,
                 conversation_id,
-                project=resolve_workspace(body.get("cwd")),
+                project=resolve_project(body.get("cwd")),
                 initiator=initiator,
             )
-        # Workspace is the server's job (one detect_project
+        # Project stamp is the server's job (one detect_project
         # implementation); a client-supplied value is only an override.
-        repo = body.get("workspace") or resolve_workspace(body.get("cwd"))
-        if not prompt or not repo:
+        project = body.get("project") or resolve_project(body.get("cwd"))
+        if not prompt or not project:
             return {"status": "ok", "doc": None}
         with spans.span("session.open", prompt_chars=len(prompt)) as node:
-            current = self.store.kb_current(repo)
+            current = self.store.kb_current(project)
             if not current:
                 node.set(doc=False)
                 return {"status": "ok", "doc": None}
@@ -1281,11 +1281,9 @@ class DaemonState:
             # kb_current hands back the audit journal already parsed.
             folded = set(row["inputs"] or [])
             node.set(doc=True, folded=len(folded))
-            ranked = self._session_open_topk(repo, prompt, folded)[:KB_TOPK]
+            ranked = self._session_open_topk(project, prompt, folded)[:KB_TOPK]
             out = {
                 "status": "ok",
-                # The ADR's name for this concept; the repo-named internals
-                # underneath are PRJ-192's to rename.
                 "project": row["project"],
                 "doc": row["doc"],
                 "doc_created_at": row["created_at"],
@@ -1311,11 +1309,11 @@ class DaemonState:
                 out["topk"] = ranked
             return out
 
-    def _session_open_topk(self, repo: str, prompt: str, excluded: set) -> list[dict]:
+    def _session_open_topk(self, project: str, prompt: str, excluded: set) -> list[dict]:
         """Deliberate facts matching the opening request, ranked from the
         project's own pool. The nudge scorer is the ranking, scoped here to
-        the repo (a busier sibling repo must not crowd the project out of
-        its own block), with the caller's exclusions and the episodic tier
+        the project (a busier sibling project must not crowd it out of its
+        own block), with the caller's exclusions and the episodic tier
         suppressed inside the scorer — the render cap applies to eligible
         rows only, never to slots the caller would drop. The no-model
         fallback ranks the same pool."""
@@ -1323,14 +1321,14 @@ class DaemonState:
             scored = nudge_score(
                 self.store,
                 prompt,
-                workspace=repo,
+                project=project,
                 limit=KB_TOPK,
-                scope_to_workspace=True,
+                scope_to_project=True,
                 exclude_ids=excluded,
                 include_episodic=False,
             )
         except RuntimeError:
-            return self._session_open_lexical(repo, prompt, excluded)
+            return self._session_open_lexical(project, prompt, excluded)
         return [
             {
                 key: row[key]
@@ -1347,10 +1345,10 @@ class DaemonState:
             for row in scored
         ]
 
-    def _session_open_lexical(self, repo: str, prompt: str, excluded: set[str]) -> list[dict]:
+    def _session_open_lexical(self, project: str, prompt: str, excluded: set[str]) -> list[dict]:
         """The no-model ranking: FTS candidates over the same pool the
         scorer ranks — the deliberate home plus translated rows still in
-        their working-memory home — filtered to the repo and the caller's
+        their working-memory home — filtered to the project and the caller's
         exclusions, ordered by lexical relevance with the FTS rank as the
         tie-break. Threshold-free: with no model there is no similarity
         to threshold on, and relevance above zero is the honest bar."""
@@ -1370,18 +1368,18 @@ class DaemonState:
                     f"""SELECT a.id, a.content, a.timestamp, a.created_at,
                                a.veracity, a.author_type
                           FROM agent_memory a
-                         WHERE a.repo = ? AND a.id IN ({placeholders})""",
-                    (repo, *ids),
+                         WHERE a.project = ? AND a.id IN ({placeholders})""",
+                    (project, *ids),
                 ).fetchall()
             else:
                 rows = self.store.conn.execute(
                     f"""SELECT a.id, a.content, a.timestamp, a.created_at,
                                a.veracity, a.author_type
                           FROM working_memory a
-                         WHERE a.repo = ? AND a.id IN ({placeholders})
+                         WHERE a.project = ? AND a.id IN ({placeholders})
                            AND a.origin = 'deliberate'
                            AND a.id NOT IN (SELECT id FROM agent_memory)""",
-                    (repo, *ids),
+                    (project, *ids),
                 ).fetchall()
             for row in rows:
                 rows_by_id[row["id"]] = {**dict(row), "rank": ranks[row["id"]]}

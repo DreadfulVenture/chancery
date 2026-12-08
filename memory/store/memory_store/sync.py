@@ -27,24 +27,48 @@ from memory_store.store import (
 )
 
 
+def _carries_project(payload: dict) -> bool:
+    """The renamed slot answers present even when empty — a global row's
+    stamp is `""` and stays — so the pre-cutover alias fills it only when
+    the slot is genuinely absent. The agent branch reads the same
+    predicate: two recovery paths, one definition, and a payload carrying
+    both spellings lands identically whichever branch applies it."""
+    return payload.get("project") is not None
+
+
 def _normalize_provenance(payload: dict[str, Any], default_app: str, default_origin: str) -> None:
-    """Map a wire payload's provenance into columns. Old-shape payloads
-    carry only the compound source string (cursor:<repo>:<session> or
-    <label>:<repo>) — parse it here, the one place the legacy grammar is
-    understood, and write the parsed label back into the source slot
-    (leaving the compound string would overwrite a deliberate row's clean
-    label on apply). New-shape payloads carry repo/app explicitly and pass
-    through unchanged. `default_origin` is capture|consolidated|deliberate:
-    the kind of record decides the memory's shape, the payload only
-    refines it — a memory record is a deliberate write even when it
-    arrives in the old shape."""
+    """Map a wire payload's provenance into columns. Shapes seen in the
+    log, oldest first:
+
+    - the compound source string (cursor:<project>:<session> or
+      <label>:<project>) — parse it here, the one place the legacy
+      grammar is understood, and write the parsed label back into the
+      source slot (leaving the compound string would overwrite a
+      deliberate row's clean label on apply);
+    - the pre-cutover shape's explicit `repo` field — the renamed
+      column's own name; machines pull by cursor and re-apply the whole
+      log by design, so a durable record from before the cutover still
+      carries the project there, and its app/origin arrive explicitly
+      and are preserved, the way the renamed slot preserves theirs.
+
+    New-shape payloads carry project/app explicitly and pass through
+    unchanged. `default_origin` is capture|consolidated|deliberate: the
+    kind of record decides the memory's shape, the payload only refines
+    it — a memory record is a deliberate write even when it arrives in
+    the old shape."""
+    if _carries_project(payload):
+        payload.setdefault("app", default_app)
+        payload.setdefault("origin", default_origin)
+        payload.setdefault("session_id", payload.get("session_id") or "default")
+        return
     if payload.get("repo") is not None:
+        payload["project"] = payload["repo"]
         payload.setdefault("app", default_app)
         payload.setdefault("origin", default_origin)
         payload.setdefault("session_id", payload.get("session_id") or "default")
         return
     parsed = parse_legacy_source(payload.get("source"))
-    payload["repo"] = parsed["repo"]
+    payload["project"] = parsed["project"]
     payload["origin"] = default_origin
     payload["app"] = default_app
     payload["source"] = parsed["label"]
@@ -521,6 +545,16 @@ class SyncClient:
                 client_conversation_id=session.get("conversation_id") or "",
                 project=session.get("project") or "",
             )
+            # The pre-cutover wire carried the project in `repo` (the
+            # renamed column's own name) beside a session triple already
+            # keyed `project`; a durable record replayed from the log
+            # still does. Alias it before the upsert reads the renamed
+            # key, or force=True stamps the migrated value blank. The
+            # same predicate the normalization reads decides present:
+            # the two recovery paths cannot diverge on a payload that
+            # carries both spellings.
+            if not _carries_project(payload) and payload.get("repo") is not None:
+                payload["project"] = payload["repo"]
             # force: a metadata-only edit (importance, label, veracity)
             # carries a full payload whose content matches the local row; the
             # same-content guard would swallow it. Re-labeling converges like

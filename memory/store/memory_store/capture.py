@@ -1,4 +1,4 @@
-"""Capture classification and repo resolution (input-classification ADR).
+"""Capture classification and project resolution (input-classification ADR).
 
 kind: speech | exhibit | fork_summary — resolved mechanically at capture,
 where the bytes arrive. The fork marker is a stable literal; fences parse
@@ -8,7 +8,7 @@ never classifies (pasted logs are legitimate large turns); speech is the
 default for unclassifiable residue because artifact-as-speech corrupts one
 recoverable summary while speech-as-exhibit loses the human's words outright.
 
-Repo resolution uses thatch's detectRepo chain, worktree-safe: git remote
+Project resolution uses thatch's detectRepo chain, worktree-safe: git remote
 origin -> git-common-dir basename -> directory basename.
 """
 
@@ -92,23 +92,23 @@ def _blocked_fraction(content: str) -> float:
     return exhibit_chars / total
 
 
-_repo_cache: dict = {}
+_project_cache: dict = {}
 
 
-def resolve_workspace(cwd: str | None = None) -> str:
-    """detect_repo memoized per cwd, or "" when there is no cwd to resolve.
-    A session's cwd is stable, so its workspace resolves once; git remotes
-    don't change mid-session."""
+def resolve_project(cwd: str | None = None) -> str:
+    """detect_project memoized per cwd, or "" when there is no cwd to
+    resolve. A session's cwd is stable, so its project resolves once; git
+    remotes don't change mid-session."""
     if not cwd:
         return ""
     directory = os.path.abspath(cwd)
-    if directory not in _repo_cache:
-        _repo_cache[directory] = detect_repo(directory)
-    return _repo_cache[directory]
+    if directory not in _project_cache:
+        _project_cache[directory] = detect_project(directory)
+    return _project_cache[directory]
 
 
-def detect_repo(cwd: str | None = None) -> str:
-    """Resolve the stable repo name for `cwd`: git remote -> git-common-dir
+def detect_project(cwd: str | None = None) -> str:
+    """Resolve the stable project key for `cwd`: git remote -> git-common-dir
     basename -> directory basename, or "" when given no directory.
     Worktree-safe: the common dir resolves through the worktree's .git file
     to the main checkout.
@@ -116,7 +116,11 @@ def detect_repo(cwd: str | None = None) -> str:
     This process's own directory is never the answer. One daemon serves
     every session from cwd `/`, so resolving that for a turn whose client
     sent nothing stamped it with the basename of `/` — empty, which the
-    final fallback used to render as the literal name `unknown`."""
+    final fallback used to render as the literal name `unknown`.
+
+    The value is a project key, not a path: when no git identity exists the
+    terminal fallback yields the directory's basename or empty, never the
+    directory itself (DV-192)."""
     if not cwd:
         return ""
     directory = cwd
@@ -156,15 +160,15 @@ def detect_repo(cwd: str | None = None) -> str:
     return os.path.basename(os.path.abspath(directory))
 
 
-def capture_source(repo: str, conversation_id: str) -> str:
-    """Capture source grammar: cursor:<repo>:<conv8> — repo is the resolved
-    stable name, never the worktree basename (provenance fix)."""
-    return f"cursor:{repo}:{conversation_id[:8]}"
+def capture_source(project: str, conversation_id: str) -> str:
+    """Capture source grammar: cursor:<project>:<conv8> — the middle slot is
+    the resolved stable name, never the worktree basename (provenance fix)."""
+    return f"cursor:{project}:{conversation_id[:8]}"
 
 
-def deliberate_source(label: str, repo: str | None = None) -> str:
+def deliberate_source(label: str, project: str | None = None) -> str:
     """Compound deliberate source (convention:example): head is the
-    classification label, tail carries the workspace."""
-    if repo:
-        return f"{label}:{repo}"
+    classification label, tail carries the project."""
+    if project:
+        return f"{label}:{project}"
     return label

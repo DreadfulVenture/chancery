@@ -14,7 +14,7 @@ import pydantic
 from pydantic import BaseModel, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from memory_store.capture import resolve_workspace
+from memory_store.capture import resolve_project
 from memory_store.curated import FIRE_THRESHOLD, RECONCILE_THRESHOLD, rule_neighbors, rule_search
 from memory_store.mcp_commands.command import Command, ToolContext, ToolError, commands
 from memory_store.store import SITUATIONAL_GRADERS, SITUATIONAL_STANCES, normalize_signal
@@ -35,7 +35,7 @@ class RecallInput(BaseModel):
             "result came back without one."
         ),
     )
-    workspace: SkipJsonSchema[str | None] = Field(
+    project: SkipJsonSchema[str | None] = Field(
         default=None,
         description="Optional override; resolved from cwd by default.",
     )
@@ -156,12 +156,12 @@ def recall(ctx: ToolContext, args: RecallInput) -> dict:
     rules carry no usage_counters row."""
     if not (args.situation or "").strip():
         raise ToolError("situation is required")
-    resolved_workspace = args.workspace or (resolve_workspace(args.cwd) if args.cwd else None)
-    results = rule_search(ctx.store, args.situation, limit=args.limit, workspace=resolved_workspace)
+    resolved_project = args.project or (resolve_project(args.cwd) if args.cwd else None)
+    results = rule_search(ctx.store, args.situation, limit=args.limit, project=resolved_project)
     return {
         "status": "ok",
         "count": len(results),
-        "workspace": resolved_workspace,
+        "project": resolved_project,
         "rules": results,
     }
 
@@ -227,7 +227,7 @@ def codify(ctx: ToolContext, args: CodifyInput) -> dict:
                 "rationale": rationale if rationale is not None else row["rationale"],
                 "grader": args.grader,
                 "stance": args.stance,
-                "scope": resolve_workspace(args.cwd) if args.cwd else (row["scope"] or ""),
+                "scope": resolve_project(args.cwd) if args.cwd else (row["scope"] or ""),
                 "status": "active",
                 "provenance": args.provenance if args.provenance is not None else row["provenance"],
                 "origin_machine": row["origin_machine"],
@@ -238,10 +238,10 @@ def codify(ctx: ToolContext, args: CodifyInput) -> dict:
             "updated": row["id"],
             "grader": args.grader,
             "stance": args.stance,
-            "scope": resolve_workspace(args.cwd) if args.cwd else (row["scope"] or ""),
+            "scope": resolve_project(args.cwd) if args.cwd else (row["scope"] or ""),
         }
     else:
-        resolved_scope = resolve_workspace(args.cwd) if args.cwd else ""
+        resolved_scope = resolve_project(args.cwd) if args.cwd else ""
         # The duplicate check degrades explicitly: without embeddings the
         # write proceeds and the response names the missed check.
         try:
