@@ -227,9 +227,11 @@ async function verifyCheckedOutSha(
   }
 }
 
-// The intake guard: the requester's login and the repo allowlists, and
-// the PR must not be a fork. A guard refusal is a GuardSkip — the run
-// settles skipped, and the journal keeps the why.
+// The intake guard: the requester's allowlist and the fork check. A
+// guard refusal is a GuardSkip — the run settles skipped, and the
+// journal keeps the why. No repository gate: the bot's config names no
+// repositories, and the adapter's webhook registrations govern what a
+// delivery can arrive for.
 export async function intakeGuard(
   ctx: Ctx,
   event: ReviewRequestedEvent,
@@ -248,12 +250,6 @@ export async function intakeGuard(
   const fetched = await forge.getPullRequest(event.repo, event.pr);
   if (fetched.isFork) {
     throw new GuardSkip(`PR ${event.repo}#${event.pr} is from a fork`);
-  }
-  if (
-    config.allowedRepos.length > 0 &&
-    !config.allowedRepos.includes(event.repo)
-  ) {
-    throw new GuardSkip(`repository ${event.repo} is not in the allowed repos`);
   }
   state.headSha = fetched.headSha;
   return fetched;

@@ -78,7 +78,6 @@ const page = (runs: RunDraftsView[]): PageData => ({
   config: {
     listenPort: 0,
     allowedLogins: 1,
-    allowedRepos: 0,
     retryPolicy: "never",
     reviewTimeoutSeconds: 1800,
     turnPollSeconds: 3,

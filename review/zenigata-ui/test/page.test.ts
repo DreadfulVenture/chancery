@@ -40,7 +40,6 @@ const page = (over: Partial<PageData> = {}): PageData => ({
   config: {
     listenPort: 0,
     allowedLogins: 1,
-    allowedRepos: 0,
     retryPolicy: "never",
     reviewTimeoutSeconds: 1800,
     turnPollSeconds: 3,
@@ -526,13 +525,14 @@ describe("the page's panels", () => {
     );
   });
 
-  it("the config echo lists the configured values, with the 0-port and no-allowlist wordings", () => {
+  it("the config echo lists the configured values, with the 0-port wording", () => {
     const container = mount(pageTemplate(page()));
     const text = container.textContent ?? "";
     expect(text).toContain("0 (the OS picks the port)");
-    expect(text).toContain("no allowlist (every repository)");
+    expect(text).toContain("allowed logins");
     expect(text).toContain("zenigata-reviewer");
     expect(text).toContain("https://forge.invalid");
+    expect(text).not.toContain("allowed repositories");
   });
 });
 

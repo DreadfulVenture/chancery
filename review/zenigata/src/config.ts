@@ -10,7 +10,6 @@ export interface Config {
   listenPort: number;
   stateDir: string;
   allowedLogins: string[];
-  allowedRepos: string[];
   /**
    * The deployment's humans list. It renders one operator-speech sentence
    * into the review session's and the answer session's start prompts:
@@ -256,7 +255,6 @@ const KNOWN_VARIABLES: readonly string[] = [
   "ZENIGATA_LISTEN_PORT",
   "ZENIGATA_STATE_DIR",
   "ZENIGATA_ALLOWED_LOGINS",
-  "ZENIGATA_ALLOWED_REPOS",
   "ZENIGATA_HUMANS",
   "ZENIGATA_PERSONA_FILE",
   "ZENIGATA_ADAPTER_URL",
@@ -284,6 +282,8 @@ const RETIRED_VARIABLES: Readonly<Record<string, string>> = {
     "retired (PRJ-518); remove the variable from the configuration",
   ZENIGATA_ACCESS:
     "retired (PRJ-518); remove the variable from the configuration",
+  ZENIGATA_ALLOWED_REPOS:
+    "retired (DV-713 review): the bot names no repositories in its config; the adapter's webhook registrations govern what reaches it, and the sweeps walk the audited repo set the journal carries",
   ZENIGATA_MEMORY_URL:
     "retired (DV-626): memory moved into the review session through the memory plugin; the deployment composes the plugin's wiring (MEMORY_DAEMON_URL, MEMORY_INITIATOR, MEMORY_APP, MEMORY_QUEUE_DIR) instead",
 };
@@ -328,7 +328,6 @@ function configFrom(
     listenPort: int(env, "ZENIGATA_LISTEN_PORT", portSchema, 8471),
     stateDir,
     allowedLogins: csv(env, "ZENIGATA_ALLOWED_LOGINS"),
-    allowedRepos: csvOf(env, "ZENIGATA_ALLOWED_REPOS", []),
     humans: accountNames(env, "ZENIGATA_HUMANS"),
     personaFile: optional(env, "ZENIGATA_PERSONA_FILE"),
     adapterUrl: url(env, "ZENIGATA_ADAPTER_URL"),

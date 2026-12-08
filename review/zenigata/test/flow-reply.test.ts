@@ -439,39 +439,6 @@ describe("reply flow", () => {
     expect(h.forge.postedReplies[0]?.body).not.toContain(SEEDED_POSTED_BODY);
   });
 
-  it("skips a reply to a repository outside allowedRepos", async () => {
-    const h = await harness({
-      script: happyScript(),
-      allowedRepos: "acme/widget",
-    });
-
-    const replyEvent = makeReply({
-      repo: "other/repo",
-      pr: 1,
-      inReplyTo: "r1",
-    });
-    const response = await h.source.postToIntake(
-      intakeUrl(h),
-      EVENT_TOKEN,
-      replyEvent,
-    );
-    expect(response.status).toBe(202);
-    await h.handle.awaitSettled(replyEvent.eventId);
-
-    // Skipped entirely: no session, no post, one journal record.
-    expect(h.sessions.createdSessions).toHaveLength(0);
-    expect(h.forge.postedReplies).toHaveLength(0);
-    const records = await runRecords(h);
-    expect(records).toHaveLength(1);
-    expect(records[0]).toMatchObject({
-      type: "reply",
-      repo: "other/repo",
-      outcome: "skipped",
-    });
-    const metrics = await fetchMetrics(h);
-    expect(metrics).toContain(`zenigata_replies_total{repo="other/repo"} 1`);
-  });
-
   it("skips a replayed reply event while the first is in flight", async () => {
     let releaseGate: (() => void) | undefined;
     const gate = new Promise<void>((resolve) => {

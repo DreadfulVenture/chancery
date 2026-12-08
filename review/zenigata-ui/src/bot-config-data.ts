@@ -6,7 +6,6 @@
 export interface StatusConfig {
   listenPort: number;
   allowedLogins: number;
-  allowedRepos: number;
   retryPolicy: string;
   reviewTimeoutSeconds: number;
   turnPollSeconds: number;

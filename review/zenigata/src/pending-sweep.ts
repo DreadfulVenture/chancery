@@ -407,8 +407,8 @@ const sweepRepo = async (
 // The pass's repo walk, one carried fire budget: a backlog drains at
 // this size per sweep, across every repo in the walk — the same bound
 // the review limiter is pass-wide by. Each repo reports its own spend;
-// the remainder carries unchanged. The deployment listing no repos is
-// the idle pass: the summary answers row-free and the walk narrates so.
+// the remainder carries unchanged. An empty scope is the idle pass: the
+// summary answers row-free and the walk narrates so.
 const sweepAll = async (
   summary: PendingSweepSummary,
   repos: string[],
@@ -420,7 +420,7 @@ const sweepAll = async (
 ): Promise<void> => {
   if (repos.length === 0) {
     logger.info(
-      "pending sweep: the deployment lists no allowed repos, so the sweep walks nothing",
+      "pending sweep: no repo scope rides the sweeps, so the walk rests",
     );
     return;
   }
@@ -468,15 +468,10 @@ export function createPendingSweeper(deps: {
       const heard = heardOf(
         lines ?? (await walkJournal(journalPath(config.stateDir), logger)),
       );
-      await sweepAll(
-        summary,
-        config.allowedRepos,
-        forge,
-        heard,
-        stampBlocks,
-        fire,
-        logger,
-      );
+      // The sweeps carry no repo scope: the retired allowlist fed them
+      // none and no enumeration stands beside it — the adapter's webhook
+      // registrations govern what a delivery can arrive for.
+      await sweepAll(summary, [], forge, heard, stampBlocks, fire, logger);
       latest = summary;
       return summary;
     },

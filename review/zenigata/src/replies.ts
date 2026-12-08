@@ -144,8 +144,7 @@ is tolerated, nothing else.`;
 
 /**
  * Settle a reply that never ran: journal a `skipped` record and count it.
- * Used for a reply to a repository outside allowedRepos and for a reply
- * that arrived past the reply semaphore's waiter cap.
+ * Used for a reply that arrived past the reply semaphore's waiter cap.
  */
 export async function skipReply(
   ctx: Ctx,
@@ -755,32 +754,10 @@ async function replyPostLeg(
   }
 }
 
-// The repo allowlist guard: a reply for a repository the deployment does
-// not serve settles as a skipped record (the why named for the caller).
-async function replyRepoRefusal(
-  ctx: Ctx,
-  event: ReplyEvent,
-): Promise<ReplySummary | undefined> {
-  if (
-    ctx.config.allowedRepos.length > 0 &&
-    !ctx.config.allowedRepos.includes(event.repo)
-  ) {
-    return skipReply(
-      ctx,
-      event,
-      `repository ${event.repo} is not in the allowed repos`,
-    );
-  }
-  return undefined;
-}
-
 export async function runReply(
   ctx: Ctx,
   event: ReplyEvent,
 ): Promise<ReplySummary> {
-  const refusal = await replyRepoRefusal(ctx, event);
-  if (refusal !== undefined) return refusal;
-
   const state = replyState();
   const { posted, authorAllowed } = replyTarget(ctx, event);
   const hasRecord = posted !== undefined;

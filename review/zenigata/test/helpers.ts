@@ -240,7 +240,6 @@ export interface Harness {
 export interface HarnessOptions {
   script: SessionScript;
   allowedLogins?: string;
-  allowedRepos?: string;
   personaFile?: string;
   forgeOverrides?: Partial<SeededPr>;
   /** Extra seeded PRs (same fixture diff/refs) for cross-PR scenarios. */
@@ -330,7 +329,6 @@ export async function startHarness(options: HarnessOptions): Promise<Harness> {
   const env: Record<string, string | undefined> = {
     ZENIGATA_STATE_DIR: stateDir,
     ZENIGATA_ALLOWED_LOGINS: options.allowedLogins ?? "example-user, coworker",
-    ZENIGATA_ALLOWED_REPOS: options.allowedRepos ?? "",
     ZENIGATA_PERSONA_FILE: options.personaFile,
     ZENIGATA_ADAPTER_URL: "http://adapter.invalid",
     ZENIGATA_FORGE_URL: "https://forge.invalid",

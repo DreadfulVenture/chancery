@@ -59,7 +59,6 @@ describe("status surface", () => {
     expect(body.config).toEqual({
       listenPort: 0,
       allowedLogins: 2,
-      allowedRepos: 0,
       retryPolicy: "never",
       reviewTimeoutSeconds: 1800,
       turnPollSeconds: 3,

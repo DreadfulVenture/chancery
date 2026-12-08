@@ -60,7 +60,6 @@ export interface StatusConfig {
   /** The configured listen port (0 = the OS picks one). */
   listenPort: number;
   allowedLogins: number;
-  allowedRepos: number;
   retryPolicy: string;
   reviewTimeoutSeconds: number;
   turnPollSeconds: number;
@@ -381,7 +380,6 @@ async function statusSnapshot(
     config: {
       listenPort: config.listenPort,
       allowedLogins: config.allowedLogins.length,
-      allowedRepos: config.allowedRepos.length,
       retryPolicy: config.retryPolicy,
       reviewTimeoutSeconds: config.reviewTimeoutSeconds,
       turnPollSeconds: config.turnPollSeconds,

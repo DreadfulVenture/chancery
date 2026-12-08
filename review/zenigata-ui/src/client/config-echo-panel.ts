@@ -18,12 +18,6 @@ const configList = (config: StatusConfig, forgeUrl: string): TemplateResult => {
         : String(config.listenPort),
     ],
     ["allowed logins", String(config.allowedLogins)],
-    [
-      "allowed repositories",
-      config.allowedRepos === 0
-        ? "no allowlist (every repository)"
-        : String(config.allowedRepos),
-    ],
     ["retry policy", config.retryPolicy],
     ["review timeout", duration(config.reviewTimeoutSeconds)],
     ["turn poll", `${config.turnPollSeconds}s`],

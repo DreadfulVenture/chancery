@@ -310,7 +310,6 @@ describe("sweep steps (unit): idempotency and failure classification", () => {
     listenPort: 0,
     stateDir: "/tmp/zenigata-sweep-unit",
     allowedLogins: [],
-    allowedRepos: [],
     humans: [],
     adapterUrl: "http://adapter.invalid",
     forgeUrl: "https://forge.invalid",

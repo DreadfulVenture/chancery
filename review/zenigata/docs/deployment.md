@@ -93,7 +93,7 @@ status surface redacts at every projection (below); the endpoint is open like `/
 | `droppedStarts`  | Accepted-start records a bot restart dropped: the boot walk's journaled starts with no terminal review behind them, minus anything this boot accepted; a redelivery re-runs the event free.                                                                                                                                         |
 | `runs`           | The 10 most recent review runs, newest first, one SQL read over the status db: when the run started, `repo#pr`, outcome, verdict, per-stage durations, and the redacted failure on a failed run.                                                                                                                                    |
 | `pendingReviews` | The pending sweep's latest pass (DV-620), or `null` before the first: the review requests the forge still owes the bot a verdict on, one row per pull request naming the bot's own login, with the request's row id and the pass's disposition (`fired`, `blocked`, `pending`, `unreadable`); `syncedAt` says how stale the set is. |
-| `config`         | The redacted echo: configured listen port, allowlist sizes, retry policy, timeout values, and the agent name.                                                                                                                                                                                                                       |
+| `config`         | The redacted echo: configured listen port, the allowlist size, retry policy, timeout values, and the agent name.                                                                                                                                                                                                                    |
 
 A session the surface shows as `queued` for a long time sits behind a full review limiter; one that stays in a stage for
 a long time is the run an operator can correlate against journalctl for that moment. The narration tail on the human
@@ -129,7 +129,6 @@ malformed.
 | `ZENIGATA_LISTEN_PORT`              | no       | Intake port; default `8471`. `0` lets the OS pick.                                                                                                                                                                                                                                                                                                                                                      |
 | `ZENIGATA_STATE_DIR`                | yes      | Directory holding `reviews.jsonl`, the status db (`status.db`), and the per-PR review worktrees (kept past each run and swept by the retention window).                                                                                                                                                                                                                                                 |
 | `ZENIGATA_ALLOWED_LOGINS`           | yes      | Comma-separated logins whose review requests are honored; a requester outside the list is skipped.                                                                                                                                                                                                                                                                                                      |
-| `ZENIGATA_ALLOWED_REPOS`            | no       | Comma-separated repositories to review. Unset or empty means every repository the adapter serves.                                                                                                                                                                                                                                                                                                       |
 | `ZENIGATA_HUMANS`                   | no       | Comma-separated forge accounts whose thread prose is a human's words to the bot's sessions (see the identity configuration, below). Unset or empty means no account is classified human. An entry that is not an account name refuses to boot.                                                                                                                                                          |
 | `ZENIGATA_PERSONA_FILE`             | no       | Path to a persona file overriding the packaged default.                                                                                                                                                                                                                                                                                                                                                 |
 | `ZENIGATA_ADAPTER_URL`              | yes      | Base URL of the forge adapter service (see `docs/forge-adapter.md`).                                                                                                                                                                                                                                                                                                                                    |
@@ -205,8 +204,8 @@ service manager and provides the rest:
   on failure loops the pair. `git`, `node`, and the serve ride the package's own PATH.
 - **The environment above.** `ZENIGATA_ALLOWED_LOGINS`, `ZENIGATA_ADAPTER_URL`, `ZENIGATA_FORGE_URL`, and the memory
   plugin's wiring (`MEMORY_DAEMON_URL`, `MEMORY_INITIATOR`, `MEMORY_APP`, `MEMORY_QUEUE_DIR`) have no defaults. Lists
-  are comma-joined; an empty `ZENIGATA_ALLOWED_LOGINS` fails at boot, and an unset `ZENIGATA_ALLOWED_REPOS` means every
-  repository. `OPENCODE_SERVE_PORT` (default `8473`) sets the serve's loopback port.
+  are comma-joined; an empty `ZENIGATA_ALLOWED_LOGINS` fails at boot. `OPENCODE_SERVE_PORT` (default `8473`) sets the
+  serve's loopback port.
 - **The memory plugin's lineage.** `MEMORY_INITIATOR` must carry `agent` and `MEMORY_APP` must carry `zenigata`.
   `zenigata --check-config` (below) checks the wiring's presence and both declarations.
 - **Secrets from a file the service manager reads**, never from the Nix store: `ZENIGATA_EVENT_TOKEN`,
@@ -358,9 +357,9 @@ landed shape too, as evidence. Older rows carry `humanizer`, `reconciled`, `fail
 id) and `body` (the answer exactly as posted). The process rebuilds its reply index from this file at boot: posted
 reviews, and posted replies through their `postedCommentId`, so a reply to the bot's own answer still resolves after a
 restart; a torn trailing line from an unclean shutdown is skipped. A reply record with `outcome` `skipped` marks a reply
-that never ran — a repository outside `allowedRepos`, or a reply that arrived past the reply queue's bound — with no
-session and no post behind it. The status db (see "The status surface") holds this history as rows: the same records
-write projection rows at these lifecycle points, and one boot-time walk syncs a projection that starts empty.
+that never ran — one that arrived past the reply queue's bound — with no session and no post behind it. The status db
+(see "The status surface") holds this history as rows: the same records write projection rows at these lifecycle points,
+and one boot-time walk syncs a projection that starts empty.
 
 ## Model routing
 
@@ -402,25 +401,18 @@ the bot's sessions are just agent-lineage clients — which the deployed memory 
 
 ## What the deployment grants
 
-- **Repositories.** With `allowedRepos` empty, the bot reviews whatever the adapter serves. Listing repositories
-  restricts the bot to them; a request outside the list is skipped with no session and no post. The same guard applies
-  to replies: a reply on a repository outside the list skips with a `skipped` journal record and no session or post.
+- **Repositories.** None. The bot's config names no repositories: whatever the adapter serves is what a webhook delivery
+  can arrive for, and the intake accepts it. The adapter's webhook registrations are the whole gate (one webhook per
+  repository, Forgejo-side, per `docs/forge-adapter.md`).
 - **Forks.** The bot skips a pull request whose head lives in a fork. The adapter reports that in `isFork`; the
   deployment does not need to do anything.
 - **Requesters.** Only logins in `allowedLogins` may trigger a review, and the forge-native review re-request is the
   whole trigger surface: the summon command is gone, so zenigata reviews when a human asks.
-- **The pending sweep's fires (DV-620).** The bot re-reads the forge hourly for review requests still owed its verdict
-  (the adapters' `GET /pulls` walk over the `allowedRepos` list, and one `GET /review-request` read per open pull
-  request). What it never heard a journal record for fires through the intake as the bot's own notice, and the event
-  names the requester `zenigata pending-sweep` — a name no forge login can claim, because no real login carries a space.
-  Listing that name in `allowedLogins` is what enables the fires: a deployment that leaves it out gets the pending set
-  answered on `/status` (the fire refused as an unlisted requester, journaled once per request generation, never
-  repeated), and a deployment that lists it gets the bot resuming its own overdue reviews. The gate trusts no wall
-  clock: a fire's acceptance carries the request's generation in its event id (`sweep-pinned-<the request's row id>`),
-  so the sweep stands down on its own past fires whatever the skew between the forge's clock and the bot's is, and the
-  submission stamp it also carries remains the best-effort check for generations the forge's webhooks already delivered
-  — a provisional one: its block holds at most a few passes before the sweep acts and the identity leg owns the
-  generation. The guard's fork and repository checks apply to a sweep fire exactly as to a webhook event.
+- **The pending sweep's fires (DV-620).** The bot re-reads the forge hourly for review requests still owed its verdict —
+  one `GET /review-request` read per open pull request of the repos its walk covers, and the `GET /pulls` walk itself
+  over a repo scope riding the configuration. The allowlist that named the scope is retired and nothing replaced it, so
+  this tree's walks rest at the idle pass: no reads run and no fires launch, while the runs themselves arrive through
+  the adapter's webhook registrations, and the bot's request surfaces stay fed by the intake's own records.
 - **The sweep's blind spot.** A request the bot accepted and never settled — the review-start a restart dropped, or the
   start behind a run stuck past its budget — stays blocked behind its own acceptance, and the sweep never re-fires it:
   the lost-webhook healing does not reach a stranded start. The `droppedStarts` section of `/status` names the
