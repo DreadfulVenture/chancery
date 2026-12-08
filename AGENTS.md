@@ -98,7 +98,10 @@ plugin's manifest surface instead. `manifest_write({key, fact, supersedes?})` st
 `manifest_read()` renders the composed view (the newest fact per key, superseded rows folded out), and
 `manifest_drop({key | id})` retires rows you own. Files are exports of the view, never the source of truth: generate a
 file from `manifest_read()` when one is needed, and never hand-edit that file back as if it were the state itself.
-Nothing delivers on its own — the surface is read-when-read, and every session shares the same view.
+Nothing delivers on its own — the surface is read-when-read, and every session shares the same view. The same surface
+carries the orchestration registry: on its first turn, a director or coordinator session announces itself in an
+`orchestration-registry/<session id>` entry with its lane, role, scope, and how to reach it. A coordinator reads the
+registry before steering an unfamiliar lane, addressing sessions by role instead of guessing.
 
 ## Publication hygiene
 

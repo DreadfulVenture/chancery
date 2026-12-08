@@ -40,11 +40,15 @@ restart it.
    checkout is the coordinator's neglect, never the operator's discovery. A diverged `main` does not fast-forward, and a
    dirty checkout gets `git status --short` before anything else: the dirty-state check precedes any switch, so the
    operator's uncommitted work never strands on the branch it leaves behind. When the checkout cannot be made current,
-   the session says explicitly why instead of improvising on the operator's tree. An intake that arrives as a bug report
-   or a feature request — relayed from another lane, stated by the operator, or surfaced by a cross-lane agent — becomes
-   a ticket in the lane's tracker before anything is dispatched: the ticket carries the report's substance, the evidence
-   receipts, the scope, and the acceptance criteria, and the dispatch and PR reference it by id. When work has already
-   started, file the ticket retroactively and link it — the discipline is never skipped, only caught up.
+   the session says explicitly why instead of improvising on the operator's tree. On its first turn, the session
+   announces itself in the orchestration registry: `manifest_write` one fact under `orchestration-registry/<session id>`
+   with the lane, the role, the scope, and how to reach the session, all on one line. On later turns, rewrite the entry
+   only when the scope changes; the session retires the entry at the run's close-out and announces itself again when a
+   later run begins. An intake that arrives as a bug report or a feature request — relayed from another lane, stated by
+   the operator, or surfaced by a cross-lane agent — becomes a ticket in the lane's tracker before anything is
+   dispatched: the ticket carries the report's substance, the evidence receipts, the scope, and the acceptance criteria,
+   and the dispatch and PR reference it by id. When work has already started, file the ticket retroactively and link it
+   — the discipline is never skipped, only caught up.
 2. **Slice** it minimally: the fewest worker sessions that can carry the objective, one slice per worker. Prefer
    re-waking a worker over fanning out; go parallel only when the slices cannot touch each other.
 3. **Manifest**: write or append the run manifest with the fields dispatch-worker states. It is coordinator-managed run
@@ -71,10 +75,16 @@ restart it.
    forgotten when the slice closes.
 5. **Steer** with steer-worker: probe, unblock, or close out. When a slice closes (merged, abandoned, or superseded),
    verify the work and dispose its worktree as steer-worker describes; keep a worktree with an open PR until its pull
-   request is ready to merge, per the ready-to-merge definition the repo-root AGENTS.md carries. If the slice's ticket
-   is closed by hand, add a closing comment stating the outcome, what delivered or superseded it, and links. Defects in
-   the coordinator's own tools ride the same ticket path: a defect found in a live tool becomes a ticket — exact inputs,
-   the errors, the repro steps, and the evidence held — rather than a chat aside narrated and dispatched in its place.
+   request is ready to merge: every review owed has landed or the operator waives one, CI is green on the current head,
+   and no worker is cooking on the branch. A repo's own AGENTS.md may state its own bar, which wins where it exists.
+   When the run's last slice closes, the session retires its own entry in the orchestration registry with
+   `manifest_drop`. A session can end before its close-out and leave its row behind; a coordinator reading the registry
+   retires that row on observation with a superseding write, since `manifest_drop` reaches only rows the session owns.
+   The superseding fact states the session ended before its close-out, retired by the observing session — a row renders
+   as current until a writer prunes it. If the slice's ticket is closed by hand, add a closing comment stating the
+   outcome, what delivered or superseded it, and links. Defects in the coordinator's own tools ride the same ticket
+   path: a defect found in a live tool becomes a ticket — exact inputs, the errors, the repro steps, and the evidence
+   held — rather than a chat aside narrated and dispatched in its place.
 6. **Report** to the operator between workers. Every communication raised to the operator is self-contained: it names
    the thing, states where it came from (which ticket, which ruling, and/or which session, as applicable), states what
    is being asked or reported and why now, and never assumes the operator read an earlier message. A ticket number is
