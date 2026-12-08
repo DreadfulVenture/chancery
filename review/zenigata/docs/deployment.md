@@ -408,15 +408,38 @@ the bot's sessions are just agent-lineage clients — which the deployed memory 
   deployment does not need to do anything.
 - **Requesters.** Only logins in `allowedLogins` may trigger a review, and the forge-native review re-request is the
   whole trigger surface: the summon command is gone, so zenigata reviews when a human asks.
-- **The pending sweep's fires (DV-620).** The bot re-reads the forge hourly for review requests still owed its verdict —
-  one `GET /review-request` read per open pull request of the repos its walk covers, and the `GET /pulls` walk itself
-  over a repo scope riding the configuration. The allowlist that named the scope is retired and nothing replaced it, so
-  this tree's walks rest at the idle pass: no reads run and no fires launch, while the runs themselves arrive through
-  the adapter's webhook registrations, and the bot's request surfaces stay fed by the intake's own records.
+- **The pending sweep's fires (DV-620).** The bot re-reads the forge hourly for review requests still owed its verdict
+  (the adapters' `GET /pulls` walk over the audited repo set — every repository the journal carries a record for — and
+  one `GET /review-request` read per open pull request). What it never heard a journal record for fires through the
+  intake as the bot's own notice, and the event names the requester `zenigata pending-sweep` — a name no forge login can
+  claim, because no real login carries a space. Listing that name in `allowedLogins` is what enables the fires: a
+  deployment that leaves it out gets the pending set answered on `/status` (the fire refused as an unlisted requester,
+  journaled once per request generation, never repeated), and a deployment that lists it gets the bot resuming its own
+  overdue reviews. The gate trusts no wall clock: a fire's acceptance carries the request's generation in its event id
+  (`sweep-pinned-<the request's row id>`), so the sweep stands down on its own past fires whatever the skew between the
+  forge's clock and the bot's is, and the submission stamp it also carries remains the best-effort check for generations
+  the forge's webhooks already delivered — a provisional one: its block holds at most a few passes before the sweep acts
+  and the identity leg owns the generation. The guard's fork check applies to a sweep fire exactly as to a webhook
+  event.
+- **The boot reconcile (DV-713).** The bot's boot pass reconciles against the forge's truth rather than its own journal
+  hearing: every PR the bot is a requested-but-not-yet-submitted reviewer on (`GET /review-request` over the open pulls
+  of the audited repo set) enqueues a run at boot, the submission stamp and the hourly fire cap standing aside — a
+  failed attempt left the request outstanding, and the restart's whole point is to answer it. A failing boot run answers
+  through the rearm chain exactly as any review run does: in-session retries, then the program's plain failure comment,
+  with the pending request cleared once that comment posted (the pairing DV-703's post-exhaust leg carries, and a post
+  that failed clears nothing, the request staying pending with the sweep behind it; never a structural verdict), a boot
+  fire carries the same `sweep-pinned-<the request's row id>` event id the hourly fires do — so one run per request
+  generation still holds across boots and hourly passes, and the acceptance the run journals stands the sweep's hourly
+  walk down. A live re-arm chain the boot fire meets at accept time is cancelled by the intake's own fresh-request
+  semantics (DV-703), and the run answers from scratch. The grant is the sweep's identity in `allowedLogins` alone — the
+  repo scope needs no composition at all: without the name, the boot fire refuses as an unlisted requester, journaled
+  once per generation, and the PR stays a `/status` row.
 - **The sweep's blind spot.** A request the bot accepted and never settled — the review-start a restart dropped, or the
-  start behind a run stuck past its budget — stays blocked behind its own acceptance, and the sweep never re-fires it:
-  the lost-webhook healing does not reach a stranded start. The `droppedStarts` section of `/status` names the
-  restart-dropped ones; a stuck run shows on the sessions board a human can act on.
+  start behind a run stuck past its budget — was never reached by the healing walk. The boot reconcile fires it at boot,
+  and an hourly pass's stamp block lifts after STAMP_LEG_BOUND_PASSES passes so a walking sweep gets there on its own.
+  What stays out of reach is a generation whose single fire was refused past the intake's queue bound: its skipped
+  record is a hearing, the never-repeated refusal holds, and the PR stays a `/status` row. The `droppedStarts` section
+  of `/status` still names the restart-dropped starts; a stuck run shows on the sessions board a human can act on.
 
 The reply grant is deliberately asymmetric. A threaded answer goes to any commenter the adapter relays — the bot answers
 the question in its own thread regardless of who asked, bounded by the reply queue's waiter cap and its dedupe on

@@ -27,9 +27,29 @@
  * event names its sweep identity, the deployment lists that identity in
  * its allowed logins when it wants the fires, and a refused fire
  * journals once per request generation and stands quiet.
+ *
+ * The boot reconcile (DV-713): the boot's own pass answers the forge's
+ * truth directly — every PR whose pending request still stands is fired
+ * at boot, whatever the journal's hearing of past runs says. The stamp
+ * leg is the clock-mistrust quiesce the restart does not owe a strand:
+ * a failed attempt (its record at or after the request's stamp) left the
+ * request outstanding, and the restart's whole point is to answer it —
+ * the pass fires, and a failing run answers through the rearm chain
+ * (DV-703) exactly as any review run does. The identity leg stays: one
+ * fire per request generation is the whole dedup memory, shared with
+ * the hourly passes, so a boot fire and a later fire for the same
+ * generation never both run, and the journal's own acceptance stands
+ * down the hourly sweep. No pass cap: a restart-drained backlog enqueues
+ * whole, bounded by the review limiter and the intake's queue bound.
+ *
+ * The walk's repo scope is the bot's own audited set (DV-713 review):
+ * the repos the journal carries records for, and nothing else — the
+ * sweeps read no allowlist of the deployment's; the audited history is
+ * the set the bot serves.
  */
 
 import type { Config } from "./config.js";
+import { REPO_PATTERN } from "./contracts/forge.js";
 import type { ForgeAdapter, PendingReviewRequest } from "./contracts/forge.js";
 import type { Clock, Logger } from "./ctx.js";
 import { journalPath, walkJournal, type JournalLine } from "./journal.js";
@@ -91,6 +111,14 @@ export interface PendingSweeper {
    * re-scan the file, as the retention sweep does.
    */
   sweepOnce(lines?: JournalLine[]): Promise<PendingSweepSummary>;
+  /**
+   * The boot reconcile (DV-713): the restart's own reconciliation. The
+   * same walk, the forge's truth alone: every pending request the
+   * journal's generations do not already own a sweep fire for is
+   * enqueued, whatever a past run's stamp says. The boot pass is fed
+   * the server's own boot walk, as sweepOnce's boot trip is.
+   */
+  reconcileBoot(lines?: JournalLine[]): Promise<PendingSweepSummary>;
   /** The latest pass's answer, for the status surface. */
   lastSummary(): PendingSweepSummary | null;
 }
@@ -233,15 +261,7 @@ const disposition = (
   event?: ReviewRequestedEvent;
   stampBlocked?: boolean;
 } => {
-  const base = {
-    repo,
-    pr,
-    requestedBy: pending.requestedBy,
-    requestRowId: pending.requestRowId,
-    ...(pending.submittedAt !== undefined
-      ? { submittedAt: pending.submittedAt }
-      : {}),
-  };
+  const base = baseOf(repo, pr, pending);
   const own = heard
     .get(`${repo}#${pr}`)
     ?.own.get(`sweep-pinned-${pending.requestRowId}`);
@@ -256,6 +276,55 @@ const disposition = (
     return {
       row: { ...base, status: "pending", detail: "the pass's fire cap" },
     };
+  }
+  return {
+    row: { ...base, status: "fired" },
+    event: sweepEventOf(base),
+  };
+};
+
+/** The request's base fields both dispositions' rows render from. */
+const baseOf = (
+  repo: string,
+  pr: number,
+  pending: PendingReviewRequest,
+): {
+  repo: string;
+  pr: number;
+  requestedBy: string[];
+  requestRowId: string;
+  submittedAt?: string;
+} => ({
+  repo,
+  pr,
+  requestedBy: pending.requestedBy,
+  requestRowId: pending.requestRowId,
+  ...(pending.submittedAt !== undefined
+    ? { submittedAt: pending.submittedAt }
+    : {}),
+});
+
+/**
+ * The boot reconcile's disposition (DV-713): the identity leg alone.
+ * The forge's truth is the trigger — a pending request the journal's
+ * generation does not already own a sweep fire for is enqueued,
+ * whatever a past attempt's stamp says; a failed attempt left the
+ * request outstanding, and the boot exists to answer it. No stamp leg
+ * (its clock-mistrust quiesce is the hourly pass's business), no cap
+ * (a restart-drained backlog enqueues whole).
+ */
+const bootDisposition = (
+  base: ReturnType<typeof baseOf>,
+  pending: PendingReviewRequest,
+  repo: string,
+  pr: number,
+  heard: Hearings,
+): { row: PendingRow; event?: ReviewRequestedEvent } => {
+  const own = heard
+    .get(`${repo}#${pr}`)
+    ?.own.get(`sweep-pinned-${pending.requestRowId}`);
+  if (own !== undefined) {
+    return { row: { ...base, status: "blocked", detail: own.what } };
   }
   return {
     row: { ...base, status: "fired" },
@@ -407,8 +476,8 @@ const sweepRepo = async (
 // The pass's repo walk, one carried fire budget: a backlog drains at
 // this size per sweep, across every repo in the walk — the same bound
 // the review limiter is pass-wide by. Each repo reports its own spend;
-// the remainder carries unchanged. An empty scope is the idle pass: the
-// summary answers row-free and the walk narrates so.
+// the remainder carries unchanged. An empty audited set is the idle
+// pass: the summary answers row-free and the walk narrates so.
 const sweepAll = async (
   summary: PendingSweepSummary,
   repos: string[],
@@ -420,7 +489,7 @@ const sweepAll = async (
 ): Promise<void> => {
   if (repos.length === 0) {
     logger.info(
-      "pending sweep: no repo scope rides the sweeps, so the walk rests",
+      "pending sweep: the journal's audit history names no repos yet, so the sweep walks nothing",
     );
     return;
   }
@@ -442,38 +511,209 @@ const sweepAll = async (
   }
 };
 
-export function createPendingSweeper(deps: {
+/**
+ * One boot pull's leg (DV-713): the pending read, its refusal named, and
+ * the identity's answer. An absent event means nothing enqueued.
+ */
+const bootPull = async (
+  repo: string,
+  pr: number,
+  forge: ForgeAdapter,
+  heard: Hearings,
+): Promise<{
+  row?: PendingRow;
+  event?: ReviewRequestedEvent;
+  failure?: string;
+}> => {
+  let pending: PendingReviewRequest | null;
+  try {
+    pending = await forge.getReviewRequest(repo, pr);
+  } catch (error) {
+    return unreadableAnswer(repo, pr, error);
+  }
+  // Nothing pending: the latest interaction is a verdict, or the pull
+  // request carries no reviews at all.
+  if (pending === null) return {};
+  const leg = bootDisposition(
+    baseOf(repo, pr, pending),
+    pending,
+    repo,
+    pr,
+    heard,
+  );
+  return { row: leg.row, event: leg.event };
+};
+
+/**
+ * The boot reconcile's repo walk (DV-713): the same open-pull walk and
+ * per-pull classification the hourly pass makes, dispositions riding the
+ * identity leg alone. A refused read stands as its row, said loud on the
+ * log, and the walk never caps: what the forge still owes enqueues
+ * whole, past the boot's own walk.
+ */
+const bootRepo = async (
+  repo: string,
+  forge: ForgeAdapter,
+  heard: Hearings,
+  fire: (event: ReviewRequestedEvent) => void,
+  log: { error: (message: string) => void },
+): Promise<{ summary: PendingSweepSummary }> => {
+  const summary: PendingSweepSummary = {
+    syncedAt: "",
+    repos: 1,
+    failures: 0,
+    rows: [],
+  };
+  let open: Array<{ pr: number }>;
+  try {
+    open = await forge.listOpenPullRequests(repo);
+  } catch (error) {
+    summary.failures += 1;
+    log.error(
+      `boot reconcile: the open-pull walk for ${repo} failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return { summary };
+  }
+  for (const { pr } of open) {
+    const leg = await bootPull(repo, pr, forge, heard);
+    if (leg.failure !== undefined) {
+      summary.failures += 1;
+      log.error(
+        `boot reconcile: the review-request read for ${repo}#${pr} failed: ${leg.failure}`,
+      );
+    }
+    if (leg.row !== undefined) {
+      summary.rows.push(leg.row);
+    }
+    if (leg.event !== undefined) {
+      fire(leg.event);
+    }
+  }
+  return { summary };
+};
+
+/** The pass's syncedAt-stamped empty summary: the walk fills the rest. */
+const emptySummary = (clock: Clock): PendingSweepSummary => ({
+  syncedAt: new Date(clock.now()).toISOString(),
+  repos: 0,
+  failures: 0,
+  rows: [],
+});
+
+/**
+ * The walk's repo scope (DV-713 review): the bot's own audited set —
+ * every repository the journal carries a record for, whatever lane the
+ * record rode. The adapter's webhook registrations govern what a
+ * delivery can arrive for, so a repo the journal names is a repo the bot
+ * serves, and the sweeps walk nothing past that history: no repo list of
+ * the deployment's own.
+ */
+const auditedRepos = (lines: JournalLine[]): string[] => {
+  const audited = new Set<string>();
+  for (const { value } of lines) {
+    const probe = value as { repo?: unknown };
+    if (typeof probe.repo === "string" && REPO_PATTERN.test(probe.repo)) {
+      audited.add(probe.repo);
+    }
+  }
+  return [...audited].sort();
+};
+
+/**
+ * A pass's hearing: the journaled records the disposition legs read, and
+ * the audited repo set the walk's scope comes from. A boot trip reuses
+ * the caller's own walk (the boot walk, as the retention pass does);
+ * later passes re-scan the file.
+ */
+interface PassScope {
+  heard: Hearings;
+  repos: string[];
+}
+
+const readHearing = async (
+  stateDir: string,
+  logger: Logger,
+  lines?: JournalLine[],
+): Promise<PassScope> => {
+  const walked = lines ?? (await walkJournal(journalPath(stateDir), logger));
+  return { heard: heardOf(walked), repos: auditedRepos(walked) };
+};
+
+/**
+ * The hourly pass over the audited repos (DV-620): each repo's walk
+ * reports the fires IT consumed and the pass carries the remainder
+ * unchanged.
+ */
+const hourlyPass = async (
+  deps: PendingSweeperDeps,
+  stampBlocks: Map<string, number>,
+  scope: PassScope,
+): Promise<PendingSweepSummary> => {
+  const { forge, fire, logger, clock } = deps;
+  const summary = emptySummary(clock);
+  await sweepAll(
+    summary,
+    scope.repos,
+    forge,
+    scope.heard,
+    stampBlocks,
+    fire,
+    logger,
+  );
+  return summary;
+};
+
+/**
+ * The boot reconcile's own pass over the audited repos (DV-713): what
+ * the forge still owes enqueues whole, the repos counted whatever they
+ * carry, and the summary answers for the status surface.
+ */
+const bootPass = async (
+  deps: PendingSweeperDeps,
+  scope: PassScope,
+): Promise<PendingSweepSummary> => {
+  const { forge, fire, logger, clock } = deps;
+  const summary = emptySummary(clock);
+  for (const repo of scope.repos) {
+    const walked = await bootRepo(repo, forge, scope.heard, fire, logger);
+    summary.repos += walked.summary.repos;
+    summary.failures += walked.summary.failures;
+    summary.rows.push(...walked.summary.rows);
+  }
+  return summary;
+};
+
+/**
+ * The bound dependencies the sweep factory carries: the config, the
+ * forge, the pipeline's review fan-out, the log, and the clock.
+ */
+export interface PendingSweeperDeps {
   config: Config;
   forge: ForgeAdapter;
   /** The pass's trigger: the intake pipeline's own review fan-out. */
   fire: (event: ReviewRequestedEvent) => void;
   logger: Logger;
   clock: Clock;
-}): PendingSweeper {
-  const { config, forge, fire, logger, clock } = deps;
+}
+
+export function createPendingSweeper(deps: PendingSweeperDeps): PendingSweeper {
   let latest: PendingSweepSummary | null = null;
   // The stamp leg's per-generation pass counts: how many consecutive
   // passes each generation has sat stamp-blocked, keyed by the request's
   // stable row id. The identity leg retires a count by its answer.
   const stampBlocks = new Map<string, number>();
-
   return {
     async sweepOnce(lines?: JournalLine[]): Promise<PendingSweepSummary> {
-      const summary: PendingSweepSummary = {
-        syncedAt: new Date(clock.now()).toISOString(),
-        repos: 0,
-        failures: 0,
-        rows: [],
-      };
-      const heard = heardOf(
-        lines ?? (await walkJournal(journalPath(config.stateDir), logger)),
-      );
-      // The sweeps carry no repo scope: the retired allowlist fed them
-      // none and no enumeration stands beside it — the adapter's webhook
-      // registrations govern what a delivery can arrive for.
-      await sweepAll(summary, [], forge, heard, stampBlocks, fire, logger);
-      latest = summary;
-      return summary;
+      const scope = await readHearing(deps.config.stateDir, deps.logger, lines);
+      latest = await hourlyPass(deps, stampBlocks, scope);
+      return latest;
+    },
+    async reconcileBoot(lines?: JournalLine[]): Promise<PendingSweepSummary> {
+      const scope = await readHearing(deps.config.stateDir, deps.logger, lines);
+      latest = await bootPass(deps, scope);
+      return latest;
     },
     lastSummary() {
       return latest;
