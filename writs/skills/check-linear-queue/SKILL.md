@@ -13,8 +13,7 @@ Tickets should be worked in the following order:
 1. started: If any work in started is stalled and not waiting on operator action, these should be checked on and resumed
    if needed.
 2. unstarted: Unstarted tickets have been queued for next steps purposely, this is the next bucket to get working on.
-3. backlog: If all tickets in started/unstarted are complete or stalled on operator action, you should start pulling
-   backlog tickets.
+3. backlog: Backlog fills any slots the higher tiers leave open. Started and unstarted need not be empty first.
 
 ## Filter each call to the tier's state type
 
@@ -42,8 +41,14 @@ Every tier runs the same pipeline:
 
 ## The pick rule
 
-Pick from the highest tier that has work, flowing over to the next tier. You should aim to run 3 to 5 tickets in
-parallel when possible.
+Run up to 3 to 5 tickets in parallel when the work allows. Pick from the highest tier that has work. When the in-flight
+count sits below the target, fill the remaining slots from the next tiers in order, backlog included. Tier order is a
+priority order over picks, never a gate that idles slots.
+
+Reading the ticket is part of the pick. Before a ticket is picked, dispatched, or steered, read its description and
+every comment on it. Carry what the comments hold in the dispatch brief. A ticket whose comments carry an ask for a
+response gets that response before or with the pick. Comments the picker never reads make the tracker a diary instead of
+a record.
 
 ## Never invent or truncate identifiers
 
