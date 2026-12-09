@@ -198,7 +198,9 @@ function readMemoryEvidence(body: ChatBody): {
   const names = (body.tools ?? [])
     .map((t) => t?.function?.name ?? "")
     .filter(Boolean);
-  const memoryListed = names.some((n) => n.startsWith("memory_memory_"));
+  const memoryListed = names.some(
+    (n) => n.startsWith("memory_remember") || n === "memory_recall",
+  );
   const context = JSON.stringify(body.messages);
   return {
     memoryListed,
@@ -302,7 +304,7 @@ function choose(body: ChatBody): Scripted {
             id: "call_reply_remember",
             type: "function",
             function: {
-              name: "memory_memory_remember",
+              name: "memory_remember",
               arguments: JSON.stringify({
                 content:
                   "zt-accept-reply-learning: the acceptance reply's session-native durable observation",
@@ -383,7 +385,7 @@ function choose(body: ChatBody): Scripted {
                 id: "call_review_recall",
                 type: "function",
                 function: {
-                  name: "memory_memory_recall",
+                  name: "memory_recall",
                   arguments: JSON.stringify({
                     query: "review corrections",
                   }),
@@ -662,7 +664,7 @@ function choose(body: ChatBody): Scripted {
             id: "call_memory_probe",
             type: "function",
             function: {
-              name: "memory_memory_recall",
+              name: "memory_recall",
               arguments: JSON.stringify({ query: "review corrections" }),
             },
           },

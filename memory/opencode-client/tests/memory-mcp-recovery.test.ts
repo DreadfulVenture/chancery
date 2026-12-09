@@ -26,7 +26,7 @@ const prompt = (sessionID: string, text = "fix the flaky kb test") => ({
 const contextEvent = (withMemory: boolean) => ({
   sessionID: "s1",
   tools: withMemory
-    ? { memory_memory_recall: { description: "", input: {} } }
+    ? { memory_recall: { description: "", input: {} } }
     : { read: { description: "", input: {} } },
 });
 

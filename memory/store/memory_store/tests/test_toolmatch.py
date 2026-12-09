@@ -103,11 +103,11 @@ class McpMatchTests(unittest.TestCase):
         self.assertFalse(toolmatch.mcp_matches("deploy", ["undeploy"]))
 
     def test_names_are_whole(self):
-        self.assertFalse(toolmatch.mcp_matches("memory_remember", ["memory_recall"]))
+        self.assertFalse(toolmatch.mcp_matches("remember", ["recall"]))
 
 
 class CanonicalNameTests(unittest.TestCase):
-    KNOWN = frozenset({"tool_rule_add", "memory_remember"})
+    KNOWN = frozenset({"tool_rule_add", "remember"})
 
     def test_opencode_decoration_strips(self):
         self.assertEqual(
@@ -115,16 +115,45 @@ class CanonicalNameTests(unittest.TestCase):
             "tool_rule_add",
         )
         self.assertEqual(
-            toolmatch.canonical_mcp_name("opencode", "memory_memory_remember", self.KNOWN),
-            "memory_remember",
+            toolmatch.canonical_mcp_name("opencode", "memory_remember", self.KNOWN),
+            "remember",
         )
 
-    def test_undecorated_canonical_passes_through(self):
-        # memory_* canonical names collide with the decoration prefix; a
-        # wire name that already IS canonical is not stripped.
+    def test_canonical_passes_through(self):
+        # A wire name that already IS canonical is not stripped.
         self.assertEqual(
-            toolmatch.canonical_mcp_name("opencode", "memory_remember", self.KNOWN),
-            "memory_remember",
+            toolmatch.canonical_mcp_name("opencode", "remember", self.KNOWN),
+            "remember",
+        )
+        self.assertEqual(
+            toolmatch.canonical_mcp_name("opencode", "tool_rule_add", self.KNOWN),
+            "tool_rule_add",
+        )
+
+    def test_pre_rename_aliases_resolve(self):
+        # The memory family's old canonical names (DV-792) stay resolvable:
+        # verbatim from a client with no known decoration, and behind every
+        # client's decoration — the doubled opencode wire name a
+        # pre-rename session still sends, and the old Cursor prose name.
+        self.assertEqual(
+            toolmatch.canonical_mcp_name("test", "memory_remember", self.KNOWN), "remember"
+        )
+        self.assertEqual(
+            toolmatch.canonical_mcp_name("opencode", "memory_memory_remember", self.KNOWN),
+            "remember",
+        )
+        self.assertEqual(
+            toolmatch.canonical_mcp_name("cursor", "MCP:memory_recall", frozenset({"recall"})),
+            "recall",
+        )
+        self.assertEqual(toolmatch.canonical_mcp_name("test", "memory_get", self.KNOWN), "get")
+
+    def test_alias_never_shadows_a_current_canonical(self):
+        # A current canonical is returned as itself before any alias is
+        # consulted, whatever its decoration state.
+        self.assertEqual(
+            toolmatch.canonical_mcp_name("test", "tool_rule_add", self.KNOWN),
+            "tool_rule_add",
         )
 
     def test_cursor_prefix_strips(self):
@@ -134,8 +163,8 @@ class CanonicalNameTests(unittest.TestCase):
             "deploy_service",
         )
         self.assertEqual(
-            toolmatch.canonical_mcp_name("cursor", "MCP:memory_remember", self.KNOWN),
-            "memory_remember",
+            toolmatch.canonical_mcp_name("cursor", "MCP:remember", self.KNOWN),
+            "remember",
         )
 
     def test_unknown_client_matches_verbatim(self):

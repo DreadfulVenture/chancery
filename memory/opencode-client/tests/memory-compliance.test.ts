@@ -124,14 +124,14 @@ test("an executing reading verb reports the pull; nothing else does", async () =
       await fire(toolHooks, "execute.before", {
         sessionID: "s1",
         id: "c1",
-        tool: "memory_memory_recall",
+        tool: "memory_recall",
         input: { query: "drain" },
       });
       const pull = bodies.find(
         (b) => b.path === "/compliance" && b.body.type === "pull",
       );
       assert.ok(pull, "the reading verb reported the pull");
-      assert.equal(pull.body.tool, "memory_memory_recall");
+      assert.equal(pull.body.tool, "memory_recall");
       assert.equal(pull.body.conversation_id, "s1");
       assert.equal(pull.body.app, "opencode");
       // A shell command and a write tool are not pulls: no report.
@@ -144,7 +144,7 @@ test("an executing reading verb reports the pull; nothing else does", async () =
       await fire(toolHooks, "execute.before", {
         sessionID: "s1",
         id: "c3",
-        tool: "memory_memory_remember",
+        tool: "memory_remember",
         input: { content: "x" },
       });
       assert.equal(

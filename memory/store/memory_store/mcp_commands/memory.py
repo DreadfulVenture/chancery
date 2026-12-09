@@ -371,7 +371,7 @@ def forget(ctx: ToolContext, args: ForgetInput) -> dict:
 
 COMMANDS = commands(
     Command(
-        name="memory_remember",
+        name="remember",
         description=(
             "Store a durable memory immediately. The user's corrections and "
             "rulings on your process must be stored with this tool IN THE "
@@ -394,7 +394,7 @@ COMMANDS = commands(
         handle=remember,
     ),
     Command(
-        name="memory_update",
+        name="update",
         description=(
             "Correct an existing working memory in place, keeping its id "
             "and provenance. Use this when a memory is wrong or has gone "
@@ -408,7 +408,7 @@ COMMANDS = commands(
         handle=update,
     ),
     Command(
-        name="memory_forget",
+        name="forget",
         description=(
             "Delete a memory row by table and id. The delete is tombstoned "
             "so a delayed replay of the original write cannot resurrect it. "

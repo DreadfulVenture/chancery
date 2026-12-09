@@ -246,7 +246,7 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
     def test_remember_stamps_repo_from_cwd(self):
         self.patched_project()
         result = self.harness.call(
-            "memory_remember",
+            "remember",
             app="test",
             content="the wire contract requires occurred_at",
             source="convention",
@@ -273,7 +273,7 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
         # a daemon-cwd-derived wrong project. The session anchor is the
         # placeholder, never a fabricated conversation.
         result = self.harness.call(
-            "memory_remember", app="test", content="no context write", source="insight"
+            "remember", app="test", content="no context write", source="insight"
         )
         self.assertEqual(result["source"], "insight")
         row = self.store.conn.execute(
@@ -288,7 +288,7 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
         # structure, the write's session resolvable for the walk.
         self.patched_project()
         result = self.harness.call(
-            "memory_remember",
+            "remember",
             app="opencode",
             content="linked write",
             source="fact",
@@ -312,7 +312,7 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
         # arrives rather than raising, so the cwd has to win anyway.
         self.patched_project()
         result = self.harness.call(
-            "memory_remember",
+            "remember",
             app="test",
             content="named repo write",
             source="fact",
@@ -332,7 +332,7 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
             side_effect=lambda cwd: (Path(cwd).name, "basename"),
         ):
             result = self.harness.call(
-                "memory_remember",
+                "remember",
                 app="test",
                 content="filed against another checkout",
                 source="fact",
@@ -368,13 +368,13 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
     def test_recall_echoes_project(self):
         self.patched_project()
         result = self.harness.call(
-            "memory_recall", query="wire contract", cwd="/tmp/opencode/some-worktree"
+            "recall", query="wire contract", cwd="/tmp/opencode/some-worktree"
         )
         self.assertEqual(result["project"], "example")
         self.assertIn("results", result)
 
     def test_recall_project_none_when_no_context(self):
-        result = self.harness.call("memory_recall", query="wire contract")
+        result = self.harness.call("recall", query="wire contract")
         self.assertIsNone(result["project"])
 
 
@@ -459,18 +459,16 @@ class GroundsTests(unittest.TestCase):
         this host cannot legally send is a different thing: the input that
         built it was wrong, and the agent that supplied it is still in the
         turn."""
-        self.harness.call("memory_remember", content="a durable fact", source="fact", app="test")
+        self.harness.call("remember", content="a durable fact", source="fact", app="test")
 
         with mock.patch.object(self.sync, "enqueue", side_effect=OSError("hub is down")):
-            self.harness.call(
-                "memory_remember", content="another durable fact", source="fact", app="test"
-            )
+            self.harness.call("remember", content="another durable fact", source="fact", app="test")
 
         violation = RecordContractError("memory record rejected before send: no content")
         with mock.patch.object(self.sync, "enqueue", side_effect=violation):
             with self.assertRaises(RecordContractError):
                 self.harness.call(
-                    "memory_remember", content="a third durable fact", source="fact", app="test"
+                    "remember", content="a third durable fact", source="fact", app="test"
                 )
 
     def test_daemon_override_does_not_reintroduce_the_polarity_default(self):

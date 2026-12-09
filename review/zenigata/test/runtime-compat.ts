@@ -416,7 +416,7 @@ assert.ok(
 // tools the plugin registers; under the stamp they can only arrive among
 // the session's direct tools when the execute row keeps Code Mode off —
 // a catalog-only route would leave the tool list without them. The
-// present-mode asserts read exactly that: `memory_memory_recall` among
+// present-mode asserts read exactly that: `memory_recall` among
 // the session's named tools AND the scripted call running to the fake
 // memory door under the allow-all, with no memory-named permission row
 // anywhere. That is the execute row's decision evidence: direct arrival

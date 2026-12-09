@@ -163,9 +163,7 @@ class LineageGateTests(unittest.TestCase):
         arguments = {"content": "a fact", **kwargs}
         if conversation is not None:
             arguments["conversation_id"] = conversation
-        return self.fixture.call(
-            "memory_remember", arguments, connection_initiator=connection_initiator
-        )
+        return self.fixture.call("remember", arguments, connection_initiator=connection_initiator)
 
     def _agent_rows(self):
         return self.store.conn.execute(
@@ -244,8 +242,8 @@ class LineageGateTests(unittest.TestCase):
     def test_unanchored_behaviour_writes_are_refused(self):
         self.fixture.session("bot", initiator="agent")
         for name, arguments in (
-            ("memory_update", {"id": "m1", "content": "rewritten"}),
-            ("memory_forget", {"table": "agent_memory", "id": "m1"}),
+            ("update", {"id": "m1", "content": "rewritten"}),
+            ("forget", {"table": "agent_memory", "id": "m1"}),
             ("persona_codify", {"topic": "t", "rule": "r"}),
             ("rule_forget", {"rule_id": 1}),
             ("tool_rule_remove", {"rule_id": "tr_x"}),
@@ -450,7 +448,7 @@ class LineageGateTests(unittest.TestCase):
 
     def test_an_unregistered_conversation_refuses_everything_but_the_grant(self):
         with self.assertRaises(ToolError) as caught:
-            self.fixture.call("memory_update", {"id": "m1", "content": "x"})
+            self.fixture.call("update", {"id": "m1", "content": "x"})
         self.assertIn("not registered", str(caught.exception))
         # No conversation, no declaration: the observation grant is all a
         # bare write gets, stamped agent.
@@ -480,7 +478,7 @@ class LineageGateTests(unittest.TestCase):
         self._remember(conversation="bot-fresh", connection_initiator="agent")
         with self.assertRaises(ToolError) as caught:
             self.fixture.call(
-                "memory_update",
+                "update",
                 {"id": "m1", "content": "x", "conversation_id": "bot-fresh"},
                 connection_initiator="agent",
             )
@@ -491,7 +489,7 @@ class LineageGateTests(unittest.TestCase):
         # puts in the arguments reaches either.
         self.fixture.session("hum", initiator="human")
         self.fixture.call(
-            "memory_remember",
+            "remember",
             {
                 "content": "a fact",
                 "conversation_id": "hum",
@@ -536,7 +534,7 @@ class ParentBackfillTests(unittest.TestCase):
         # The child's observation write lands first: row created, no
         # parent, resolves unanchored.
         self.fixture.call(
-            "memory_remember",
+            "remember",
             {"content": "early observation", "conversation_id": "kid"},
             connection_initiator="agent",
         )
@@ -610,7 +608,7 @@ class UnanchoredReadRedactionTests(unittest.TestCase):
         self._seed("hum")
         with self._embed():
             result = self.fixture.call(
-                "memory_find_conversations",
+                "find_conversations",
                 {"query": "deploy", "conversation_id": "hum"},
                 connection_initiator="human",
             )
@@ -622,7 +620,7 @@ class UnanchoredReadRedactionTests(unittest.TestCase):
         self.fixture.session("bot", initiator="agent")
         with self._embed():
             result = self.fixture.call(
-                "memory_find_conversations",
+                "find_conversations",
                 {"query": "deploy", "conversation_id": "bot"},
                 connection_initiator="agent",
             )
@@ -634,8 +632,8 @@ class UnanchoredReadRedactionTests(unittest.TestCase):
         self.fixture.session("bot", initiator="agent")
         row_id = "c-hum"
         with self._embed():
-            human = self.fixture.call("memory_get", {"id": row_id}, connection_initiator="human")
-            bot = self.fixture.call("memory_get", {"id": row_id}, connection_initiator="agent")
+            human = self.fixture.call("get", {"id": row_id}, connection_initiator="human")
+            bot = self.fixture.call("get", {"id": row_id}, connection_initiator="agent")
         self.assertEqual(human["record"]["session_id"], "hum")
         self.assertNotIn("session_id", bot["record"])
 
@@ -827,7 +825,7 @@ class DispatchedWorkRoundTripTests(unittest.TestCase):
         # The write through the daemon's gate lands on that row in the
         # agent's voice.
         self.fixture.call(
-            "memory_remember",
+            "remember",
             {
                 "content": "the dispatched worker's finding",
                 "source": "fact",
@@ -884,7 +882,7 @@ class DispatchedWorkRoundTripTests(unittest.TestCase):
         )
         with self.assertRaises(ToolError) as caught:
             self.fixture.call(
-                "memory_remember",
+                "remember",
                 {
                     "content": "a rule the worker tried to steer with",
                     "source": "rule",

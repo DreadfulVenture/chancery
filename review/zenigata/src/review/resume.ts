@@ -43,7 +43,7 @@ ${fold}
 Resume the review now and post it on the pull request yourself, with
 your forge tools — an earlier landed post, if one exists, is superseded
 by your new one. Before you judge, recall at least once with your memory
-tools — memory_memory_recall ("review corrections") — and weigh the
+tools — memory_recall ("review corrections") — and weigh the
 stored corrections; a failed or empty recall changes nothing.
 
 End your final reply with exactly one status line and nothing after it —

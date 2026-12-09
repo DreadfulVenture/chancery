@@ -82,7 +82,7 @@ class AgentReadsStamp(unittest.TestCase):
         self.store.close()
 
     def test_recall_stamps_the_rows_it_returns(self):
-        result = self.h.call("memory_recall", query="gateway ownership", limit=12)
+        result = self.h.call("recall", query="gateway ownership", limit=12)
         returned = {r["id"]: r["tier"] for r in result["results"]}
         stamped = counters(self.store)
         self.assertEqual({rid: row["tier"] for rid, row in stamped.items()}, returned)
@@ -92,8 +92,8 @@ class AgentReadsStamp(unittest.TestCase):
             self.assertTrue(row["last_used_at"], "last-used must be stamped too")
 
     def test_recall_counts_accumulate_per_call(self):
-        self.h.call("memory_recall", query="gateway ownership", limit=12)
-        self.h.call("memory_recall", query="gateway ownership", limit=12)
+        self.h.call("recall", query="gateway ownership", limit=12)
+        self.h.call("recall", query="gateway ownership", limit=12)
         for row in counters(self.store).values():
             self.assertEqual(row["count"], 2)
 
@@ -103,19 +103,19 @@ class AgentReadsStamp(unittest.TestCase):
         self.assertEqual(counters(self.store)["del1"]["count"], 2)
 
     def test_get_stamps_only_on_a_hit(self):
-        self.h.call("memory_get", id="del1")
+        self.h.call("get", id="del1")
         self.assertEqual(set(counters(self.store)), {"del1"})
-        self.h.call("memory_get", id="entirely-absent-id")
+        self.h.call("get", id="entirely-absent-id")
         self.assertEqual(set(counters(self.store)), {"del1"}, "a miss stamps nothing")
 
     def test_list_stamps_the_listed_rows(self):
-        result = self.h.call("memory_list")
+        result = self.h.call("list")
         listed = {r["id"]: r["tier"] for r in result["rows"]}
         self.assertEqual({rid: row["tier"] for rid, row in counters(self.store).items()}, listed)
         self.assertIn("del1", listed)
 
     def test_find_conversations_stamps_the_best_matching_turn(self):
-        result = self.h.call("memory_find_conversations", query="gateway ownership")
+        result = self.h.call("find_conversations", query="gateway ownership")
         self.assertEqual(result["count"], 1)
         stamped = counters(self.store)
         # The pointer is surface; the row read is the best turn behind it.
@@ -153,10 +153,10 @@ class AgentReadsStamp(unittest.TestCase):
         """A regression that moved counters onto the memory tables would
         leak telemetry through SELECT * (memory_get) and the wire payloads;
         the side-table shape keeps row payloads byte-identical."""
-        before = self.h.call("memory_get", id="del1")["record"]
-        self.h.call("memory_get", id="del1")  # stamp happens
-        self.h.call("memory_recall", query="gateway", limit=12)
-        after = self.h.call("memory_get", id="del1")["record"]
+        before = self.h.call("get", id="del1")["record"]
+        self.h.call("get", id="del1")  # stamp happens
+        self.h.call("recall", query="gateway", limit=12)
+        after = self.h.call("get", id="del1")["record"]
         self.assertEqual(after, before)
         self.assertNotIn("count", after)
         self.assertNotIn("last_used_at", after)
@@ -212,7 +212,7 @@ class DuplicateReadsStamp(unittest.TestCase):
             os.environ["MEMORY_DISABLE_EMBEDDINGS"] = self._embeddings_disabled
 
     def test_pair_members_stamp(self):
-        result = self.h.call("memory_find_duplicates")
+        result = self.h.call("find_duplicates")
         names = set()
         for pair in result["pairs"]:
             names.update((pair["a"], pair["b"]))

@@ -7,7 +7,7 @@ test("injects cwd into memory tool calls before execution", async () => {
     () => SILENT,
     async ({ fire, toolHooks }) => {
       const call = await fire(toolHooks, "execute.before", {
-        tool: "memory_memory_remember",
+        tool: "memory_remember",
         sessionID: "s1",
         input: { content: "x" },
       });
@@ -27,7 +27,7 @@ test("the deliberate write carries its session as conversation_id", async () => 
     () => SILENT,
     async ({ fire, toolHooks, mcp }) => {
       const call = await fire(toolHooks, "execute.before", {
-        tool: "memory_memory_remember",
+        tool: "memory_remember",
         sessionID: "ses-live",
         input: {
           content: "x",
@@ -45,7 +45,7 @@ test("the deliberate write carries its session as conversation_id", async () => 
       // The reads whose provenance pointers the gate redacts carry the
       // session too — the gate decides whether pointers may be shown.
       const recall = await fire(toolHooks, "execute.before", {
-        tool: "memory_memory_recall",
+        tool: "memory_recall",
         sessionID: "ses-live",
         input: {
           query: "x",
@@ -62,16 +62,16 @@ test("the other lineage-gated writes carry the session link", async () => {
     () => SILENT,
     async ({ fire, toolHooks }) => {
       for (const tool of [
-        "memory_memory_update",
-        "memory_memory_forget",
+        "memory_update",
+        "memory_forget",
         "memory_rule_codify",
         "memory_rule_feedback",
         "memory_tool_rule_add",
         "memory_tool_rule_remove",
         "memory_persona_codify",
         "memory_knowledge_read",
-        "memory_memory_list",
-        "memory_memory_find_conversations",
+        "memory_list",
+        "memory_find_conversations",
         "memory_entity_save",
         "memory_entity_merge",
         "memory_entity_observe",
@@ -97,7 +97,7 @@ test("injects cwd into recall and codify calls", async () => {
     () => SILENT,
     async ({ fire, toolHooks }) => {
       for (const tool of [
-        "memory_memory_recall",
+        "memory_recall",
         "memory_rule_codify",
         "memory_entity_save",
         "memory_entity_merge",

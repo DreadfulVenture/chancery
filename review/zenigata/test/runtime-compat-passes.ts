@@ -294,7 +294,7 @@ export async function reviewPass(
       e.kind === "mcp-call" &&
       (e.detail as { server?: string; tool?: string } | undefined)?.server ===
         "memory" &&
-      (e.detail as { tool?: string }).tool === "memory_recall",
+      (e.detail as { tool?: string }).tool === "recall",
   );
   const recall = recallRows.at(-1) as
     | { detail?: { arguments?: { cwd?: string; query?: string } } }
@@ -367,7 +367,7 @@ export async function replyPass(boot: Boot, deps: PassDeps): Promise<void> {
       e.kind === "mcp-call" &&
       (e.detail as { server?: string; tool?: string } | undefined)?.server ===
         "memory" &&
-      (e.detail as { tool?: string }).tool === "memory_remember",
+      (e.detail as { tool?: string }).tool === "remember",
   );
   if (rememberRows.length !== 1) {
     throw new Error(

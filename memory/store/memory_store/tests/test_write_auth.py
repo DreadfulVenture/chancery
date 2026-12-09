@@ -79,7 +79,7 @@ class CredentialedTransportTests(unittest.TestCase):
         return auth_error(response)
 
     def test_a_write_without_the_credential_refuses_named(self):
-        error = self._write_refused("memory_remember", {"content": "cold write", "source": "fact"})
+        error = self._write_refused("remember", {"content": "cold write", "source": "fact"})
         self.assertIn("refused: write access needs the deployment's credential", error)
         rows = self.fixture.store.conn.execute(
             "SELECT count(*) AS n FROM working_memory"
@@ -88,7 +88,7 @@ class CredentialedTransportTests(unittest.TestCase):
 
     def test_a_write_with_the_bearer_header_lands(self):
         response = self._post(
-            "memory_remember",
+            "remember",
             {"content": "credentialed write", "source": "fact"},
             headers={**MCP_HEADERS, "authorization": f"Bearer {AUTH_TOKEN}"},
         )
@@ -103,7 +103,7 @@ class CredentialedTransportTests(unittest.TestCase):
         # Cursor's MCP entry is a plain URL and cannot add a header, so the
         # deployment writes the token into that URL.
         response = self._post(
-            "memory_remember",
+            "remember",
             {"content": "url-credentialed write", "source": "fact"},
             url=f"/mcp?app=test&token={AUTH_TOKEN}",
         )
@@ -112,7 +112,7 @@ class CredentialedTransportTests(unittest.TestCase):
 
     def test_a_wrong_token_refuses_named(self):
         error = self._write_refused(
-            "memory_remember",
+            "remember",
             {"content": "forged write", "source": "fact"},
             headers={**MCP_HEADERS, "authorization": f"Bearer {WRONG_TOKEN}"},
         )
@@ -120,7 +120,7 @@ class CredentialedTransportTests(unittest.TestCase):
 
     def test_a_wrong_token_in_the_url_refuses_named(self):
         error = self._write_refused(
-            "memory_remember",
+            "remember",
             {"content": "forged url write", "source": "fact"},
             url=f"/mcp?app=test&token={WRONG_TOKEN}",
         )
@@ -137,7 +137,7 @@ class CredentialedTransportTests(unittest.TestCase):
         self.fixture.state.write_token = secret
         try:
             response = self._post(
-                "memory_remember",
+                "remember",
                 {"content": "encoded-url write", "source": "fact"},
                 url="/mcp?app=test&token=d%26%3Dx%25%23z",
             )
@@ -150,7 +150,7 @@ class CredentialedTransportTests(unittest.TestCase):
         # One refusal per representative write: forget, a steering rule, and
         # the entity directory's observation write.
         for name, arguments in (
-            ("memory_forget", {"table": "agent_memory", "id": "x"}),
+            ("forget", {"table": "agent_memory", "id": "x"}),
             (
                 "rule_codify",
                 {
@@ -212,10 +212,10 @@ class CredentialedTransportTests(unittest.TestCase):
         self.assertEqual(row["confirm_count"], 1.0)
 
     def test_reads_stay_open_tokenless(self):
-        response = self._post("memory_recall", {"query": "anything"})
+        response = self._post("recall", {"query": "anything"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(tool_payload(response)["status"], "ok")
-        listing = self._post("memory_list", {"limit": 5})
+        listing = self._post("list", {"limit": 5})
         self.assertEqual(tool_payload(listing)["status"], "ok")
 
     def test_the_lineage_gate_is_unchanged_for_a_credentialed_caller(self):
@@ -223,7 +223,7 @@ class CredentialedTransportTests(unittest.TestCase):
         # refusal: an unregistered conversation steering with a rule label
         # is the gate's refusal, not the credential's.
         error = self._write_refused(
-            "memory_remember",
+            "remember",
             {"content": "steering write", "source": "rule"},
             headers={**MCP_HEADERS, "authorization": f"Bearer {AUTH_TOKEN}"},
         )
@@ -234,7 +234,7 @@ class CredentialedTransportTests(unittest.TestCase):
             "test-machine", "test", "conv-auth", initiator="human"
         )
         response = self._post(
-            "memory_remember",
+            "remember",
             {
                 "content": "human steering write",
                 "source": "rule",
@@ -270,7 +270,7 @@ class CredentialedTransportTests(unittest.TestCase):
         )
         self.assertEqual(compliance.status_code, 200)
         self.assertEqual(compliance.json()["reminder"], "")
-        write = self._post("memory_remember", {"content": "x", "source": "fact"})
+        write = self._post("remember", {"content": "x", "source": "fact"})
         self.assertIn("refused: write access needs the deployment's credential", auth_error(write))
         opened = self.client.post(
             "/session-open",
@@ -321,7 +321,7 @@ class UnconfiguredFailSecureTests(unittest.TestCase):
         response = self.client.post(
             "/mcp?app=test",
             headers=MCP_HEADERS,
-            json=tool_call("memory_remember", {"content": "anything", "source": "fact"}),
+            json=tool_call("remember", {"content": "anything", "source": "fact"}),
         )
         self.assertIn(UNCONFIGURED_TOKEN_MESSAGE.split("(")[0].strip(), auth_error(response))
 
@@ -331,7 +331,7 @@ class UnconfiguredFailSecureTests(unittest.TestCase):
         response = self.client.post(
             "/mcp?app=test",
             headers={**MCP_HEADERS, "authorization": f"Bearer {AUTH_TOKEN}"},
-            json=tool_call("memory_remember", {"content": "anything", "source": "fact"}),
+            json=tool_call("remember", {"content": "anything", "source": "fact"}),
         )
         self.assertIn(UNCONFIGURED_TOKEN_MESSAGE.split("(")[0].strip(), auth_error(response))
 
@@ -339,7 +339,7 @@ class UnconfiguredFailSecureTests(unittest.TestCase):
         response = self.client.post(
             "/mcp?app=test",
             headers=MCP_HEADERS,
-            json=tool_call("memory_recall", {"query": "anything"}),
+            json=tool_call("recall", {"query": "anything"}),
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(tool_payload(response)["status"], "ok")

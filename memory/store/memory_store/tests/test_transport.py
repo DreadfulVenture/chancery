@@ -132,7 +132,7 @@ class StatelessTransportTests(unittest.TestCase):
         response = self.client.post(
             "/mcp?app=test",
             headers=AUTH_HEADERS,
-            json=tool_call("memory_remember", {"content": "cold call", "source": "fact"}),
+            json=tool_call("remember", {"content": "cold call", "source": "fact"}),
         )
         self.assertEqual(response.status_code, 200)
         written = tool_payload(response)
@@ -145,7 +145,7 @@ class StatelessTransportTests(unittest.TestCase):
         response = self.client.post(
             "/mcp?app=cursor",
             headers=AUTH_HEADERS,
-            json=tool_call("memory_remember", {"content": "stamped write", "source": "fact"}),
+            json=tool_call("remember", {"content": "stamped write", "source": "fact"}),
         )
         written = tool_payload(response)
         row = self.fixture.store.conn.execute(
@@ -160,7 +160,7 @@ class StatelessTransportTests(unittest.TestCase):
             "/mcp?app=cursor",
             headers=AUTH_HEADERS,
             json=tool_call(
-                "memory_remember",
+                "remember",
                 {"content": "impersonation attempt", "source": "fact", "app": "opencode"},
             ),
         )
@@ -176,7 +176,7 @@ class StatelessTransportTests(unittest.TestCase):
         response = self.client.post(
             "/mcp",
             headers=MCP_HEADERS,
-            json=tool_call("memory_remember", {"content": "anonymous write", "source": "fact"}),
+            json=tool_call("remember", {"content": "anonymous write", "source": "fact"}),
         )
         self.assertIn("declares no client", tool_error_text(response))
         self.assertEqual(
@@ -194,7 +194,7 @@ class StatelessTransportTests(unittest.TestCase):
         tokenless = self.client.post(
             "/mcp?app=test",
             headers=MCP_HEADERS,
-            json=tool_call("memory_remember", {"content": "cold write", "source": "fact"}),
+            json=tool_call("remember", {"content": "cold write", "source": "fact"}),
         )
         self.assertEqual(tokenless.status_code, 200)
         self.assertIn(
@@ -206,7 +206,7 @@ class StatelessTransportTests(unittest.TestCase):
         rejected = self.client.post(
             "/mcp?app=test",
             headers=AUTH_HEADERS,
-            json=tool_call("memory_remember", {"content": "   ", "source": "fact"}),
+            json=tool_call("remember", {"content": "   ", "source": "fact"}),
         )
         self.assertEqual(rejected.status_code, 200)
         self.assertIn("content is required", tool_error_text(rejected))
@@ -215,7 +215,7 @@ class StatelessTransportTests(unittest.TestCase):
         response = self.client.post(
             "/mcp?app=test",
             headers=MCP_HEADERS,
-            json=tool_call("memory_recall", {"query": "anything"}),
+            json=tool_call("recall", {"query": "anything"}),
         )
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("mcp-session-id", response.headers)
@@ -229,7 +229,7 @@ class StatelessTransportTests(unittest.TestCase):
                 "/mcp?app=test",
                 headers=AUTH_HEADERS,
                 json=tool_call(
-                    "memory_remember",
+                    "remember",
                     {"content": f"independent {index}", "source": "fact"},
                     request_id=index + 1,
                 ),
@@ -246,9 +246,9 @@ class StatelessTransportTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         names = {tool["name"] for tool in rpc_result(response)["tools"]}
-        self.assertIn("memory_recall", names)
-        self.assertIn("memory_find_conversations", names)
-        self.assertIn("memory_list", names)
+        self.assertIn("recall", names)
+        self.assertIn("find_conversations", names)
+        self.assertIn("list", names)
         self.assertIn("persona_codify", names)
 
     def test_the_endpoint_answers_without_a_redirect(self):

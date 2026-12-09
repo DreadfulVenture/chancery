@@ -352,11 +352,11 @@ const SHELL_TOOL = "shell";
 // membership on the canonical name, so the two definitions can only agree.
 export const COMPLIANCE_PULL_TOOLS = new Set(
   [
-    "memory_recall",
-    "memory_get",
-    "memory_list",
-    "memory_find_conversations",
-    "memory_find_duplicates",
+    "recall",
+    "get",
+    "list",
+    "find_conversations",
+    "find_duplicates",
     "knowledge_read",
     "rule_recall",
   ].map((tool) => `${MCP_SERVER_PREFIX}${tool}`),
@@ -385,9 +385,9 @@ export function momentEvent(tool: string, input: unknown): MomentEvent | null {
 
 // Everything the daemon round trip needs. setup() binds these operations
 export const TOOLS_WITH_CWD = new Set([
-  "memory_memory_remember",
+  "memory_remember",
   "memory_rule_recall",
-  "memory_memory_recall",
+  "memory_recall",
   "memory_tool_rule_add",
   "memory_tool_rule_lookup",
   "memory_tool_rule_copy",
@@ -409,10 +409,10 @@ export const TOOLS_WITH_CWD = new Set([
 // 20261114-lineage-gated-writes). Same decoration rule as above.
 export const TOOLS_WITH_SESSION = new Set(
   [
-    "memory_remember",
-    "memory_update",
-    "memory_forget",
-    "memory_mark_checked",
+    "remember",
+    "update",
+    "forget",
+    "mark_checked",
     "persona_codify",
     "persona_update",
     "persona_reinforce",
@@ -424,9 +424,9 @@ export const TOOLS_WITH_SESSION = new Set(
     "tool_rule_promote",
     "tool_rule_copy",
     "knowledge_read",
-    "memory_recall",
-    "memory_list",
-    "memory_find_conversations",
+    "recall",
+    "list",
+    "find_conversations",
     "entity_save",
     "entity_merge",
     "entity_observe",

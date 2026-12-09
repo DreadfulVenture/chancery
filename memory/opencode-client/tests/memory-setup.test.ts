@@ -136,7 +136,7 @@ test("a seat-denied session's memory writes refuse at the client layer", async (
         fire(toolHooks, "execute.before", {
           sessionID: "s-denied",
           id: "c1",
-          tool: "memory_memory_remember",
+          tool: "memory_remember",
           input: { content: "x", source: "fact" },
         }),
         /memory writes are denied/,
@@ -146,7 +146,7 @@ test("a seat-denied session's memory writes refuse at the client layer", async (
         fire(toolHooks, "execute.before", {
           sessionID: "s-denied",
           id: "c2",
-          tool: "memory_memory_update",
+          tool: "memory_update",
           input: { id: "x", content: "y" },
         }),
         /memory writes are denied/,
@@ -175,20 +175,20 @@ test("a seat-denied session's memory writes refuse at the client layer", async (
       await fire(toolHooks, "execute.before", {
         sessionID: "s-denied",
         id: "c3",
-        tool: "memory_memory_recall",
+        tool: "memory_recall",
         input: { query: "q" },
       });
       // An allowed or unmarked session's writes pass untouched.
       await fire(toolHooks, "execute.before", {
         sessionID: "s-allowed",
         id: "c4",
-        tool: "memory_memory_remember",
+        tool: "memory_remember",
         input: { content: "x", source: "fact" },
       });
       await fire(toolHooks, "execute.before", {
         sessionID: "s-unmarked",
         id: "c5",
-        tool: "memory_memory_remember",
+        tool: "memory_remember",
         input: { content: "x", source: "fact" },
       });
     },

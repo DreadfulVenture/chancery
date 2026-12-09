@@ -197,9 +197,9 @@ function stampSessionLink(core: Core, event: ToolHookEvent): void {
 // program-lineage session at the daemon's gate, so the client layer adds
 // nothing for them; this refusal is the seat's own word about teaching.
 const MEMORY_WRITE_TOOLS = new Set([
-  "memory_memory_remember",
-  "memory_memory_update",
-  "memory_memory_forget",
+  "memory_remember",
+  "memory_update",
+  "memory_forget",
   "memory_entity_save",
   "memory_entity_merge",
   "memory_entity_observe",

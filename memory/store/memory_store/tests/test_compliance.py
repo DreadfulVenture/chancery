@@ -67,7 +67,7 @@ class LadderTests(unittest.TestCase):
             base.update(body)
         return [self.state.compliance(dict(base)) for _ in range(n)]
 
-    def pull(self, conversation_id, tool="memory_recall"):
+    def pull(self, conversation_id, tool="recall"):
         return self.state.compliance(
             {
                 "type": "pull",
@@ -163,7 +163,7 @@ class LadderTests(unittest.TestCase):
         # A write is not a pull: the daemon re-validates membership on the
         # canonical name, so a client cannot widen the set in a payload.
         self.turns("conv1", 2)
-        self.pull("conv1", tool="memory_remember")
+        self.pull("conv1", tool="remember")
         state = self.store.compliance_state_for("conv1")
         self.assertEqual(state["total_pulls"], 0)
         self.assertEqual(state["active_turns"], 2, "silence kept counting")
@@ -175,7 +175,7 @@ class LadderTests(unittest.TestCase):
                 "type": "pull",
                 "app": "opencode",
                 "conversation_id": "conv-decorated",
-                "tool": "memory_memory_recall",
+                "tool": "memory_recall",
             }
         )
         self.assertEqual(self.store.compliance_state_for("conv-decorated")["total_pulls"], 1)
@@ -250,7 +250,7 @@ class ReportTests(unittest.TestCase):
                 "type": "pull",
                 "app": "opencode",
                 "conversation_id": "pulled",
-                "tool": "memory_recall",
+                "tool": "recall",
             }
         )
         self.state.compliance({"type": "turn", "app": "cursor", "conversation_id": "silent"})

@@ -470,7 +470,7 @@ class ToolProvenanceTests(_HookCase):
 
     def test_a_memory_write_is_told_where_and_when_it_happened(self):
         self.assertEqual(
-            self._tool("MCP:memory_remember", {"content": "a fact"}, conversation_id="conv1"),
+            self._tool("MCP:remember", {"content": "a fact"}, conversation_id="conv1"),
             {
                 "permission": "allow",
                 "updated_input": {
@@ -503,7 +503,7 @@ class ToolProvenanceTests(_HookCase):
         # outrank the client's.
         self.assertEqual(
             self._tool(
-                "MCP:memory_remember",
+                "MCP:remember",
                 {"content": "a fact", "cwd": "/tmp/somewhere-else", "conversation_id": "x"},
                 conversation_id="conv1",
             )["updated_input"],
@@ -515,18 +515,18 @@ class ToolProvenanceTests(_HookCase):
         # nothing to attribute the write to and a fabricated directory would
         # tag it with the wrong project.
         self.assertEqual(
-            self._tool("MCP:memory_remember", {"content": "a fact"}, roots=()),
+            self._tool("MCP:remember", {"content": "a fact"}, roots=()),
             {"permission": "allow"},
         )
 
     def test_arguments_in_an_unexpected_shape_pass_through_untouched(self):
         self.assertEqual(
-            self._tool("MCP:memory_recall", '{"query": "a question"}'),
+            self._tool("MCP:recall", '{"query": "a question"}'),
             {"permission": "allow"},
         )
 
     def test_a_tool_call_is_not_a_captured_turn(self):
-        self._tool("MCP:memory_remember", {"content": "a fact"}, conversation_id="conv1")
+        self._tool("MCP:remember", {"content": "a fact"}, conversation_id="conv1")
         self.assertEqual(self.queued(), [])
 
     def test_a_tool_outside_the_set_is_neither_approved_nor_blocked(self):
@@ -536,7 +536,7 @@ class ToolProvenanceTests(_HookCase):
         past whatever gating the user has in front of it. Failing is the
         documented outcome that does neither, which is what makes a matcher
         registered wider than intended cost a process and not a decision."""
-        for name in ("Shell", "MCP:memory_get"):
+        for name in ("Shell", "MCP:get"):
             with self.subTest(tool=name):
                 self.declines(
                     {
@@ -703,7 +703,7 @@ class McpMomentTests(_HookCase):
 
     def test_a_memory_tool_still_gets_its_stamps(self):
         self.daemon.moment_response = {"held": False, "error": None, "deliveries": [DELIVERY]}
-        result = self.run_hook(self._call("MCP:memory_remember", {"content": "a fact"}))
+        result = self.run_hook(self._call("MCP:remember", {"content": "a fact"}))
         self.assertEqual(result["permission"], "allow")
         self.assertEqual(result["updated_input"]["conversation_id"], "conv1")
 
@@ -984,14 +984,14 @@ class ComplianceTests(_HookCase):
         self.run_hook(
             {
                 "hook_event_name": "preToolUse",
-                "tool_name": "MCP:memory_recall",
+                "tool_name": "MCP:recall",
                 "tool_input": {"query": "drain"},
                 "conversation_id": "conv1",
             }
         )
         (event,) = self.daemon.sent("/compliance")
         self.assertEqual(event["type"], "pull")
-        self.assertEqual(event["tool"], "memory_recall")
+        self.assertEqual(event["tool"], "recall")
         self.assertEqual(event["app"], "cursor")
 
     def test_the_knowledge_base_read_is_a_pull(self):
@@ -1018,7 +1018,7 @@ class ComplianceTests(_HookCase):
         result = self.run_hook(
             {
                 "hook_event_name": "preToolUse",
-                "tool_name": "MCP:memory_remember",
+                "tool_name": "MCP:remember",
                 "tool_input": {"content": "a fact"},
                 "workspace_roots": ["/tmp/some-repo"],
                 "conversation_id": "conv1",

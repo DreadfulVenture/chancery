@@ -124,7 +124,7 @@ forge review re-request starts one. Keep the answer under 8000
 characters; longer ones are cut with a "[answer truncated]" marker.
 
 If the exchange surfaced one durable observation worth keeping about
-this repository, store it once with your memory tool — memory_memory_remember,
+this repository, store it once with your memory tool — memory_remember,
 content stated plainly, source "fact" | "insight" | "decision" | "task" —
 before you write the answer; do not restate it in the answer. ${
     input.authorAllowed

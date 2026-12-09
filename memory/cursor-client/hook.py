@@ -140,11 +140,11 @@ SHELL_TOOL = "Shell"
 # membership from what arrives.
 COMPLIANCE_PULL_TOOLS = frozenset(
     {
-        "memory_recall",
-        "memory_get",
-        "memory_list",
-        "memory_find_conversations",
-        "memory_find_duplicates",
+        "recall",
+        "get",
+        "list",
+        "find_conversations",
+        "find_duplicates",
         "knowledge_read",
         "rule_recall",
     }
@@ -155,8 +155,8 @@ COMPLIANCE_PULL_TOOLS = frozenset(
 # empty project. Same set as the OpenCode plugin's.
 CWD_TOOLS = frozenset(
     {
-        "memory_remember",
-        "memory_recall",
+        "remember",
+        "recall",
         "rule_recall",
         "rule_codify",
         "tool_rule_add",
@@ -178,10 +178,10 @@ CWD_TOOLS = frozenset(
 # 20261114-lineage-gated-writes).
 CONVERSATION_TOOLS = frozenset(
     {
-        "memory_remember",
-        "memory_update",
-        "memory_forget",
-        "memory_mark_checked",
+        "remember",
+        "update",
+        "forget",
+        "mark_checked",
         "persona_codify",
         "persona_update",
         "persona_reinforce",
@@ -192,9 +192,9 @@ CONVERSATION_TOOLS = frozenset(
         "tool_rule_remove",
         "tool_rule_promote",
         "tool_rule_copy",
-        "memory_recall",
-        "memory_list",
-        "memory_find_conversations",
+        "recall",
+        "list",
+        "find_conversations",
         # The entity directory's writes: their rows record the session
         # that wrote them, and entity_observe rides the observation
         # grant (outside WRITE_TOOLS) while still recording its session.

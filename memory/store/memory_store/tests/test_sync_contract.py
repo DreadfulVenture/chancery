@@ -409,7 +409,7 @@ class RoundTripTests(_ContractCase):
 
     def test_memory_roundtrip(self):
         self.harness.call(
-            "memory_remember", app="test", content="deliberate roundtrip fact", source="fact"
+            "remember", app="test", content="deliberate roundtrip fact", source="fact"
         )
         # The record is the agent-memory shape now: row fields + the
         # session's resolution triple (machine/tool/conversation_id,
@@ -432,7 +432,7 @@ class RoundTripTests(_ContractCase):
         # The deliberate home: a write with a session link, the record
         # carries the triple, apply resolves a LOCAL registry row for it.
         self.harness.call(
-            "memory_remember",
+            "remember",
             app="test",
             content="session-linked fact",
             source="insight",
@@ -468,7 +468,7 @@ class RoundTripTests(_ContractCase):
 
     def test_an_agent_memory_replay_after_forget_is_refused(self):
         self.harness.call(
-            "memory_remember",
+            "remember",
             app="test",
             content="doomed linked fact",
             source="insight",
@@ -476,7 +476,7 @@ class RoundTripTests(_ContractCase):
         )
         record = json.loads((self.tmp / "queue" / "outbound.jsonl").read_text(encoding="utf-8"))
         row_id = record["payload"]["id"]
-        self.harness.call("memory_forget", table="agent_memory", id=row_id)
+        self.harness.call("forget", table="agent_memory", id=row_id)
         # The remember record is still queued on top of one forget record
         # per deliberate home.
         self._assert_accepted(3)
@@ -585,14 +585,12 @@ class RoundTripTests(_ContractCase):
             self.assertEqual(r["delta"], 0.25 if r["signal"].startswith("soft_") else 1.0)
 
     def test_forget_roundtrip(self):
-        self.harness.call(
-            "memory_remember", app="test", content="doomed roundtrip row", source="fact"
-        )
+        self.harness.call("remember", app="test", content="doomed roundtrip row", source="fact")
         self._assert_accepted(1)
         row_id = self.store.conn.execute(
             "SELECT id FROM agent_memory WHERE content = 'doomed roundtrip row'"
         ).fetchone()["id"]
-        self.harness.call("memory_forget", table="agent_memory", id=row_id)
+        self.harness.call("forget", table="agent_memory", id=row_id)
         # One forget record per deliberate home (both tombstone); the
         # remember record already landed in the first accepted push.
         self._assert_accepted(2)
@@ -1330,7 +1328,7 @@ class SelfEchoTests(_ContractCase):
         )
 
     def test_memory_self_echo_idempotent(self):
-        self.harness.call("memory_remember", app="test", content="echo probe fact", source="fact")
+        self.harness.call("remember", app="test", content="echo probe fact", source="fact")
         for _ in range(2):
             self._echo()
         self.assertEqual(

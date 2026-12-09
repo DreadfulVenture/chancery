@@ -71,7 +71,7 @@ class DedupCycleTests(unittest.TestCase):
     def _remember(self, content, source="correction"):
         with self._stub_embed():
             with stub_repo("example"):
-                result = self.h.call("memory_remember", app="test", content=content, source=source)
+                result = self.h.call("remember", app="test", content=content, source=source)
         # Seed the new row's vector by hand, replacing whatever the write
         # path stored (full mode embeds for real; the stub space must win).
         with self._stub_embed():
@@ -87,7 +87,7 @@ class DedupCycleTests(unittest.TestCase):
         self._remember("deploy needs the deploy word from the operator, b")
         self._remember("deploy needs the deploy word from the operator, c")
         self._remember("zebra crossing photography", source="fact")
-        result = self.h.call("memory_find_duplicates")
+        result = self.h.call("find_duplicates")
         pair_ids = {(p["a"], p["b"]) for p in result["pairs"]}
         self.assertTrue(pair_ids)
         cluster = next(iter(result["clusters"]))
@@ -101,22 +101,22 @@ class DedupCycleTests(unittest.TestCase):
         # 2-member component and no cluster at all.
         for tag in "abcd":
             self._remember(f"deploy needs the deploy word from the operator, {tag}")
-        result = self.h.call("memory_find_duplicates", limit=1)
+        result = self.h.call("find_duplicates", limit=1)
         self.assertEqual(len(result["pairs"]), 1)
         self.assertEqual([len(c) for c in result["clusters"]], [4])
 
     def test_verdict_marked_pairs_stop_flagging(self):
         a = self._remember("deploy needs the deploy word, first")
         b = self._remember("deploy needs the deploy word, second")
-        self.assertTrue(self.h.call("memory_find_duplicates")["pairs"])
+        self.assertTrue(self.h.call("find_duplicates")["pairs"])
         self.h.call(
-            "memory_mark_checked",
+            "mark_checked",
             a=a["id"],
             b=b["id"],
             verdict="duplicate",
             grounds="same ruling twice",
         )
-        remaining = self.h.call("memory_find_duplicates")["pairs"]
+        remaining = self.h.call("find_duplicates")["pairs"]
         for pair in remaining:
             self.assertNotEqual(
                 tuple(sorted((pair["a"], pair["b"]))),
@@ -126,9 +126,9 @@ class DedupCycleTests(unittest.TestCase):
     def test_verdicts_clear_on_member_update(self):
         a = self._remember("deploy needs the deploy word, alpha")
         b = self._remember("deploy needs the deploy word, beta")
-        self.h.call("memory_mark_checked", a=a["id"], b=b["id"], verdict="supplement")
+        self.h.call("mark_checked", a=a["id"], b=b["id"], verdict="supplement")
         with self._stub_embed():
-            self.h.call("memory_update", id=b["id"], content="zebra photography, unrelated now")
+            self.h.call("update", id=b["id"], content="zebra photography, unrelated now")
         # The old pair may re-flag only via genuinely new similarity; the
         # verdict row itself must be gone.
         verdicts = self.store.conn.execute("SELECT * FROM dedup_verdicts").fetchall()
@@ -137,8 +137,8 @@ class DedupCycleTests(unittest.TestCase):
     def test_verdicts_clear_on_member_forget(self):
         a = self._remember("deploy needs the deploy word, one")
         b = self._remember("deploy needs the deploy word, two")
-        self.h.call("memory_mark_checked", a=a["id"], b=b["id"], verdict="unrelated")
-        self.h.call("memory_forget", table="working_memory", id=a["id"])
+        self.h.call("mark_checked", a=a["id"], b=b["id"], verdict="unrelated")
+        self.h.call("forget", table="working_memory", id=a["id"])
         verdicts = self.store.conn.execute("SELECT * FROM dedup_verdicts").fetchall()
         self.assertEqual(len(verdicts), 0)
 
@@ -146,11 +146,11 @@ class DedupCycleTests(unittest.TestCase):
         a = self._remember("deploy needs the deploy word, x")
         b = self._remember("deploy needs the deploy word, y")
         with self.assertRaises(ToolError):
-            self.h.call("memory_mark_checked", a=a["id"], b=b["id"], verdict="same")
+            self.h.call("mark_checked", a=a["id"], b=b["id"], verdict="same")
         with self.assertRaises(ToolError):
-            self.h.call("memory_mark_checked", a="m_nothere", b=b["id"], verdict="duplicate")
+            self.h.call("mark_checked", a="m_nothere", b=b["id"], verdict="duplicate")
         with self.assertRaises(ToolError):
-            self.h.call("memory_mark_checked", a=a["id"], b=a["id"], verdict="duplicate")
+            self.h.call("mark_checked", a=a["id"], b=a["id"], verdict="duplicate")
 
     def test_hermetic_mode_returns_empty(self):
         # Hermetic shape check: MEMORY_DISABLE_EMBEDDINGS store → [] and
@@ -160,7 +160,7 @@ class DedupCycleTests(unittest.TestCase):
             hermetic = Store(Path(tmp2) / "h.db")
         try:
             h = harness.Harness(hermetic, "testbox")
-            result = h.call("memory_find_duplicates")
+            result = h.call("find_duplicates")
             self.assertEqual(result["pairs"], [])
             self.assertEqual(result["clusters"], [])
         finally:

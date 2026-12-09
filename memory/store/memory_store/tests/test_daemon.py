@@ -229,7 +229,7 @@ class DaemonStateTest(unittest.TestCase):
     def test_remember_emits_record(self):
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             result = self.state.call_tool_unshimmed(
-                "memory_remember",
+                "remember",
                 {"content": "host-a runs the documentation service", "source": "fact"},
                 app="test",
                 authorized=True,
@@ -269,8 +269,8 @@ class DaemonStateTest(unittest.TestCase):
             }
         )
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
-            self.state.call_tool("memory_update", {"id": "mu1", "importance": 0.9}, app="test")
-            self.state.call_tool("memory_update", {"id": "mu2", "importance": 0.9}, app="test")
+            self.state.call_tool("update", {"id": "mu1", "importance": 0.9}, app="test")
+            self.state.call_tool("update", {"id": "mu2", "importance": 0.9}, app="test")
         records = [
             json.loads(line)
             for line in (Path(self.queue_dir) / "outbound.jsonl").read_text().splitlines()
@@ -291,7 +291,7 @@ class DaemonStateTest(unittest.TestCase):
                 "app": "test",
             }
         )
-        self.state.call_tool("memory_forget", {"table": "agent_memory", "id": "mf1"}, app="test")
+        self.state.call_tool("forget", {"table": "agent_memory", "id": "mf1"}, app="test")
         self.assertIsNone(
             self.store.conn.execute("SELECT 1 FROM agent_memory WHERE id = 'mf1'").fetchone()
         )
@@ -319,7 +319,7 @@ class DaemonStateTest(unittest.TestCase):
                 "app": "test",
             }
         )
-        self.state.call_tool("memory_forget", {"table": "working_memory", "id": "cp1"}, app="test")
+        self.state.call_tool("forget", {"table": "working_memory", "id": "cp1"}, app="test")
         records = [
             json.loads(line)
             for line in (Path(self.queue_dir) / "outbound.jsonl").read_text().splitlines()
@@ -337,10 +337,10 @@ class DaemonStateTest(unittest.TestCase):
             captured["args"] = args
             return {"status": "ok"}
 
-        fake = Command(name="memory_forget", description="", model=ForgetInput, handle=fake_handle)
+        fake = Command(name="forget", description="", model=ForgetInput, handle=fake_handle)
         with mock.patch.object(daemon, "ALL_COMMANDS", (fake,)):
             self.state.call_tool(
-                "memory_forget",
+                "forget",
                 {"table": "working_memory", "id": "m1", "homes": ("agent_memory",)},
                 app="test",
             )
@@ -353,10 +353,10 @@ class DaemonStateTest(unittest.TestCase):
             captured["args"] = args
             return {"status": "ok"}
 
-        fake = Command(name="memory_recall", description="", model=RecallInput, handle=fake_handle)
+        fake = Command(name="recall", description="", model=RecallInput, handle=fake_handle)
         with mock.patch.object(daemon, "ALL_COMMANDS", (fake,)):
             self.state.call_tool(
-                "memory_recall",
+                "recall",
                 {"query": "x", "conversation_id": "forged-session"},
                 app="test",
             )
@@ -372,12 +372,10 @@ class DaemonStateTest(unittest.TestCase):
             captured["args"] = args
             return {"status": "ok"}
 
-        fake = Command(
-            name="memory_remember", description="", model=RememberInput, handle=fake_handle
-        )
+        fake = Command(name="remember", description="", model=RememberInput, handle=fake_handle)
         with mock.patch.object(daemon, "ALL_COMMANDS", (fake,)):
             self.state.call_tool(
-                "memory_remember",
+                "remember",
                 {"content": "x", "conversation_id": "ses-live"},
                 app="test",
             )
@@ -1088,13 +1086,13 @@ class DaemonStateTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertFalse(shell.search(command))
         pre = re.compile(matchers["preToolUse"])
-        for name in ("MCP:memory_remember", "MCP:deploy_service", "MCP:other", "Shell", "Read"):
+        for name in ("MCP:remember", "MCP:deploy_service", "MCP:other", "Shell", "Read"):
             with self.subTest(name=name):
                 self.assertTrue(pre.search(name))
         post = re.compile(matchers["postToolUse"])
         self.assertTrue(post.search("Shell"))
         self.assertTrue(post.search("MCP:deploy_service"))
-        self.assertFalse(post.search("MCP:memory_remember"))
+        self.assertFalse(post.search("MCP:remember"))
 
     def test_with_nothing_enrolled_only_pre_tool_use_stays(self):
         """With no bindings there is nothing to say at a tool moment, so the
@@ -1174,9 +1172,7 @@ class DaemonStateTest(unittest.TestCase):
             )
         )
         state = self._hook_writing_state(hooks_path)
-        state.call_tool(
-            "memory_remember", {"content": "nothing bound here", "source": "fact"}, app="test"
-        )
+        state.call_tool("remember", {"content": "nothing bound here", "source": "fact"}, app="test")
         hooks = self._hooks(hooks_path)
         self.assertNotIn("beforeShellExecution", hooks)
         self.assertNotIn("postToolUse", hooks)
@@ -1188,9 +1184,7 @@ class DaemonStateTest(unittest.TestCase):
         self._enrol(state, "command", "tofu plan")
         before = hooks_path.stat().st_mtime_ns
         self._enrol(state, "command", "tofu plan", note="a second note on the same tool")
-        state.call_tool(
-            "memory_remember", {"content": "unrelated fact", "source": "fact"}, app="test"
-        )
+        state.call_tool("remember", {"content": "unrelated fact", "source": "fact"}, app="test")
         self.assertEqual(hooks_path.stat().st_mtime_ns, before)
 
     def test_without_a_hooks_path_nothing_is_written(self):
@@ -1222,9 +1216,42 @@ class RegistrySurfaceTests(unittest.TestCase):
                 self.assertIn(name, listed)
 
     def test_the_renamed_tools_are_gone(self):
-        for old in ("memory_kb", "memory_compliance_report", "memory_tool_rule_add"):
+        for old in (
+            "memory_kb",
+            "memory_compliance_report",
+            "memory_tool_rule_add",
+            # DV-792: the memory family carried the server's own decoration
+            # prefix, so opencode's catalog doubled it and the prose name
+            # never existed as a tool. The canonical names dropped the
+            # prefix; the old names survive only as toolmatch aliases.
+            "memory_remember",
+            "memory_update",
+            "memory_forget",
+            "memory_recall",
+            "memory_list",
+            "memory_get",
+            "memory_find_conversations",
+            "memory_find_duplicates",
+            "memory_mark_checked",
+        ):
             with self.subTest(old=old):
                 self.assertNotIn(old, daemon.MCP_TOOL_NAMES)
+
+    def test_no_canonical_name_carries_the_decoration_prefix(self):
+        """opencode decorates every MCP tool with the server's name, so a
+        canonical name that itself starts with memory_ publishes doubled
+        in the session's catalog while the prose teaches the undoubled
+        name — the exact-match dispatcher then refuses the call the prose
+        asked for (DV-738's one-tool dropout read, DV-792's finding). The
+        invariant keeps every future family member publishable."""
+        from memory_store.mcp_commands import ALL_COMMANDS
+
+        for command in ALL_COMMANDS:
+            with self.subTest(name=command.name):
+                self.assertFalse(
+                    command.name.startswith("memory_"),
+                    f"{command.name} doubles under opencode's decoration",
+                )
 
 
 class RuleForgetWireTests(DaemonStateTest):
@@ -1297,12 +1324,26 @@ class CatalogNameTests(unittest.TestCase):
         self.assertEqual(self.store.tool_bindings(), [])
 
     def test_the_decorated_memory_names_resolve(self):
-        """opencode's catalog shows the memory family doubly decorated
-        (`memory_memory_remember`): the canonical name already carries
-        `memory_` and the server adds its own. One prefix comes off."""
+        """opencode's catalog prefixes every tool with the server's name,
+        so canonical `remember` publishes as `memory_remember` — the name
+        every prose surface already teaches (DV-792's fix). One prefix
+        comes off."""
+        result = self.state.call_tool_unshimmed(
+            "memory_remember",
+            {"content": "the fleet runs Debian 13", "source": "fact"},
+            app="opencode",
+            authorized=True,
+        )
+        self.assertEqual(result["status"], "ok")
+
+    def test_the_pre_rename_doubled_names_still_resolve(self):
+        """A session still running the pre-rename client catalog sends the
+        doubled wire name (`memory_memory_remember`): the daemon restarts
+        before the client hosts restart, and the alias keeps those
+        sessions' tools landing until they do (DV-792)."""
         result = self.state.call_tool_unshimmed(
             "memory_memory_remember",
-            {"content": "the fleet runs Debian 13", "source": "fact"},
+            {"content": "a mid-flight session's fact", "source": "fact"},
             app="opencode",
             authorized=True,
         )
@@ -1587,7 +1628,7 @@ class DeferredFactsFetchTests(DaemonStateTest):
 
     def test_a_forgotten_fact_drops_out_of_the_fetch(self):
         self._defer()
-        self.state.call_tool("memory_forget", {"table": "agent_memory", "id": "m2"}, app="test")
+        self.state.call_tool("forget", {"table": "agent_memory", "id": "m2"}, app="test")
         result = self._kb(conversation_id="conv-1")
         self.assertEqual([fact["id"] for fact in result["facts"]], ["m3"])
 
@@ -1921,7 +1962,7 @@ class SessionFactsGateTests(DaemonStateTest):
 
     def test_the_store_s_own_tools_pass_and_do_not_spend_the_hold(self):
         self.store.session_facts_defer("conv-1", "cursor", "example", ["m1"])
-        self.assertFalse(self._moment("mcp", "MCP:memory_recall")["held"])
+        self.assertFalse(self._moment("mcp", "MCP:recall")["held"])
         self.assertTrue(self._moment("tool", "Grep")["held"])
 
     def test_another_server_s_mcp_tool_is_held(self):

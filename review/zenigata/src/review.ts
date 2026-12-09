@@ -109,7 +109,7 @@ Body:
 ${input.body}
 
 Before you judge the diff, recall at least once with your memory tools —
-memory_memory_recall ("review corrections", scoped to the worktree you
+memory_recall ("review corrections", scoped to the worktree you
 sit in) — and weigh the corrections stored for this repository; a failed
 or empty recall changes nothing.
 ${

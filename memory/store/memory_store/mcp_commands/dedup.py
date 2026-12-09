@@ -161,7 +161,7 @@ def mark_checked(ctx: ToolContext, args: MarkCheckedInput) -> dict:
 
 COMMANDS = commands(
     Command(
-        name="memory_find_duplicates",
+        name="find_duplicates",
         description=(
             "Duplicate-candidate pairs over the deliberate memory pool, "
             "strongest first, grouped into clusters. A cluster is a chain: "
@@ -175,7 +175,7 @@ COMMANDS = commands(
         handle=find_duplicates,
     ),
     Command(
-        name="memory_mark_checked",
+        name="mark_checked",
         description=(
             "Record the verdict for a duplicate-candidate pair so it stops "
             "re-flagging: duplicate (merge via memory_update + memory_forget), "

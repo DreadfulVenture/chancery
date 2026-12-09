@@ -231,11 +231,11 @@ LADDER_OUTCOME_TURNS = 6
 # clients cannot accidentally widen the set.
 COMPLIANCE_PULL_TOOLS = frozenset(
     {
-        "memory_recall",
-        "memory_get",
-        "memory_list",
-        "memory_find_conversations",
-        "memory_find_duplicates",
+        "recall",
+        "get",
+        "list",
+        "find_conversations",
+        "find_duplicates",
         "knowledge_read",
         "rule_recall",
     }
@@ -475,7 +475,7 @@ def _write_cursor_tool_hooks(cursor_hooks_path: str, hook_command: str, matchers
 # absent from the schemas below so no client can offer one.
 TOOLS_WITH_APP = frozenset(
     {
-        "memory_remember",
+        "remember",
         "entity_save",
         "entity_merge",
         "entity_observe",
@@ -506,10 +506,10 @@ TOOLS_WITH_APP = frozenset(
 # for every later lookup.
 WRITE_TOOLS = frozenset(
     {
-        "memory_remember",
-        "memory_update",
-        "memory_forget",
-        "memory_mark_checked",
+        "remember",
+        "update",
+        "forget",
+        "mark_checked",
         "persona_codify",
         "persona_update",
         "persona_reinforce",
@@ -583,9 +583,7 @@ OBSERVATION_LABELS = frozenset({"fact", "insight", "decision", "task"})
 # parent session id to claim as its own. memory_list's own rows carry no
 # session id today, but it stays in the set so the redaction follows what
 # a read returns if that ever changes.
-LINEAGE_REDACT_READS = frozenset(
-    {"memory_recall", "memory_list", "memory_find_conversations", "memory_get"}
-)
+LINEAGE_REDACT_READS = frozenset({"recall", "list", "find_conversations", "get"})
 
 UNANCHORED_WRITE_MESSAGE = (
     "refused: this conversation does not trace to a human-started session "
@@ -876,7 +874,7 @@ class MCPEndpoint:
 # Every other tool strips it.
 SESSION_KEEPERS = frozenset(
     {
-        "memory_remember",
+        "remember",
         "knowledge_read",
         "tool_rule_add",
         "tool_rule_promote",
@@ -1446,7 +1444,7 @@ class DaemonState:
             cls = "unanchored"
         else:
             cls = {"human": "human", "agent": "unanchored"}.get(connection_initiator, "absent")
-        if name == "memory_remember":
+        if name == "remember":
             if cls in ("unanchored", "absent"):
                 label = (arguments.get("source") or "").strip() or "fact"
                 if label not in OBSERVATION_LABELS:
@@ -1538,7 +1536,7 @@ class DaemonState:
                 arguments["app"] = app
             if name not in SESSION_KEEPERS:
                 arguments.pop("conversation_id", None)
-            if not (name == "memory_remember" or name in ENTITY_WRITE_TOOLS):
+            if not (name == "remember" or name in ENTITY_WRITE_TOOLS):
                 arguments.pop("initiator", None)
             try:
                 parsed = command.model.model_validate(arguments)

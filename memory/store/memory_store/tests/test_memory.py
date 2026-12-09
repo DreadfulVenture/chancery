@@ -41,7 +41,7 @@ class RememberTests(unittest.TestCase):
     def test_remember_compound_source(self):
         with stub_repo("example"):
             result = self.h.call(
-                "memory_remember",
+                "remember",
                 app="test",
                 content="deploy-dev enforces pr-<number> branch names",
                 source="convention",
@@ -56,7 +56,7 @@ class RememberTests(unittest.TestCase):
         # resolved, not only the name.
         with stub_repo("example", step="remote"):
             self.h.call(
-                "memory_remember",
+                "remember",
                 app="test",
                 conversation_id="ses_type1",
                 content="a typed write",
@@ -72,40 +72,40 @@ class RememberTests(unittest.TestCase):
     def test_remember_past_the_injection_budget_says_so(self):
         # Consolidating duplicates is what pushes rows over, and the loss
         # happens on every later recall rather than on this call.
-        result = self.h.call("memory_remember", app="test", content="x" * 1500, source="insight")
+        result = self.h.call("remember", app="test", content="x" * 1500, source="insight")
         self.assertEqual(result["over_budget"], {"chars": 1500, "budget": MAX_MEMORY_CHARS})
         self.assertIn("drop the middle", result["hint"])
 
     def test_remember_within_budget_is_silent(self):
-        result = self.h.call("memory_remember", app="test", content="x" * 900, source="insight")
+        result = self.h.call("remember", app="test", content="x" * 900, source="insight")
         self.assertNotIn("over_budget", result)
         self.assertNotIn("hint", result)
 
     def test_remember_rejects_unknown_label(self):
         with self.assertRaises(ToolError):
-            self.h.call("memory_remember", app="test", content="x", source="vibes")
+            self.h.call("remember", app="test", content="x", source="vibes")
 
     def test_a_remembered_row_moves_the_deliberate_watermark(self):
         """deliberate_writes counts rows newer than a watermark, and counts
         them of timestamp. An unstamped row is invisible there, so a writer
         keyed on the watermark would not see the row it asked for."""
-        self.h.call("memory_remember", app="test", content="an earlier finding", source="insight")
+        self.h.call("remember", app="test", content="an earlier finding", source="insight")
         baseline = self.store.deliberate_writes()["watermark"]
         self.assertTrue(baseline, "a stored row has to move the watermark off empty")
-        self.h.call("memory_remember", app="test", content="a durable finding", source="insight")
+        self.h.call("remember", app="test", content="a durable finding", source="insight")
         after = self.store.deliberate_writes(baseline)
         self.assertEqual(after["count"], 1)
         self.assertGreater(after["watermark"], baseline)
 
     def test_forget_tombstoned_then_get_reports_tombstone(self):
         with stub_repo("example"):
-            created = self.h.call("memory_remember", app="test", content="temp fact", source="fact")
-        self.h.call("memory_forget", table="working_memory", id=created["id"])
+            created = self.h.call("remember", app="test", content="temp fact", source="fact")
+        self.h.call("forget", table="working_memory", id=created["id"])
         row = self.store.conn.execute(
             "SELECT 1 FROM working_memory WHERE id = ?", (created["id"],)
         ).fetchone()
         self.assertIsNone(row)
-        result = self.h.call("memory_get", id=created["id"])
+        result = self.h.call("get", id=created["id"])
         self.assertFalse(result["found"])
         self.assertTrue(result["tombstoned"])
 
@@ -118,13 +118,13 @@ class RememberTests(unittest.TestCase):
             ("persona_rules", "persona_update"),
         ):
             with self.subTest(table=table), self.assertRaisesRegex(ToolError, owner):
-                self.h.call("memory_forget", table=table, id="1")
+                self.h.call("forget", table=table, id="1")
             self.assertFalse(self.store.is_tombstoned(table, "1"))
         with self.assertRaisesRegex(ToolError, "unsupported table"):
-            self.h.call("memory_forget", table="session", id="1")
+            self.h.call("forget", table="session", id="1")
 
     def test_forget_schema_lists_the_memory_tables(self):
-        command = next(c for c in ALL_COMMANDS if c.name == "memory_forget")
+        command = next(c for c in ALL_COMMANDS if c.name == "forget")
         self.assertEqual(
             command.json_schema()["properties"]["table"]["enum"],
             ["working_memory", "agent_memory", "episodic_memory"],
@@ -169,7 +169,7 @@ class SimilarityWarningTests(unittest.TestCase):
         ):
             with stub_repo("example"):
                 self.first = self.h.call(
-                    "memory_remember",
+                    "remember",
                     app="test",
                     content="never deploy without the deploy word from the operator",
                     source="correction",
@@ -192,7 +192,7 @@ class SimilarityWarningTests(unittest.TestCase):
             side_effect=lambda texts, origin=None: [self._vec(t) for t in texts],
         ):
             with stub_repo("example"):
-                return self.h.call("memory_remember", app="test", content=content, **kwargs)
+                return self.h.call("remember", app="test", content=content, **kwargs)
 
     def test_warn_only_write_always_succeeds(self):
         result = self._remember(
@@ -247,7 +247,7 @@ class SimilarityWarningTests(unittest.TestCase):
             hermetic = Store(Path(tmp2) / "h.db")
         try:
             h = harness.Harness(hermetic, "testbox")
-            result = h.call("memory_remember", app="test", content="anything at all", source="fact")
+            result = h.call("remember", app="test", content="anything at all", source="fact")
             self.assertEqual(result["similar_to"], [])
         finally:
             hermetic.close()
@@ -300,7 +300,7 @@ class SimilarityWarningTests(unittest.TestCase):
             mock.patch("fastembed.TextEmbedding", return_value=embedder),
             stub_repo("example"),
         ):
-            self.h.call("memory_remember", app="test", content=content, source="correction")
+            self.h.call("remember", app="test", content=content, source="correction")
         # Up to this point: upsert-capture + remember-check + pool — all
         # through the real store.embed with its cache. Distinct contents
         # infer once each; identical content must not reappear.
@@ -308,7 +308,7 @@ class SimilarityWarningTests(unittest.TestCase):
         # The second remember-check with identical content must be served
         # from the cache: no new model call for that text.
         self.h.call(
-            "memory_remember", app="test", content=content + " verbatim repeat", source="correction"
+            "remember", app="test", content=content + " verbatim repeat", source="correction"
         )
         # The new content differs, so it embeds once (upsert + check share
         # the cache); the OLD content is only ever seen if pool fallback
@@ -323,7 +323,7 @@ class UpdateTests(unittest.TestCase):
         self.h = harness.Harness(self.store, "testbox")
         with stub_repo("example"):
             self.created = self.h.call(
-                "memory_remember",
+                "remember",
                 app="test",
                 content="The operator prefers branches prefixed with operator/",
                 source="preference",
@@ -341,12 +341,12 @@ class UpdateTests(unittest.TestCase):
         ).fetchone()
 
     def test_update_past_the_injection_budget_says_so(self):
-        result = self.h.call("memory_update", id=self.created["id"], content="x" * 1500)
+        result = self.h.call("update", id=self.created["id"], content="x" * 1500)
         self.assertEqual(result["over_budget"], {"chars": 1500, "budget": MAX_MEMORY_CHARS})
         self.assertIn("drop the middle", result["hint"])
 
     def test_update_within_budget_is_silent(self):
-        result = self.h.call("memory_update", id=self.created["id"], content="x" * 900)
+        result = self.h.call("update", id=self.created["id"], content="x" * 900)
         self.assertNotIn("over_budget", result)
         self.assertNotIn("hint", result)
 
@@ -363,7 +363,7 @@ class UpdateTests(unittest.TestCase):
             }
         )
         with self.assertRaises(ToolError) as refused:
-            self.h.call("memory_update", id="ep1", content="the agent proposed shipping it")
+            self.h.call("update", id="ep1", content="the agent proposed shipping it")
         self.assertIn("episodic summary", str(refused.exception))
         self.assertIn("memory_forget", str(refused.exception))
         self.assertEqual(
@@ -375,12 +375,12 @@ class UpdateTests(unittest.TestCase):
 
     def test_an_id_in_neither_tier_still_says_not_found(self):
         with self.assertRaises(ToolError) as refused:
-            self.h.call("memory_update", id="nope", content="x")
+            self.h.call("update", id="nope", content="x")
         self.assertIn("no working memory", str(refused.exception))
 
     def test_content_edit_keeps_the_id(self):
         result = self.h.call(
-            "memory_update",
+            "update",
             id=self.created["id"],
             content="The operator prefers branches prefixed with operator/, lowercase",
         )
@@ -395,7 +395,7 @@ class UpdateTests(unittest.TestCase):
         )
 
     def test_edit_preserves_untouched_provenance(self):
-        self.h.call("memory_update", id=self.created["id"], content="reworded")
+        self.h.call("update", id=self.created["id"], content="reworded")
         row = self._row()
         self.assertEqual(row["project"], "example")
         self.assertEqual(row["session_id"], self.setup_session_id)
@@ -403,30 +403,30 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(row["importance"], 0.7)
 
     def test_field_only_edit_is_not_swallowed_as_a_replay(self):
-        self.h.call("memory_update", id=self.created["id"], importance=0.9, veracity="stated")
+        self.h.call("update", id=self.created["id"], importance=0.9, veracity="stated")
         row = self._row()
         self.assertEqual(row["importance"], 0.9)
         self.assertEqual(row["veracity"], "stated")
 
     def test_relabel(self):
-        self.h.call("memory_update", id=self.created["id"], source="convention")
+        self.h.call("update", id=self.created["id"], source="convention")
         self.assertEqual(self._row()["source"], "convention")
 
     def test_rejects_unknown_label(self):
         with self.assertRaises(ToolError):
-            self.h.call("memory_update", id=self.created["id"], source="vibes")
+            self.h.call("update", id=self.created["id"], source="vibes")
 
     def test_rejects_empty_content(self):
         with self.assertRaises(ToolError):
-            self.h.call("memory_update", id=self.created["id"], content="   ")
+            self.h.call("update", id=self.created["id"], content="   ")
 
     def test_rejects_empty_edit(self):
         with self.assertRaises(ToolError):
-            self.h.call("memory_update", id=self.created["id"])
+            self.h.call("update", id=self.created["id"])
 
     def test_rejects_unknown_row(self):
         with self.assertRaises(ToolError):
-            self.h.call("memory_update", id="mffff000000000000", content="x")
+            self.h.call("update", id="mffff000000000000", content="x")
 
     def test_a_straggler_edit_ships_the_row_stamp(self):
         # The straggler route edits working_memory and emits a memory
@@ -449,7 +449,7 @@ class UpdateTests(unittest.TestCase):
             queue_dir=str(queue_dir),
         )
         straggler = harness.Harness(self.store, "testbox", sync=sync)
-        straggler.call("memory_update", id="mT1", source="convention")
+        straggler.call("update", id="mT1", source="convention")
         record = json.loads((queue_dir / "outbound.jsonl").read_text(encoding="utf-8"))
         self.assertEqual(record["kind"], "memory")
         self.assertEqual(record["payload"]["captured_by"], "doyle")

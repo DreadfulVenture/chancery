@@ -242,10 +242,10 @@ const MEMORY_MARKER = "zt-accept-memory-correction";
 
 // The memory door's RPC side: the same by-hand streamable-HTTP shape the
 // forge door uses, with the daemon's real tool names. The daemon serves
-// the memory tools under names the decorate-free canonical form carries
-// (`memory_recall`); the opencode serve mounts them as
-// `<server>_<tool>` (`memory_memory_...`) and the RPC calls arrive with
-// the canonical name stripped by the client.
+// the memory tools under decorate-free canonical names (`recall`);
+// opencode's catalog prefixes the server's name onto them
+// (`memory_recall`) and the RPC calls arrive with the canonical name
+// stripped by the client.
 function handleMemoryMcp(
   req: IncomingMessage,
   res: ServerResponse,
@@ -292,7 +292,7 @@ function handleMemoryMcp(
       result: {
         tools: [
           {
-            name: "memory_recall",
+            name: "recall",
             description: "Search the fake memory store",
             inputSchema: {
               type: "object",
@@ -306,7 +306,7 @@ function handleMemoryMcp(
             },
           },
           {
-            name: "memory_remember",
+            name: "remember",
             description: "Store one observation in the fake memory store",
             inputSchema: {
               type: "object",
@@ -325,7 +325,7 @@ function handleMemoryMcp(
   }
   if (rpc.method === "tools/call") {
     const name = rpc.params?.name ?? "";
-    if (name !== "memory_recall" && name !== "memory_remember") {
+    if (name !== "recall" && name !== "remember") {
       json(res, 200, {
         jsonrpc: "2.0",
         id: rpc.id,
@@ -343,7 +343,7 @@ function handleMemoryMcp(
       },
     });
     const text =
-      name === "memory_recall"
+      name === "recall"
         ? JSON.stringify({
             status: "ok",
             count: 1,

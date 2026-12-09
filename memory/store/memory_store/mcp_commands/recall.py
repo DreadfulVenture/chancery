@@ -352,7 +352,7 @@ def get(ctx: ToolContext, args: GetInput) -> dict:
 
 COMMANDS = commands(
     Command(
-        name="memory_recall",
+        name="recall",
         description=(
             "Search the judged tiers: deliberate memories and episodic "
             "summaries, head+tail elided at 1200 chars (truncated: true) "
@@ -366,7 +366,7 @@ COMMANDS = commands(
         handle=recall,
     ),
     Command(
-        name="memory_find_conversations",
+        name="find_conversations",
         description=(
             "Which raw conversations match a query — one pointer per "
             "session (matched turn count, time span, first-line preview), "
@@ -378,7 +378,7 @@ COMMANDS = commands(
         handle=find_conversations,
     ),
     Command(
-        name="memory_list",
+        name="list",
         description=(
             "Inventory over metadata — no content rows. Default view: the "
             "judged tiers (deliberate memories; episodic summaries with "
@@ -393,7 +393,7 @@ COMMANDS = commands(
         handle=list_rows,
     ),
     Command(
-        name="memory_get",
+        name="get",
         description=(
             "Fetch one record by id: full row with veracity/tier framing. "
             "recall is query-based and cannot match ids, so use this to "

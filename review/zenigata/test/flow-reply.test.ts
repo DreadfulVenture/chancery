@@ -155,7 +155,7 @@ describe("reply flow", () => {
     );
     expect(replyPrompt?.text).toContain(SEEDED_POSTED_BODY);
     expect(replyPrompt?.text).toContain("why is this blocking");
-    expect(replyPrompt?.text).toContain("memory_memory_remember");
+    expect(replyPrompt?.text).toContain("memory_remember");
     expect(replyPrompt?.text).toContain(
       "Their reply's login is in the allowed logins",
     );
@@ -638,7 +638,7 @@ describe("reply flow", () => {
     // DV-626: the store is the session's own tool action, scoped by its
     // own seat; the prompt states the content's shape and keeps the
     // JSON out of it.
-    expect(prompt?.text).toContain("memory_memory_remember");
+    expect(prompt?.text).toContain("memory_remember");
     expect(prompt?.text).toContain(
       'source "fact" | "insight" | "decision" | "task"',
     );

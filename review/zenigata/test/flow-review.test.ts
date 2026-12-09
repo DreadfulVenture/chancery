@@ -698,7 +698,7 @@ describe("review flow", () => {
     // DV-626: the prompt no longer renders recalled corrections (the
     // server gateway is retired); it tells the session to recall the
     // repository's stored corrections through its own memory tools.
-    expect(prompt).toContain("memory_memory_recall");
+    expect(prompt).toContain("memory_recall");
     expect(prompt).not.toContain("Corrections previously stored");
   });
 

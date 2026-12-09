@@ -30,7 +30,7 @@ _PUNCTUATION = "(){};`,!<>$"
 
 # Command events match command keys; MCP events match MCP keys. An MCP
 # tool name is an opaque identifier matched whole — no tokenization, no
-# subsequence: `memory_remember` never fires for `memory_recall`.
+# subsequence: `remember` never fires for `recall`.
 
 
 def tokenize(command: str) -> list[str]:
@@ -71,14 +71,35 @@ def mcp_matches(tool_name: str, key: list[str]) -> bool:
 
 
 # Clients decorate MCP tool names with the serving server's name
-# (opencode exposes this daemon's memory_remember as memory_memory_
-# remember). The alias is per client, derived from its actual surface —
-# a client that decorates differently gets its own entry, and the
-# canonical key in the registry stays the tool's own name.
+# (opencode exposes this daemon's remember as memory_remember). The alias
+# is per client, derived from its actual surface — a client that decorates
+# differently gets its own entry, and the canonical key in the registry
+# stays the tool's own name.
 MCP_NAME_PREFIXES = {
     "opencode": "memory_",
-    # Cursor's own prefix, carrying no server key (`MCP:memory_recall`).
+    # Cursor's own prefix, carrying no server key (`MCP:recall`).
     "cursor": "MCP:",
+}
+
+# The memory family's pre-rename canonical names (DV-792): the tools were
+# canonically memory_* and opencode's decoration doubled them, so the
+# catalog showed memory_memory_remember while every prose surface taught
+# memory_remember. The rename left the old names behind as aliases — a
+# session still running the pre-rename client catalog (a deploy restarts
+# the daemon before the client hosts, and the restart contract keeps
+# those sessions serving) and any caller that learned the old names keep
+# resolving. No current canonical name starts with the opencode prefix,
+# so a decorated wire name strips to exactly one canonical.
+MCP_NAME_ALIASES = {
+    "memory_remember": "remember",
+    "memory_update": "update",
+    "memory_forget": "forget",
+    "memory_recall": "recall",
+    "memory_list": "list",
+    "memory_get": "get",
+    "memory_find_conversations": "find_conversations",
+    "memory_find_duplicates": "find_duplicates",
+    "memory_mark_checked": "mark_checked",
 }
 
 
@@ -88,14 +109,20 @@ def canonical_mcp_name(app: str, decorated: str, known: frozenset[str] = frozens
     canonical, so a client whose prefix is missing from
     MCP_NAME_PREFIXES never matches an mcp binding, without a word.
 
-    `known` (the daemon's own canonical tool names) breaks the one real
-    ambiguity: this server's tools are named memory_*, and opencode
-    decorates with the server name, so a wire name can itself start with
-    the prefix without being decorated. A name that already IS canonical
-    passes through; anything else loses one prefix."""
+    `known` (the daemon's own canonical tool names) decides whether a
+    stripped form is itself a name: a current canonical passes through,
+    anything else loses one prefix, and a stripped form that is a
+    pre-rename canonical resolves through MCP_NAME_ALIASES. The same
+    alias check answers a verbatim old name from a client with no known
+    decoration."""
     if decorated in known:
         return decorated
     prefix = MCP_NAME_PREFIXES.get(app, "")
     if prefix and decorated.startswith(prefix):
-        return decorated[len(prefix) :]
+        stripped = decorated[len(prefix) :]
+        if stripped in MCP_NAME_ALIASES:
+            return MCP_NAME_ALIASES[stripped]
+        return stripped
+    if decorated in MCP_NAME_ALIASES:
+        return MCP_NAME_ALIASES[decorated]
     return decorated
