@@ -17,7 +17,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { withDaemon, queued, SILENT } from "./harness.ts";
-import { originRecord as directorOriginRecord } from "../../../coordinate/director/director.ts";
+import {
+  dispatchLineageRecord,
+  originRecord as directorOriginRecord,
+} from "../../../coordinate/director/director.ts";
 import { originRecord as runtimeOriginRecord } from "../../../review/zenigata/src/origin.ts";
 
 test("the origin contract: both producers' records register as agent-side lineage", async () => {
@@ -96,6 +99,52 @@ test("the origin contract: both producers' records register as agent-side lineag
         );
         assert.ok(capture, "capture proceeds as before");
         assert.equal(capture.initiator, "human");
+      }
+    },
+  );
+});
+
+test("the dispatch-filed lineage line matches the client's own registration", async () => {
+  await withDaemon(
+    () => SILENT,
+    async ({ fire, sessionHooks, sessions }) => {
+      // The client's record, filed from the origin stamp at the worker's
+      // first prompt.
+      sessions.set("s-worker", {
+        metadata: { chancery_origin: directorOriginRecord("ses-director") },
+      });
+      await fire(sessionHooks, "prompt", {
+        sessionID: "s-worker",
+        prompt: { text: "the dispatched worker's brief" },
+      });
+      const clientLine = queued().find(
+        (line) =>
+          line.kind === "session" && line.conversation_id === "s-worker",
+      );
+      assert.ok(clientLine, "the client's registration parsed and queued");
+      // The dispatch's own record, filed at create time. The registry
+      // fields must agree: the drain applies either line to the same row,
+      // and drift between the two producers would break the backfill the
+      // other writer relies on.
+      const dispatchLine = dispatchLineageRecord({
+        conversationID: "s-worker",
+        parentID: "ses-director",
+        cwd: "/tmp/worktree-a",
+        app: "opencode",
+      });
+      const drainFields = [
+        "kind",
+        "conversation_id",
+        "parent_conversation_id",
+        "initiator",
+        "app",
+      ] as const;
+      for (const key of drainFields) {
+        assert.equal(
+          dispatchLine[key],
+          (clientLine as Record<string, unknown>)[key],
+          key,
+        );
       }
     },
   );

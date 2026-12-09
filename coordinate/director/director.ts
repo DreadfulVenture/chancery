@@ -149,6 +149,7 @@ import type { HostContext } from "./types.ts";
 import { makeWorktreeTools } from "./worktree.ts";
 
 export { originRecord, mailEnvelope } from "./stamps.ts";
+export { dispatchLineageLeg, dispatchLineageRecord } from "./lineage.ts";
 export { autoWatchBranch } from "./auto-watch.ts";
 export type { WatchReply } from "./auto-watch.ts";
 export {

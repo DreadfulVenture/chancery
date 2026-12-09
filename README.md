@@ -241,6 +241,17 @@ every other skill is the same bytes in both trees.
   `~/.config/opencode/commands`. Overlay `opencodeConfig.<system>`, and place the files its `instructions` list watches:
   the contract at `~/.local/services/memory/contract.md` and the rules under `~/.local/services/chancery/rules/`. The
   daemon renders the floor at `memory-floor.md` in `MEMORY_DATA_DIR` itself.
+- **The restart contract.** Every memory deploy lands in two restarts, and the order matters. The daemon reads its code
+  and its `MEMORY_DAEMON_TOKEN` once at process start, so a rebuilt package on disk stays inert until the daemon service
+  restarts; a daemon that launched before the credential was materialized refuses every write and drops every capture
+  line it drains, naming each dropped line in its own log, until it does. OpenCode loads its plugins and builds the
+  memory MCP URL once per host process, so a running host serves the client it launched with and the credential its
+  launch environment carried. The plugin's MCP heal re-registers the server after a daemon restart (the tool list
+  returns inside the session's next prompt), but the heal cannot read a credential the process environment never had: a
+  host minted before the token existed keeps serving the memory reads while every write refuses and the drain drops its
+  queued lines, until OpenCode restarts. A director dispatch runs its worker inside the hosting process, so the worker's
+  write surface is exactly the host's. After any memory deploy the restarts run first, and one deliberate write from a
+  live session is the verification before calling it landed.
 - **The Cursor wiring.** Run `bin/memory-store-cursor-register` after every deploy. It merges the MCP server into
   `~/.cursor/mcp.json` and the conversation hooks into `~/.cursor/hooks.json`, touching only its own keys, since both
   files are shared with everything else installed. It defaults to `--cursor-dir ~/.cursor` and the daemon's default

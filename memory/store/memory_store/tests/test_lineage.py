@@ -748,5 +748,172 @@ class CaptureAndLearningTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in taken], ["m-human"])
 
 
+class DispatchedWorkRoundTripTests(unittest.TestCase):
+    """The dispatched session's write round trip, walked once end to end
+    through the real entry points: the dispatch-filed registration line
+    through the drain, the class the registry answers, a deliberate write
+    through the daemon's gate, and the linked row read back. The
+    resolution tests above cover the walk in isolation; this one pins the
+    chain a dispatched session is required to satisfy."""
+
+    def setUp(self):
+        self.fixture = LineageFixture()
+        self.store = self.fixture.store
+        self.state = self.fixture.state
+        self.sync = SyncClient(
+            self.store,
+            "http://hub.invalid",
+            "test-machine",
+            queue_dir=self.fixture.queue_dir,
+        )
+
+    def tearDown(self):
+        self.store.close()
+
+    def _capture_path(self) -> str:
+        return os.path.join(self.fixture.queue_dir, "capture.jsonl")
+
+    def _queue_session_line(self, turn: dict, token: str = "") -> None:
+        record = {**turn} if not token else {**turn, "token": token}
+        with open(self._capture_path(), "a") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    def _drain(self, token: str = "round-trip-secret") -> dict:
+        with mock.patch.object(self.store, "embed", side_effect=lambda *args, **kwargs: [0.0]):
+            return drain_captures(
+                self.store,
+                self.sync,
+                self.fixture.queue_dir,
+                machine_id="test-machine",
+                write_token=token,
+            )
+
+    def test_a_dispatch_line_drains_to_driven_and_a_write_lands_linked(self):
+        self.store.get_or_create_session(
+            "test-machine", "test", "ses-director-1", initiator="human"
+        )
+        self._queue_session_line(
+            {
+                "kind": "session",
+                "conversation_id": "ses-worker-1",
+                "parent_conversation_id": "ses-director-1",
+                "app": "test",
+                "cwd": self.fixture.tmp,
+                "initiator": "agent",
+                "ts": 1,
+            },
+            token="round-trip-secret",
+        )
+        result = self._drain()
+        self.assertEqual(result["drained"], 1)
+        # The registry holds the dispatched worker under its director, and
+        # the class the write gate reads is driven — the full write surface.
+        row = self.store.conn.execute(
+            "SELECT initiator, parent_session_id FROM session "
+            "WHERE machine = 'test-machine' AND tool = 'test' "
+            "AND client_conversation_id = 'ses-worker-1'"
+        ).fetchone()
+        self.assertEqual(row["initiator"], "agent")
+        self.assertIsNotNone(row["parent_session_id"])
+        parent = self.store.conn.execute(
+            "SELECT client_conversation_id FROM session WHERE id = ?",
+            (row["parent_session_id"],),
+        ).fetchone()
+        self.assertEqual(parent["client_conversation_id"], "ses-director-1")
+        self.assertEqual(
+            self.store.conversation_class("test-machine", "test", "ses-worker-1"),
+            "driven",
+        )
+        # The write through the daemon's gate lands on that row in the
+        # agent's voice.
+        self.fixture.call(
+            "memory_remember",
+            {
+                "content": "the dispatched worker's finding",
+                "source": "fact",
+                "conversation_id": "ses-worker-1",
+                "cwd": self.fixture.tmp,
+            },
+            connection_initiator="human",
+        )
+        written = self.store.conn.execute(
+            "SELECT a.content, a.source, a.author_type "
+            "FROM agent_memory a JOIN session s ON s.id = a.session_id "
+            "WHERE s.client_conversation_id = 'ses-worker-1'"
+        ).fetchall()
+        self.assertEqual(len(written), 1)
+        self.assertEqual(written[0]["content"], "the dispatched worker's finding")
+        self.assertEqual(written[0]["source"], "fact")
+        self.assertEqual(written[0]["author_type"], "agent")
+
+    def test_a_tokenless_dispatch_line_refuses_and_the_registry_never_sees_it(self):
+        # The dispatch line without the deployment credential is dropped at
+        # the drain: no registry row, and a steering write from the same
+        # conversation resolves absent. The drain logs the drop; the store
+        # answer is what this test pins.
+        self.store.get_or_create_session(
+            "test-machine", "test", "ses-director-2", initiator="human"
+        )
+        self._queue_session_line(
+            {
+                "kind": "session",
+                "conversation_id": "ses-worker-2",
+                "parent_conversation_id": "ses-director-2",
+                "app": "test",
+                "cwd": self.fixture.tmp,
+                "initiator": "agent",
+                "ts": 1,
+            }
+        )
+        self._drain()
+        self.assertEqual(
+            self.store.conversation_class("test-machine", "test", "ses-worker-2"),
+            "absent",
+        )
+
+    def test_a_write_that_beats_the_registration_stays_refused_until_it_lands(self):
+        # The race the dispatch-filed line closes: a row the capture mirror
+        # created before the registration drained carries no stated
+        # initiator and no parent, so reads unanchored and refuses the
+        # steering write while the line sits queued — until it drains and
+        # the parent and initiator backfill the row.
+        self.store.get_or_create_session("test-machine", "test", "ses-worker-3")
+        self.assertEqual(
+            self.store.conversation_class("test-machine", "test", "ses-worker-3"),
+            "unanchored",
+        )
+        with self.assertRaises(ToolError) as caught:
+            self.fixture.call(
+                "memory_remember",
+                {
+                    "content": "a rule the worker tried to steer with",
+                    "source": "rule",
+                    "conversation_id": "ses-worker-3",
+                },
+                connection_initiator="human",
+            )
+        self.assertIn("does not trace to a human", str(caught.exception))
+        self.store.get_or_create_session(
+            "test-machine", "test", "ses-director-3", initiator="human"
+        )
+        self._queue_session_line(
+            {
+                "kind": "session",
+                "conversation_id": "ses-worker-3",
+                "parent_conversation_id": "ses-director-3",
+                "app": "test",
+                "cwd": self.fixture.tmp,
+                "initiator": "agent",
+                "ts": 1,
+            },
+            token="round-trip-secret",
+        )
+        self._drain()
+        self.assertEqual(
+            self.store.conversation_class("test-machine", "test", "ses-worker-3"),
+            "driven",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

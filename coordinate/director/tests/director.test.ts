@@ -1,6 +1,15 @@
 // The director suite's the director tool family: registration, dispatch, steering, and the first mails.
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import plugin from "../director.ts";
 import {
   activations,
@@ -15,6 +24,22 @@ import {
   storedRows,
   waitFor,
 } from "./fakes.ts";
+
+// The console.error capture the degrade tests assert through: the named
+// logs are the degrade's surface, and the restore puts the console back
+// before the next test runs.
+function captureConsoleError(): { lines: string[]; restore: () => void } {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...parts: unknown[]) => {
+    lines.push(parts.map((part) => String(part)).join(" "));
+  };
+  return { lines, restore: () => (console.error = original) };
+}
+
+function restoreConsoleError(restore: () => void): void {
+  restore();
+}
 
 test("setup registers exactly the director tool family", async () => {
   const fixture = fakeContext();
@@ -112,6 +137,270 @@ test("dispatch derives the title from the brief and defaults the agent to build"
     assert.equal(fixture.created[0].title, "dv-3xx slice");
   } finally {
     await cleanup?.();
+  }
+});
+
+test("dispatch files the worker's lineage line into the deployment's memory queue", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "director-lineage-"));
+  const queueDir = join(tmp, "queue");
+  // The config path pins to the tmpdir: the fallback would otherwise read
+  // the runner's real client.json, whose app value would decide the line.
+  const env = {
+    MEMORY_QUEUE_DIR: queueDir,
+    MEMORY_DAEMON_TOKEN: "test-lineage-token",
+    MEMORY_CLIENT_CONFIG: join(tmp, "absent-client.json"),
+  };
+  const savedEnv = Object.fromEntries(
+    Object.keys(env).map((key) => [key, process.env[key]]),
+  );
+  Object.entries(env).forEach(([key, value]) => {
+    process.env[key] = value;
+  });
+  const savedApp = process.env.MEMORY_APP;
+  delete process.env.MEMORY_APP;
+  try {
+    const fixture = fakeContext();
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const dispatched = await dispatchWorker(fixture, {
+        directory: "/tmp/worktree-a",
+        brief: "do the slice work",
+      });
+      const lines = readFileSync(join(queueDir, "capture.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.equal(lines.length, 1);
+      const line = lines[0];
+      assert.equal(line.kind, "session");
+      assert.equal(line.conversation_id, dispatched.sessionID);
+      assert.equal(line.parent_conversation_id, "ses-director");
+      assert.equal(line.initiator, "agent");
+      assert.equal(line.app, "opencode");
+      assert.equal(line.cwd, "/tmp/worktree-a");
+      assert.equal(typeof line.ts, "number");
+      assert.equal(line.token, "test-lineage-token");
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    if (savedApp === undefined) delete process.env.MEMORY_APP;
+    else process.env.MEMORY_APP = savedApp;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("the lineage line reads the client.json fallback when the env names no queue", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "director-lineage-"));
+  const queueDir = join(tmp, "queue");
+  const configPath = join(tmp, "client.json");
+  writeFileSync(
+    configPath,
+    JSON.stringify({ queue_dir: queueDir, app: "example-app" }),
+  );
+  const savedConfig = process.env.MEMORY_CLIENT_CONFIG;
+  const savedEnvDir = process.env.MEMORY_QUEUE_DIR;
+  const savedApp = process.env.MEMORY_APP;
+  const savedToken = process.env.MEMORY_DAEMON_TOKEN;
+  process.env.MEMORY_CLIENT_CONFIG = configPath;
+  process.env.MEMORY_DAEMON_TOKEN = "fallback-token";
+  delete process.env.MEMORY_QUEUE_DIR;
+  delete process.env.MEMORY_APP;
+  try {
+    const fixture = fakeContext();
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const dispatched = await dispatchWorker(fixture, {
+        directory: "/tmp/worktree-a",
+        brief: "do the slice work",
+      });
+      const line = JSON.parse(
+        readFileSync(join(queueDir, "capture.jsonl"), "utf8"),
+      );
+      assert.equal(line.conversation_id, dispatched.sessionID);
+      assert.equal(line.parent_conversation_id, "ses-director");
+      assert.equal(line.app, "example-app");
+      // The credential rides the line from its own point-of-use read, not
+      // from any struct the surface hands around.
+      assert.equal(line.token, "fallback-token");
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    if (savedConfig === undefined) delete process.env.MEMORY_CLIENT_CONFIG;
+    else process.env.MEMORY_CLIENT_CONFIG = savedConfig;
+    if (savedEnvDir === undefined) delete process.env.MEMORY_QUEUE_DIR;
+    else process.env.MEMORY_QUEUE_DIR = savedEnvDir;
+    if (savedApp === undefined) delete process.env.MEMORY_APP;
+    else process.env.MEMORY_APP = savedApp;
+    if (savedToken === undefined) delete process.env.MEMORY_DAEMON_TOKEN;
+    else process.env.MEMORY_DAEMON_TOKEN = savedToken;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a deployment that names no memory queue degrades the lineage line to a named log", async () => {
+  const savedEnvDir = process.env.MEMORY_QUEUE_DIR;
+  const savedConfig = process.env.MEMORY_CLIENT_CONFIG;
+  const savedHome = process.env.HOME;
+  const homeless = join(
+    mkdtempSync(join(tmpdir(), "director-noqueue-")),
+    "home",
+  );
+  delete process.env.MEMORY_QUEUE_DIR;
+  delete process.env.MEMORY_CLIENT_CONFIG;
+  process.env.HOME = homeless;
+  try {
+    const fixture = fakeContext();
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const errors = captureConsoleError();
+      try {
+        const dispatched = await dispatchWorker(fixture, {
+          directory: "/tmp/worktree-a",
+          brief: "do the slice work",
+        });
+        assert.equal(dispatched.ok, true);
+        assert.equal(
+          existsSync(join(homeless, "local/services/memory")),
+          false,
+        );
+        assert.ok(
+          errors.lines.some((line) =>
+            /dispatch lineage line not filed for .+: the deployment names no memory queue/.test(
+              line,
+            ),
+          ),
+          `the degrade names itself: ${JSON.stringify(errors)}`,
+        );
+      } finally {
+        restoreConsoleError(errors.restore);
+      }
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    if (savedEnvDir === undefined) delete process.env.MEMORY_QUEUE_DIR;
+    else process.env.MEMORY_QUEUE_DIR = savedEnvDir;
+    if (savedConfig === undefined) delete process.env.MEMORY_CLIENT_CONFIG;
+    else process.env.MEMORY_CLIENT_CONFIG = savedConfig;
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(homeless, { recursive: true, force: true });
+  }
+});
+
+test("a host with no write credential files no line and degrades named", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "director-lineage-"));
+  const queueDir = join(tmp, "queue");
+  const savedEnvDir = process.env.MEMORY_QUEUE_DIR;
+  const savedConfig = process.env.MEMORY_CLIENT_CONFIG;
+  const savedToken = process.env.MEMORY_DAEMON_TOKEN;
+  const savedApp = process.env.MEMORY_APP;
+  process.env.MEMORY_QUEUE_DIR = queueDir;
+  process.env.MEMORY_CLIENT_CONFIG = join(tmp, "absent-client.json");
+  delete process.env.MEMORY_DAEMON_TOKEN;
+  delete process.env.MEMORY_APP;
+  try {
+    const fixture = fakeContext();
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const errors = captureConsoleError();
+      try {
+        const dispatched = await dispatchWorker(fixture, {
+          directory: "/tmp/worktree-a",
+          brief: "do the slice work",
+        });
+        assert.equal(dispatched.ok, true);
+        assert.equal(existsSync(join(queueDir, "capture.jsonl")), false);
+        assert.ok(
+          errors.lines.some((line) =>
+            /dispatch lineage line not filed for .+: this host's environment carries no MEMORY_DAEMON_TOKEN/.test(
+              line,
+            ),
+          ),
+          `the degrade names itself: ${JSON.stringify(errors)}`,
+        );
+      } finally {
+        restoreConsoleError(errors.restore);
+      }
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    if (savedEnvDir === undefined) delete process.env.MEMORY_QUEUE_DIR;
+    else process.env.MEMORY_QUEUE_DIR = savedEnvDir;
+    if (savedConfig === undefined) delete process.env.MEMORY_CLIENT_CONFIG;
+    else process.env.MEMORY_CLIENT_CONFIG = savedConfig;
+    if (savedToken === undefined) delete process.env.MEMORY_DAEMON_TOKEN;
+    else process.env.MEMORY_DAEMON_TOKEN = savedToken;
+    if (savedApp === undefined) delete process.env.MEMORY_APP;
+    else process.env.MEMORY_APP = savedApp;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a client.json that parses to null degrades to env-only with a named log", async () => {
+  // The literal null is valid JSON: the guard routes it to env-only the
+  // way the client's own config reader does, and the named log says the
+  // file was ignored — instead of the TypeError the unguarded read threw
+  // after the worker session stood.
+  const tmp = mkdtempSync(join(tmpdir(), "director-lineage-"));
+  const queueDir = join(tmp, "queue");
+  const configPath = join(tmp, "client.json");
+  writeFileSync(configPath, "null");
+  const savedEnv = {
+    MEMORY_QUEUE_DIR: process.env.MEMORY_QUEUE_DIR,
+    MEMORY_DAEMON_TOKEN: process.env.MEMORY_DAEMON_TOKEN,
+    MEMORY_CLIENT_CONFIG: process.env.MEMORY_CLIENT_CONFIG,
+    MEMORY_APP: process.env.MEMORY_APP,
+  };
+  process.env.MEMORY_QUEUE_DIR = queueDir;
+  process.env.MEMORY_DAEMON_TOKEN = "null-config-token";
+  process.env.MEMORY_CLIENT_CONFIG = configPath;
+  delete process.env.MEMORY_APP;
+  try {
+    const fixture = fakeContext();
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const errors = captureConsoleError();
+      try {
+        const dispatched = await dispatchWorker(fixture, {
+          directory: "/tmp/worktree-a",
+          brief: "do the slice work",
+        });
+        assert.equal(dispatched.ok, true);
+        const line = JSON.parse(
+          readFileSync(join(queueDir, "capture.jsonl"), "utf8"),
+        );
+        assert.equal(line.kind, "session");
+        assert.equal(line.app, "opencode");
+        assert.ok(
+          errors.lines.some((entry) =>
+            new RegExp(
+              "client.json at " +
+                configPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") +
+                " parses to null, not an object",
+            ).test(entry),
+          ),
+          `the unusable config names itself: ${JSON.stringify(errors.lines)}`,
+        );
+      } finally {
+        restoreConsoleError(errors.restore);
+      }
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
 
