@@ -78,7 +78,11 @@ restart it.
    carries the watch id to forget. The watcher mails this session when a run of the watched head reaches a terminal
    state — the outcome, the job states, and the failing job's log tail — so the event arrives as mail and this session
    never waits on CI in a shell. A `pr` watch dissolves itself when the pull request closes; a `branch` watch is
-   forgotten when the slice closes.
+   forgotten when the slice closes. When a review lands on a lane pull request — approved or not — the session reads the
+   full review body and its threads, then dispositions each substantive note in the same turn: fold the fix into a fix
+   round on the branch, open a follow-up ticket with the why, or drop the note with the why. The dispositions are
+   recorded in the run manifest (and on the ticket, when one opens work), and a merge-ready report names what the
+   review's notes became. An approval with no notes still gets the one-line disposition: read, nothing to act on.
 5. **Steer** with steer-worker: probe, unblock, or close out. When a slice closes (merged, abandoned, or superseded),
    verify the work and dispose its worktree as steer-worker describes; keep a worktree with an open PR until its pull
    request is ready to merge: every review owed has landed or the operator waives one, CI is green on the current head,
