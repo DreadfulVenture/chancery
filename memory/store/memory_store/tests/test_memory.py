@@ -19,13 +19,13 @@ from memory_store.store import EMBEDDING_DIM, MAX_MEMORY_CHARS, Store
 from memory_store.sync import SyncClient
 
 
-def stub_repo(name, step="remote"):
-    """Patch the resolution chain to a fixed verdict so tests don't touch
-    the filesystem. The handlers resolve it from the memory module's
-    namespace; the step rides along the way the real chain returns it."""
+def stub_repo(name, project_type="repo"):
+    """Patch the memoized pair accessor to a fixed verdict so tests don't
+    touch the filesystem. The handlers resolve it from the memory module's
+    namespace; the type rides along the way the real accessor returns it."""
     return mock.patch(
-        "memory_store.mcp_commands.memory.detect_project_resolution",
-        return_value=(name, step),
+        "memory_store.mcp_commands.memory.resolve_project_with_type",
+        return_value=(name, project_type),
     )
 
 
@@ -54,7 +54,7 @@ class RememberTests(unittest.TestCase):
         # The tool-carried cwd is one of the two write paths that resolve a
         # session: the row it registers records HOW the project was
         # resolved, not only the name.
-        with stub_repo("example", step="remote"):
+        with stub_repo("example", project_type="repo"):
             self.h.call(
                 "remember",
                 app="test",

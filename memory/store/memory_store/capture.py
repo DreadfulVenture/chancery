@@ -100,8 +100,10 @@ _project_cache: dict = {}
 def detect_project_resolution(cwd: str | None = None) -> tuple[str, str]:
     """Resolve the stable project key for `cwd` and name the step that won:
     (project, step), step one of 'remote', 'common-dir', 'basename' — or
-    ('', '') when given no directory. Worktree-safe: the common dir resolves
-    through the worktree's .git file to the main checkout.
+    ('', '') when there is nothing to resolve: no directory, or a
+    filesystem root (a root has no basename, so the terminal fallback
+    yields no name and gets no step). Worktree-safe: the common dir
+    resolves through the worktree's .git file to the main checkout.
 
     This process's own directory is never the answer. One daemon serves
     every session from cwd `/`, so resolving that for a turn whose client
@@ -147,7 +149,13 @@ def detect_project_resolution(cwd: str | None = None) -> tuple[str, str]:
                 return name, "common-dir"
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return os.path.basename(os.path.abspath(directory)), "basename"
+    # A filesystem root has no basename ('/'): the fallback produced no
+    # project, so it reports no step either — the session row reads
+    # unknown, never a made-up type for a name that does not exist.
+    name = os.path.basename(os.path.abspath(directory))
+    if not name:
+        return "", ""
+    return name, "basename"
 
 
 # The coarse type the session registry records, per chain step: remote and

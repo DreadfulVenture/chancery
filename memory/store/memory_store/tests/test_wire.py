@@ -92,19 +92,20 @@ class PersonaWireTests(unittest.TestCase):
 
 
 class ProjectPatchMixin:
-    """Patch the resolution chain in BOTH namespaces the tools reach it
-    through — tools' direct import (memory_remember) and capture's own
-    reference (resolve_project, used by rule_codify/memory_recall) — and
-    clear the resolution memo around the patch window. The patch returns
-    the chain's full verdict: the name and the step that won."""
+    """Patch the resolution in BOTH namespaces the tools reach it
+    through — tools' direct import of the pair accessor (memory_remember)
+    and capture's own chain reference (resolve_project, used
+    by rule_codify/memory_recall) — and clear the resolution memo around
+    the patch window. The capture patch returns the chain's full verdict:
+    the name and the step that won."""
 
     def patched_project(self, name="example"):
         capture._project_cache.clear()
         patchers = [
             mock.patch.object(
                 memory_commands,
-                "detect_project_resolution",
-                return_value=(name, "remote"),
+                "resolve_project_with_type",
+                return_value=(name, "repo"),
             ),
             mock.patch.object(
                 capture,
@@ -323,13 +324,13 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
         self.assertEqual(result["project"], "example")
 
     def test_remember_resolves_the_directory_it_was_given(self):
-        # The other tests stub the chain to a fixed name, which would pass
+        # The other tests stub the accessor to a fixed name, which would pass
         # even if the stamp ignored cwd entirely. Mapping the path to its own
         # basename is what shows the directory reaching the resolver.
         with mock.patch.object(
             memory_commands,
-            "detect_project_resolution",
-            side_effect=lambda cwd: (Path(cwd).name, "basename"),
+            "resolve_project_with_type",
+            side_effect=lambda cwd: (Path(cwd).name, "directory"),
         ):
             result = self.harness.call(
                 "remember",

@@ -190,6 +190,14 @@ class DetectProjectTests(unittest.TestCase):
         # 'unknown', which reads as a project name and matches the boost.
         self.assertEqual(detect_project("/"), "")
 
+    def test_a_filesystem_root_resolves_to_nothing(self):
+        # The basename of '/' is empty: the chain names no project and
+        # reports no step, so the session row reads unknown — matching
+        # project_type_of's promise, never the made-up 'directory' stamp
+        # an empty name on the basename step used to carry.
+        self.assertEqual(detect_project_resolution("/"), ("", ""))
+        self.assertEqual(resolve_project_with_type("/"), ("", ""))
+
     def test_terminal_fallback_is_a_basename_never_a_path(self):
         # DV-192's resolver clause: with no git identity reachable — no
         # remote, no common dir, not even a git repo — the terminal

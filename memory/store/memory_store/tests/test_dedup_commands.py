@@ -17,12 +17,12 @@ from memory_store.store import EMBEDDING_DIM, Store
 
 
 def stub_repo(name):
-    """Patch the resolution chain to a fixed verdict so tests don't touch
-    the filesystem. The handlers resolve it from the memory module's
-    namespace; the step rides along the way the real chain returns it."""
+    """Patch the memoized pair accessor to a fixed verdict so tests don't
+    touch the filesystem. The handlers resolve it from the memory module's
+    namespace; the type rides along the way the real accessor returns it."""
     return mock.patch(
-        "memory_store.mcp_commands.memory.detect_project_resolution",
-        return_value=(name, "remote"),
+        "memory_store.mcp_commands.memory.resolve_project_with_type",
+        return_value=(name, "repo"),
     )
 
 

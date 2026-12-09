@@ -19,7 +19,7 @@ import pydantic
 from pydantic import BaseModel, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from memory_store.capture import detect_project_resolution, project_type_of
+from memory_store.capture import resolve_project_with_type
 from memory_store.mcp_commands.command import Command, ToolContext, ToolError, commands
 from memory_store.store import MAX_MEMORY_CHARS, UNRECORDED_CONVERSATION
 
@@ -182,8 +182,7 @@ def remember(ctx: ToolContext, args: RememberInput) -> dict:
     label = (args.source or "").strip() or "fact"
     if label not in DELIBERATE_LABELS:
         raise ToolError(f"unknown source label {label!r}; use one of {sorted(DELIBERATE_LABELS)}")
-    project, step = detect_project_resolution(args.cwd) if args.cwd else ("", "")
-    project_type = project_type_of(step)
+    project, project_type = resolve_project_with_type(args.cwd)
     conversation_id = (args.conversation_id or "").strip() or None
     session_id = ctx.store.get_or_create_session(
         # The machine is this daemon's, always — even a contextless
