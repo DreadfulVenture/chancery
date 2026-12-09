@@ -139,6 +139,9 @@ export class SurfaceRoute {
         inputs.sessions,
         this.transcriptCache,
       ),
+      // The pending sweep's latest pass, as it rides /status: the page
+      // renders the rows the machine feed already carried.
+      pendingReviews: snapshot.pendingReviews,
       config: snapshot.config,
     };
     return json(c, JSON.stringify(page));

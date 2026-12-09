@@ -596,6 +596,15 @@ describe("status surface", () => {
     expect(page.droppedStarts).toEqual({ count: 0, starts: [] });
     expect(page.renderedAt).toEqual(expect.any(String));
     expect(page.uptime.listenPort).toBe(h.handle.port);
+    // The boot reconcile's pass rides unawaited; its summary lands on the
+    // feed once it reports. The empty boot's rows are empty.
+    await waitFor(
+      async () => (await fetchPage(h)).pendingReviews !== null,
+      15_000,
+    );
+    const afterPass = await fetchPage(h);
+    expect(afterPass.pendingReviews?.rows).toEqual([]);
+    expect(afterPass.pendingReviews?.syncedAt).not.toBe("");
   });
 
   it("the page feed answers the adapter's reachability, checked at each read", async () => {

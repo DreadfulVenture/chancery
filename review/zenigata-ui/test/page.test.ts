@@ -37,6 +37,7 @@ const page = (over: Partial<PageData> = {}): PageData => ({
   sessions: [],
   droppedStarts: { count: 0, starts: [] },
   runs: [],
+  pendingReviews: null,
   config: {
     listenPort: 0,
     allowedLogins: 1,
@@ -408,11 +409,12 @@ describe("the failed report", () => {
 });
 
 describe("the page's panels", () => {
-  it("the read arrives in order: health, running, runs, dropped, narration, config", () => {
+  it("the read arrives in order: health, running, pending, runs, dropped, narration, config", () => {
     const container = mount(pageTemplate(page()));
     const positions = [
       "Health",
       "Running now",
+      "Pending reviews",
       "Recent review runs",
       "Review starts a restart dropped",
       "Bot narration",
@@ -427,6 +429,7 @@ describe("the page's panels", () => {
   it("the honest empty states on a fresh boot", () => {
     const container = mount(pageTemplate(page()));
     expect(container.textContent).toContain("Nothing running right now.");
+    expect(container.textContent).toContain("No sweep pass has reported yet.");
     expect(container.textContent).toContain("No runs yet.");
     expect(container.textContent).toContain(
       "None. Every start the journal holds, settled.",
@@ -533,6 +536,98 @@ describe("the page's panels", () => {
     expect(text).toContain("zenigata-reviewer");
     expect(text).toContain("https://forge.invalid");
     expect(text).not.toContain("allowed repositories");
+  });
+});
+
+describe("the pending reviews panel", () => {
+  type PendingSummary = NonNullable<PageData["pendingReviews"]>;
+  type PendingRow = PendingSummary["rows"][number];
+
+  const pendingSummary = (
+    over: Partial<PendingSummary> = {},
+  ): PendingSummary => ({
+    syncedAt: "2026-11-16T10:55:00.000Z",
+    repos: 2,
+    failures: 0,
+    rows: [],
+    ...over,
+  });
+
+  const pendingRow = (over: Partial<PendingRow> = {}): PendingRow => ({
+    repo: "acme/widget",
+    pr: 3,
+    requestedBy: ["example-user"],
+    requestRowId: "341",
+    submittedAt: "2026-11-16T10:00:00.000Z",
+    status: "pending",
+    detail: "the pass's fire cap is full",
+    ...over,
+  });
+
+  it("a row renders the pull request, its requester, and its fire-or-skip state with the why", () => {
+    const container = mount(
+      pageTemplate(
+        page({ pendingReviews: pendingSummary({ rows: [pendingRow()] }) }),
+      ),
+    );
+    expect(
+      container.querySelector<HTMLAnchorElement>(
+        'td a[href="https://forge.invalid/acme/widget/pulls/3"]',
+      ),
+    ).toBeTruthy();
+    expect(container.textContent).toContain("example-user");
+    expect(container.querySelector("tbody .chip.warn")?.textContent).toBe(
+      "pending",
+    );
+    expect(container.textContent).toContain("the pass's fire cap is full");
+    expect(container.textContent).toContain("1h ago");
+  });
+
+  it("each state earns its own chip: fired runs green, blocked waits, unreadable refuses", () => {
+    const container = mount(
+      pageTemplate(
+        page({
+          pendingReviews: pendingSummary({
+            rows: [
+              pendingRow({
+                requestRowId: "a",
+                status: "fired",
+                detail: undefined,
+              }),
+              pendingRow({ requestRowId: "b", status: "blocked" }),
+              pendingRow({ requestRowId: "c", status: "unreadable" }),
+            ],
+          }),
+        }),
+      ),
+    );
+    const chips = [...container.querySelectorAll("tbody .chip")];
+    expect(chips.map((chip) => chip.className)).toEqual([
+      "chip ok",
+      "chip warn",
+      "chip bad",
+    ]);
+    expect(chips.map((chip) => chip.textContent)).toEqual([
+      "fired",
+      "blocked",
+      "unreadable",
+    ]);
+  });
+
+  it("an empty pass reads Nothing pending, with the pass's staleness in the fine print", () => {
+    const container = mount(
+      pageTemplate(page({ pendingReviews: pendingSummary() })),
+    );
+    expect(container.textContent).toContain("Nothing pending.");
+    expect(container.textContent).toContain("sweep pass");
+    expect(container.textContent).toContain("2 repos walked");
+  });
+
+  it("a pass whose reads refused says so in the fine print", () => {
+    const container = mount(
+      pageTemplate(page({ pendingReviews: pendingSummary({ failures: 1 }) })),
+    );
+    expect(container.textContent).toContain("1 refused");
   });
 });
 

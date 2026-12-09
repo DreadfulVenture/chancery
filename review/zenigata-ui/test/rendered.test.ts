@@ -72,6 +72,7 @@ const page = (renderedAt: string, over: Partial<PageData> = {}): PageData => ({
   ],
   droppedStarts: { count: 0, starts: [] },
   runs: [],
+  pendingReviews: null,
   config: {
     listenPort: 0,
     allowedLogins: 1,

@@ -9,6 +9,7 @@
  * consumes /page over the intake's HTTP surface and renders it.
  */
 
+import type { PendingSweepSummary } from "./pending-sweep.js";
 import type {
   SessionView,
   DroppedStartView,
@@ -141,5 +142,13 @@ export interface PageData {
   sessions: SessionLiveView[];
   droppedStarts: { count: number; starts: DroppedStartView[] };
   runs: RunDraftsView[];
+  /**
+   * The pending sweep's latest pass (DV-620): what the deployment still
+   * owes zenigata a verdict on, row per pull request. Rides /page as it
+   * rides /status — the page renders the rows the operator would
+   * otherwise only see in the JSON. Null before the first pass, and the
+   * pass's syncedAt says how stale the set is.
+   */
+  pendingReviews: PendingSweepSummary | null;
   config: StatusConfig;
 }

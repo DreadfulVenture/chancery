@@ -1,8 +1,8 @@
 /**
  * The page: the shell the panels assemble into, in the order an
- * operator reads at 2am — health line, what is running, recent runs,
- * dropped starts, the bot's own narration, config echo — with the
- * footer's notifications control.
+ * operator reads at 2am — health line, what is running, what is still
+ * owed a verdict, recent runs, dropped starts, the bot's own narration,
+ * config echo — with the footer's notifications control.
  */
 
 import { html, type TemplateResult } from "lit";
@@ -12,6 +12,7 @@ import { configEchoPanel } from "./config-echo-panel.js";
 import { droppedPanel } from "./dropped-panel.js";
 import { healthPanel } from "./health-panel.js";
 import { narrationPanel } from "./narration-panel.js";
+import { pendingPanel } from "./pending-panel.js";
 import { runsPanel } from "./runs-panel.js";
 import { sessionsPanel } from "./sessions-panel.js";
 import { logBody, transcriptStateNote } from "./session-log.js";
@@ -42,8 +43,9 @@ export const pageTemplate = (page: PageData): TemplateResult => html`
     </div>
     <p class="muted">refreshed ${page.renderedAt}</p>
   </header>
-  ${healthPanel(page)} ${sessionsPanel(page)} ${runsPanel(page)}
-  ${droppedPanel(page)} ${narrationPanel(page)} ${configEchoPanel(page)}
+  ${healthPanel(page)} ${sessionsPanel(page)} ${pendingPanel(page)}
+  ${runsPanel(page)} ${droppedPanel(page)} ${narrationPanel(page)}
+  ${configEchoPanel(page)}
   <footer>
     <span class="muted notify-control"></span>
     <span>

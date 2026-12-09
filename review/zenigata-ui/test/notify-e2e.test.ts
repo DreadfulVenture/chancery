@@ -75,6 +75,7 @@ const page = (runs: RunDraftsView[]): PageData => ({
   sessions: [],
   droppedStarts: { count: 0, starts: [] },
   runs,
+  pendingReviews: null,
   config: {
     listenPort: 0,
     allowedLogins: 1,

@@ -8,6 +8,7 @@
 import type { StatusConfig } from "./bot-config-data.js";
 import type { DroppedStartView } from "./dropped-start-data.js";
 import type { UptimeInfo } from "./health-data.js";
+import type { PendingSweepSummary } from "./pending-data.js";
 import type { RunDraftsView } from "./run-data.js";
 import type { SessionLiveView } from "./session-data.js";
 
@@ -25,5 +26,7 @@ export interface PageData {
   sessions: SessionLiveView[];
   droppedStarts: { count: number; starts: DroppedStartView[] };
   runs: RunDraftsView[];
+  /** The pending sweep's latest pass, as /status carries it. */
+  pendingReviews: PendingSweepSummary | null;
   config: StatusConfig;
 }
