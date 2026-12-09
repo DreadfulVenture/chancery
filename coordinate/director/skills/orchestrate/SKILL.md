@@ -40,15 +40,21 @@ restart it.
    checkout is the coordinator's neglect, never the operator's discovery. A diverged `main` does not fast-forward, and a
    dirty checkout gets `git status --short` before anything else: the dirty-state check precedes any switch, so the
    operator's uncommitted work never strands on the branch it leaves behind. When the checkout cannot be made current,
-   the session says explicitly why instead of improvising on the operator's tree. On its first turn, the session
-   announces itself in the orchestration registry: `manifest_write` one fact under `orchestration-registry/<session id>`
-   with the lane, the role, the scope, and how to reach the session, all on one line. On later turns, rewrite the entry
-   only when the scope changes; the session retires the entry at the run's close-out and announces itself again when a
-   later run begins. An intake that arrives as a bug report or a feature request — relayed from another lane, stated by
-   the operator, or surfaced by a cross-lane agent — becomes a ticket in the lane's tracker before anything is
-   dispatched: the ticket carries the report's substance, the evidence receipts, the scope, and the acceptance criteria,
-   and the dispatch and PR reference it by id. When work has already started, file the ticket retroactively and link it
-   — the discipline is never skipped, only caught up.
+   the session says explicitly why instead of improvising on the operator's tree. Taking over a lane from a prior
+   coordinator — one that fired, sat idle, or was superseded — the session accounts for what the predecessor left
+   running before it dispatches anything new: it reads the orchestration registry, probes every worker the predecessor
+   left (the worker session's record plus the ticket the work maps to) for undelivered output, and re-wakes or stands
+   down each worker in the same turn. Never rely on the predecessor's wake mail: a worker's turn reports follow its
+   original dispatch chain, so output stranded at a dead coordinator is invisible until the new coordinator re-wakes it.
+   An idle worker that owes output is an open thread, not background noise. On its first turn, the session announces
+   itself in the orchestration registry: `manifest_write` one fact under `orchestration-registry/<session id>` with the
+   lane, the role, the scope, and how to reach the session, all on one line. On later turns, rewrite the entry only when
+   the scope changes; the session retires the entry at the run's close-out and announces itself again when a later run
+   begins. An intake that arrives as a bug report or a feature request — relayed from another lane, stated by the
+   operator, or surfaced by a cross-lane agent — becomes a ticket in the lane's tracker before anything is dispatched:
+   the ticket carries the report's substance, the evidence receipts, the scope, and the acceptance criteria, and the
+   dispatch and PR reference it by id. When work has already started, file the ticket retroactively and link it — the
+   discipline is never skipped, only caught up.
 2. **Slice** it minimally: the fewest worker sessions that can carry the objective, one slice per worker. Prefer
    re-waking a worker over fanning out; go parallel only when the slices cannot touch each other.
 3. **Manifest**: write or append the run manifest with the fields dispatch-worker states. It is coordinator-managed run
