@@ -19,7 +19,6 @@ import {
   type Harness,
 } from "./helpers.js";
 import { harness, runRecords } from "./flow-helpers.js";
-import { SWEEP_REQUESTER_LOGIN } from "../src/pending-sweep.js";
 
 const ROW_ID = "341";
 
@@ -42,8 +41,11 @@ const auditSeed = () => ({
   eventKind: "review_requested",
 });
 
+// The deployment grants a human requester only (DV-784): the boot fire
+// and its chain's resumes are the bot's own internal actor, and the
+// external-requester gate does not apply to either.
 const grant = {
-  allowedLogins: `example-user, ${SWEEP_REQUESTER_LOGIN}`,
+  allowedLogins: "example-user",
 };
 
 // The boot reconcile fires unawaited; the journal's run record is the

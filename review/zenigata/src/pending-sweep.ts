@@ -23,10 +23,11 @@
  * that one fire costs. A request with no comparable stamp never fires,
  * for the same reason in the other direction. A newer request (a fresh
  * marker, a new row id) is a new generation the gate has never heard,
- * whatever its stamp says. Fires ride the intake guard unchanged: the
- * event names its sweep identity, the deployment lists that identity in
- * its allowed logins when it wants the fires, and a refused fire
- * journals once per request generation and stands quiet.
+ * whatever its stamp says. A fire is the bot's own fire (DV-784): the
+ * intake guard exempts it from the external-requester gate, the guard's
+ * fork check still applies to it, and a fire skipped for another reason
+ * — the queue's bound, a fork — journals once per request generation
+ * and stands quiet.
  *
  * The boot reconcile (DV-713): the boot's own pass answers the forge's
  * truth directly — every PR whose pending request still stands is fired
@@ -50,10 +51,13 @@
 
 import type { Config } from "./config.js";
 import { REPO_PATTERN } from "./contracts/forge.js";
-import type { ForgeAdapter, PendingReviewRequest } from "./contracts/forge.js";
+import type {
+  ForgeAdapter,
+  PendingReviewRequest,
+  ReviewRequestedEvent,
+} from "./contracts/forge.js";
 import type { Clock, Logger } from "./ctx.js";
 import { journalPath, walkJournal, type JournalLine } from "./journal.js";
-import type { ReviewRequestedEvent } from "./pipeline.js";
 import { redactSecrets } from "./redact.js";
 
 /** The sweep timer's cadence: one pass an hour, plus one at boot. */
@@ -67,11 +71,26 @@ export const PENDING_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 export const PENDING_SWEEP_PER_PASS_FIRES = 5;
 
 /**
- * The sweep event's requester, the identity the intake guard's allowed
- * logins list when the deployment wants sweep fires. The space is
- * deliberate: no real forge login can claim it.
+ * The sweep event's requester. The space is deliberate: no real forge
+ * login can claim it.
  */
 export const SWEEP_REQUESTER_LOGIN = "zenigata pending-sweep";
+
+const SWEEP_EVENT_PREFIX = "sweep-pinned-";
+
+export const createSweepEvent = (row: SweepEventRow): ReviewRequestedEvent => ({
+  kind: "review_requested",
+  eventId: `${SWEEP_EVENT_PREFIX}${row.requestRowId}`,
+  repo: row.repo,
+  pr: row.pr,
+  requesterLogin: SWEEP_REQUESTER_LOGIN,
+  commentId: "",
+  text: "",
+  origin: "internal",
+});
+
+export const isSweepFire = (eventId: string): boolean =>
+  eventId.startsWith(SWEEP_EVENT_PREFIX);
 
 /** One pending request's row on the sweep's answer and the status surface. */
 export interface PendingRow {
@@ -92,6 +111,12 @@ export interface PendingRow {
   status: "fired" | "blocked" | "pending" | "unreadable";
   /** Why the row stands blocked, pending, or unreadable. */
   detail?: string;
+}
+
+export interface SweepEventRow {
+  repo: string;
+  pr: number;
+  requestRowId: string;
 }
 
 export interface PendingSweepSummary {
@@ -279,7 +304,7 @@ const disposition = (
   }
   return {
     row: { ...base, status: "fired" },
-    event: sweepEventOf(base),
+    event: createSweepEvent(base),
   };
 };
 
@@ -328,23 +353,9 @@ const bootDisposition = (
   }
   return {
     row: { ...base, status: "fired" },
-    event: sweepEventOf(base),
+    event: createSweepEvent(base),
   };
 };
-
-const sweepEventOf = (row: {
-  repo: string;
-  pr: number;
-  requestRowId: string;
-}): ReviewRequestedEvent => ({
-  kind: "review_requested",
-  eventId: `sweep-pinned-${row.requestRowId}`,
-  repo: row.repo,
-  pr: row.pr,
-  requesterLogin: SWEEP_REQUESTER_LOGIN,
-  commentId: "",
-  text: "",
-});
 
 /**
  * One read refusal's row: the detail redacted before it reaches the

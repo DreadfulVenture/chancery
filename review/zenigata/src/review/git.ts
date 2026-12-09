@@ -231,7 +231,8 @@ async function verifyCheckedOutSha(
 // guard refusal is a GuardSkip — the run settles skipped, and the
 // journal keeps the why. No repository gate: the bot's config names no
 // repositories, and the adapter's webhook registrations govern what a
-// delivery can arrive for.
+// delivery can arrive for. The allowlist gates delivered events; the
+// bot's own fire is exempt (DV-784).
 export async function intakeGuard(
   ctx: Ctx,
   event: ReviewRequestedEvent,
@@ -239,6 +240,7 @@ export async function intakeGuard(
 ) {
   const { config, forge } = ctx;
   if (
+    event.origin !== "internal" &&
     !config.allowedLogins.some(
       (login) => login.toLowerCase() === event.requesterLogin.toLowerCase(),
     )

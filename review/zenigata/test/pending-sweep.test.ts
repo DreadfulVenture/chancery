@@ -17,6 +17,8 @@ import {
 } from "../src/pending-sweep.js";
 import type { Config } from "../src/config.js";
 import { ForgeDouble, type SeededPr } from "../src/adapters/forge-double.js";
+import { makeReviewRequested } from "../src/adapters/forge-double.js";
+import type { ForgeEvent } from "../src/contracts/forge.js";
 import type { ReviewRequestedEvent } from "../src/pipeline.js";
 import { appendJournal, journalPath } from "../src/journal.js";
 import {
@@ -195,6 +197,7 @@ describe("the pending sweep's pass", () => {
         requesterLogin: SWEEP_REQUESTER_LOGIN,
         commentId: "",
         text: "",
+        origin: "internal",
       },
     ]);
   });
@@ -588,6 +591,7 @@ describe("the boot reconcile (DV-713)", () => {
         requesterLogin: SWEEP_REQUESTER_LOGIN,
         commentId: "",
         text: "",
+        origin: "internal",
       },
     ]);
     expect(summary.rows).toEqual([
@@ -779,11 +783,15 @@ afterEach(async () => {
 });
 
 describe("the pending sweep through the real pipeline", () => {
-  it("fires at boot, runs the review, and stands down on its own hearing", async () => {
+  it("fires at boot with only human logins granted, runs the review, and stands down on its own hearing", async () => {
     const markerAt = new Date(Date.now() - HOUR).toISOString();
     const h = await startHarness({
       script: [POSTED_REPLY],
-      allowedLogins: `${SWEEP_REQUESTER_LOGIN}, example-user`,
+      // The deployment grants human requesters only (DV-784's live case):
+      // no sweep identity in the list, and the boot fire proceeds anyway —
+      // the fire is the bot's own internal actor, and the
+      // external-requester gate does not apply to it.
+      allowedLogins: "example-user, coworker",
       // The audit seed: the journal names the repo, so the boot pass
       // walks it, with the seed's stamp older than the marker.
       seedJournal: [
@@ -851,86 +859,85 @@ describe("the pending sweep through the real pipeline", () => {
     expect(status.pendingReviews?.syncedAt).toBeTruthy();
   });
 
-  it("journals a refused fire once and stands quiet when the identity is unlisted", async () => {
-    const markerAt = new Date(Date.now() - HOUR).toISOString();
+  it("refuses an unlisted external requester, even one claiming the sweep's identity", async () => {
     const h = await startHarness({
       script: [POSTED_REPLY],
-      // The deployment lists no sweep identity: the fire rides the intake
-      // guard and refuses as an unlisted requester (DV-620 review thread
-      // 21861).
+      // The deployment grants human requesters only; the gate keeps its
+      // strict reading for everything that arrives from the forge
+      // (DV-620 review thread 21861, DV-784).
       allowedLogins: "example-user, coworker",
-      seedJournal: [
-        {
-          ts: new Date(Date.now() - 2 * HOUR).toISOString(),
-          type: "review",
-          reviewId: "audit-1",
-          eventId: "audit-1",
-          repo: REPO,
-          pr: 1,
-          requester: "example-user",
-          phases: [],
-          inlineComments: 0,
-          outcome: "posted",
-        },
-      ],
-      pendingRequests: [
-        {
-          repo: REPO,
-          pr: 1,
-          pending: {
-            requestedBy: ["zenigata"],
-            requestRowId: "341",
-            submittedAt: markerAt,
-          },
-        },
-      ],
     });
     harnesses.push(h);
 
-    // The boot pass fired: the run's refusal journals with the why.
-    const refusal = await waitFor(async () => {
-      const rows = (await h.journal()) as Array<Record<string, unknown>>;
-      return rows.find(
-        (row) =>
-          row.type === "review" &&
-          row.eventId === "sweep-pinned-341" &&
-          row.outcome === "skipped",
-      );
+    // A delivered event names its requester from the forge's review
+    // request; an unlisted one is refused and journaled skipped.
+    const stranger = makeReviewRequested({
+      repo: REPO,
+      pr: 1,
+      requesterLogin: "stranger",
+      eventId: "evt-stranger",
     });
-    // The refusal's record: the sweep's own identity as the requester,
-    // settled skipped at the intake stage with no run behind it.
-    expect(refusal?.requester).toBe(SWEEP_REQUESTER_LOGIN);
-    expect(refusal?.phases).toHaveLength(1);
-    expect(
-      (refusal?.phases as Array<Record<string, unknown>>)?.[0]?.phase,
-    ).toBe("intake");
-
-    // Journaled once: one acceptance and one refusal for the generation,
-    // and the sweep's own hearing stands the pass down after it.
-    const second = await h.handle.pendingSweep();
-    expect(second.rows[0]?.status).toBe("blocked");
-    const rows = (await h.journal()) as Array<Record<string, unknown>>;
-    const starts = rows.filter(
-      (row) =>
-        row.type === "review-start" && row.eventId === "sweep-pinned-341",
+    const strangerResponse = await h.source.postToIntake(
+      intakeUrl(h),
+      EVENT_TOKEN,
+      stranger,
     );
+    expect(strangerResponse.status).toBe(202);
+    await h.handle.awaitSettled(stranger.eventId);
+
+    // The internal origin never rides the wire: the intake's schema
+    // strips what it does not name, so a delivery claiming the sweep's
+    // requester and the internal origin is still an external requester,
+    // and the gate refuses it all the same.
+    const spoof = {
+      ...makeReviewRequested({
+        repo: REPO,
+        pr: 1,
+        requesterLogin: SWEEP_REQUESTER_LOGIN,
+        eventId: "evt-spoof",
+      }),
+      origin: "internal",
+    } as unknown as ForgeEvent;
+    const spoofResponse = await h.source.postToIntake(
+      intakeUrl(h),
+      EVENT_TOKEN,
+      spoof,
+    );
+    expect(spoofResponse.status).toBe(202);
+    await h.handle.awaitSettled(spoof.eventId);
+
+    // Both refusals journal their why, settled skipped at the intake
+    // stage with no run behind either: the spoof's record carries the
+    // requester it claimed, and no review session ever ran.
+    const rows = (await h.journal()) as Array<Record<string, unknown>>;
     const refusals = rows.filter(
       (row) =>
         row.type === "review" &&
-        row.eventId === "sweep-pinned-341" &&
-        row.outcome === "skipped",
+        (row.eventId === "evt-stranger" || row.eventId === "evt-spoof"),
     );
-    expect(starts).toHaveLength(1);
-    expect(refusals).toHaveLength(1);
-    // No review session ever ran for the refused fire.
+    expect(refusals).toHaveLength(2);
+    for (const refusal of refusals) {
+      expect(refusal.outcome).toBe("skipped");
+      expect(refusal.phases).toHaveLength(1);
+      expect((refusal.phases as Array<Record<string, unknown>>)[0]?.phase).toBe(
+        "intake",
+      );
+    }
+    expect(
+      refusals.find((row) => row.eventId === "evt-stranger")?.requester,
+    ).toBe("stranger");
+    expect(refusals.find((row) => row.eventId === "evt-spoof")?.requester).toBe(
+      SWEEP_REQUESTER_LOGIN,
+    );
+    // The acceptance journals an accepted-start line per event before the
+    // run's intake stage refuses; no review session ever ran.
     expect(
       rows.filter(
         (row) =>
-          row.type === "review" &&
-          row.eventId === "sweep-pinned-341" &&
-          row.outcome !== undefined &&
-          row.outcome !== "skipped",
+          row.type === "review-start" &&
+          (row.eventId === "evt-stranger" || row.eventId === "evt-spoof"),
       ),
-    ).toHaveLength(0);
+    ).toHaveLength(2);
+    expect(h.sessions.prompts).toHaveLength(0);
   });
 });

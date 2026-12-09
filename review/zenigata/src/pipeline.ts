@@ -10,6 +10,8 @@
 
 import { randomUUID } from "node:crypto";
 import type { ForgeEvent } from "./contracts/forge.js";
+import type { ReviewRequestedEvent } from "./contracts/forge.js";
+import { isSweepFire } from "./pending-sweep.js";
 import type { RearmEntry, RearmLedger } from "./rearm.js";
 import {
   appendJournal,
@@ -28,10 +30,7 @@ import { dispatchFailureOf, stepReviewFailureChain } from "./review/chain.js";
 import { runReply } from "./replies.js";
 import { withTimeout } from "./with-timeout.js";
 
-export type ReviewRequestedEvent = Extract<
-  ForgeEvent,
-  { kind: "review_requested" }
->;
+export type { ReviewRequestedEvent };
 export type ReplyEvent = Extract<ForgeEvent, { kind: "reply" }>;
 
 /** Cap on concurrent review runs; past it, further reviews queue. */
@@ -550,8 +549,8 @@ export class EventPipeline {
    * rather than dropping it; the ledger re-parks on the false return.
    */
   processResume(entry: RearmEntry): boolean {
-    const event: ReviewRequestedEvent = {
-      kind: "review_requested",
+    const delivered = {
+      kind: "review_requested" as const,
       eventId: entry.resumeEventId,
       repo: entry.repo,
       pr: entry.pr,
@@ -559,6 +558,12 @@ export class EventPipeline {
       commentId: "",
       text: "",
     };
+    // A sweep fire's chain root is the bot's own fire; the resume
+    // carries its origin. Any other root was a delivered event, granted
+    // at its accept.
+    const event: ReviewRequestedEvent = isSweepFire(entry.originalEventId)
+      ? { ...delivered, origin: "internal" }
+      : delivered;
     const key = `${event.repo}#${event.pr}`;
     if (this.reviewsInFlight.has(key)) {
       this.logger.info(

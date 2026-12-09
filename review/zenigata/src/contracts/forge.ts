@@ -217,3 +217,15 @@ export const ForgeEventSchema = z.discriminatedUnion("kind", [
     text: z.string(),
   }),
 ]);
+
+// The bot's own fire marker (DV-784): the intake schema above doesn't
+// name it, so a delivered event can't claim it.
+export type InternalOrigin = "internal";
+
+export type ReviewRequestedEvent =
+  | (Extract<ForgeEvent, { kind: "review_requested" }> & {
+      origin?: undefined;
+    })
+  | (Extract<ForgeEvent, { kind: "review_requested" }> & {
+      origin: InternalOrigin;
+    });
