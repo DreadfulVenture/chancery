@@ -86,6 +86,7 @@
               instructions = [
                 "~/.local/services/memory/contract.md"
                 "~/.local/services/chancery/rules/writing.md"
+                "~/.local/services/chancery/rules/delivery.md"
                 "~/.local/services/chancery/rules/code.md"
                 "~/.local/services/chancery/rules/comments.md"
                 "~/.local/services/chancery/rules/communication.md"
@@ -183,6 +184,42 @@
         }:
         let
           rev = if self ? rev then "rev:${self.rev}" else "dirty:${self.dirtyShortRev or "unknown"}";
+
+          # The chancery rule file names the fragment's instructions
+          # array loads, taken from its entries under the deployment
+          # rules path the README documents. The guard check below
+          # holds this list against the assets package's shipped
+          # rules directory.
+          fragmentChanceryRules = map (lib.removePrefix "~/.local/services/chancery/rules/") (
+            lib.filter (lib.hasPrefix "~/.local/services/chancery/rules/")
+              self.opencodeConfig.${pkgs.system}.instructions
+          );
+          fragmentChanceryRulesList = pkgs.writeText "fragment-chancery-rules" (
+            lib.concatStringsSep "\n" fragmentChanceryRules + "\n"
+          );
+          # The comparison the guard check runs: a file of rule file
+          # names, one per line, against a directory of shipped rule
+          # files, each broken direction with its own failure named.
+          rulesAgreeScript = pkgs.writeText "chancery-rules-agree.sh" ''
+            set -eu
+            loaded="$1"
+            shipped_dir="$2"
+            while IFS= read -r rule; do
+              [ -n "$rule" ] || continue
+              if [ ! -f "$shipped_dir/$rule" ]; then
+                echo "the fragment loads chancery rule '$rule' but the assets package does not ship it" >&2
+                exit 1
+              fi
+            done < "$loaded"
+            for shipped in "$shipped_dir"/*.md; do
+              [ -e "$shipped" ] || continue
+              rule=$(basename "$shipped")
+              if ! grep -qxF "$rule" "$loaded"; then
+                echo "the assets package ships chancery rule '$rule' but the fragment does not load it" >&2
+                exit 1
+              fi
+            done
+          '';
         in
         {
           packages = {
@@ -538,6 +575,41 @@
                     exit 1
                   ''
               );
+
+            # The fragment's chancery rule references and the assets
+            # package's shipped rule names must agree: a rule the
+            # fragment loads that the package does not ship breaks every
+            # client at load, and a rule the package ships that the
+            # fragment omits loads in no client at all (DV-750). One
+            # script compares both directions; the pin check below runs
+            # it against each broken half so it cannot pass vacuously.
+            opencode-config-rules-shipped = pkgs.runCommand "opencode-config-rules-shipped-check" { } ''
+              ${pkgs.bash}/bin/bash ${rulesAgreeScript} ${fragmentChanceryRulesList} \
+                ${config.packages.memory-store-opencode}/share/opencode/rules
+              touch "$out"
+            '';
+
+            opencode-config-rules-shipped-pin =
+              let
+                missingOne = pkgs.writeText "fragment-chancery-rules-missing-one" (
+                  lib.concatStringsSep "\n" (lib.dropEnd 1 fragmentChanceryRules) + "\n"
+                );
+                extraRule = pkgs.writeText "fragment-chancery-rules-extra" (
+                  lib.concatStringsSep "\n" (fragmentChanceryRules ++ [ "does-not-ship" ]) + "\n"
+                );
+                shippedDir = "${config.packages.memory-store-opencode}/share/opencode/rules";
+              in
+              pkgs.runCommand "opencode-config-rules-shipped-pin-check" { } ''
+                if ${pkgs.bash}/bin/bash ${rulesAgreeScript} ${missingOne} ${shippedDir}; then
+                  echo "the guard did not fail on a rule file that ships but is not loaded" >&2
+                  exit 1
+                fi
+                if ${pkgs.bash}/bin/bash ${rulesAgreeScript} ${extraRule} ${shippedDir}; then
+                  echo "the guard did not fail on a fragment entry the package does not ship" >&2
+                  exit 1
+                fi
+                touch "$out"
+              '';
 
             # The adapter's own load: the packaged plugin must be a plugin
             # OpenCode can activate (id, setup) — the same layout-slip guard
