@@ -19,10 +19,11 @@ A slice means one worker session in one worktree of its own. Everything after th
    meantime. Before an unattended push, run the repo's own gate once inside the fresh worktree. Discover the gate from
    the repo itself - its flake, Makefile, package scripts, or AGENTS.md; never assume nix or pre-commit, and repos with
    neither have nothing to generate. Hooks are never silenced or bypassed (PRE_COMMIT_ALLOW_NO_CONFIG and --no-verify
-   are out). Create the worker's worktree as the client section below says. That directory is the worker's blast radius;
-   every step below happens inside it. The coordinator creates a worktree for the slice and owns its lifecycle: keep it
-   only while the slice has live work, and dispose it when the slice closes (merged, abandoned, or superseded), as
-   steer-worker describes. Do not leave debris or ask the operator to clean it up.
+   are out). Create the worker's worktree in the shared home the client section below says:
+   `~/.local/state/opencode/worktrees/<repo>/<name>`. That directory is the worker's blast radius; every step below
+   happens inside it. The coordinator creates a worktree for the slice and owns its lifecycle: keep it only while the
+   slice has live work, and dispose it when the slice closes (merged, abandoned, or superseded), as steer-worker
+   describes. Do not leave debris or ask the operator to clean it up.
 2. **Brief.** Fill the template below; everything the worker must or must not do appears in the brief. Do not rely on
    the worker guessing. Reported defects and features arrive as tickets (the loop's intake owns the filing); a dispatch
    without its ticket id is the failure the intake rule exists to stop.
@@ -38,7 +39,11 @@ A slice means one worker session in one worktree of its own. Everything after th
 ## OpenCode
 
 **Worktree.** Call `worktree_add` (the director module's; it runs `git worktree add` itself and tracks the worktree) and
-use the directory it returns.
+pass the directory explicitly: `~/.local/state/opencode/worktrees/<repo>/<name>`, expanded to its absolute form (the
+tool refuses a relative path). The repo segment is the repo's short name, and the name is the slice's. Every lane's
+worktrees share this one visible home, so any session or the operator can find a slice's tree without reading the
+manifest. It sits in XDG state, never in cache: an active worktree can hold the only copy of uncommitted changes, and a
+cache may be cleared at any time. It is never an app's data directory. Use the directory the call returns.
 
 **Dispatch and steer — the director module only.** The coordinator never execs the opencode CLI to mint or steer
 workers. Dispatch and steering are plugin calls on this session:
