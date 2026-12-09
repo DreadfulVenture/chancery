@@ -19,8 +19,14 @@ import { journalPath, walkJournal } from "../src/journal.js";
 import type { Clock, Logger } from "../src/ctx.js";
 
 const dirs: string[] = [];
+// Ledgers whose journal writes may still be in flight at teardown: the
+// afterEach awaits their flush before removing the state dirs, or an
+// in-flight append's open('a') recreates the file the rm just unlinked
+// and the rmdir dies on ENOTEMPTY.
+const flushes: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  await Promise.all(flushes.splice(0).map((flush) => flush()));
   await Promise.all(
     dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
   );
@@ -82,6 +88,7 @@ const rig = async (
     dispatch,
     ...(dispose === undefined ? {} : { dispose }),
   });
+  flushes.push(() => ledger.flush());
   return { clock, logger, stateDir, ledger, dispatched };
 };
 
@@ -271,9 +278,9 @@ describe("rearm ledger", () => {
     r.ledger.cancel("acme/widget", 1, "a fresh review request replaced it");
 
     expect(r.ledger.live()).toHaveLength(0);
-    // The schedule's and the cancel's appends are fire-and-forget; the
-    // ledger's flush awaits each in program order, so the file's row
-    // order is a fact, not a race with wall time.
+    // The schedule's and the cancel's appends serialize in call order,
+    // so the file's row order is a fact, not a race with wall time —
+    // the walk replays the schedule before the cancel that names it.
     await r.ledger.flush();
     await r.ledger.flush();
     expect(await journalTypes(r.stateDir)).toEqual([

@@ -148,36 +148,50 @@ const entryShape = (
 });
 
 // The journal's write leg: fire-and-forget, the failure said loud, the
-// write promise tracked for the drain that awaits them all.
-const writeRecord = (
-  io: LedgerIo,
-  writes: Set<Promise<unknown>>,
-  record: RearmScheduledRecord | RearmCancelledRecord,
-): void => {
-  const write = appendJournal(journalPath(io.stateDir), record)
-    .catch((error) => {
-      io.logger.error(
-        `appending the rearm ${record.type} record for ${record.repo}#${record.pr} failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    })
-    .finally(() => {
-      writes.delete(write);
-    });
-  writes.add(write);
+// write promise tracked for the drain that awaits them all. The writes
+// serialize on one tail — an append starts only after the previous one
+// settled — so the file's row order is the ledger calls' order, and a
+// boot's walk replays a schedule before the cancel that names it.
+interface JournalWrites {
+  enqueue(record: RearmScheduledRecord | RearmCancelledRecord): void;
+  drain(): Promise<void>;
+}
+
+const createJournalWrites = (io: LedgerIo): JournalWrites => {
+  const writes = new Set<Promise<unknown>>();
+  let tail: Promise<void> = Promise.resolve();
+  return {
+    enqueue: (record) => {
+      const write = tail
+        .then(() => appendJournal(journalPath(io.stateDir), record))
+        .catch((error) => {
+          io.logger.error(
+            `appending the rearm ${record.type} record for ${record.repo}#${record.pr} failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        })
+        .finally(() => {
+          writes.delete(write);
+        });
+      writes.add(write);
+      tail = write;
+    },
+    // One pass awaits what was in flight at entry; writes enqueued after
+    // that read ride the next flush, and an empty set ends.
+    drain: (): Promise<void> => {
+      const drainOnce = (): Promise<void> => {
+        const inFlight = [...writes];
+        if (inFlight.length === 0) {
+          return Promise.resolve();
+        }
+        return Promise.allSettled(inFlight).then(drainOnce);
+      };
+      return drainOnce();
+    },
+  };
 };
 
-// The drains a pin uses to see the file settled without polling it: one
-// pass awaits what was in flight at entry; writes that the settled
-// writes themselves queued ride the next level, and an empty set ends.
-const drainWrites = (writes: Set<Promise<unknown>>): Promise<void> => {
-  const inFlight = [...writes];
-  if (inFlight.length === 0) {
-    return Promise.resolve();
-  }
-  return Promise.allSettled(inFlight).then(() => drainWrites(writes));
-};
 const buildScheduledEntry = (
   input: ScheduleInput,
   nowMs: number,
@@ -221,7 +235,7 @@ const buildScheduledRecord = (
 const scheduleEntry = (
   io: LedgerIo,
   live: Map<string, RearmEntry>,
-  writes: Set<Promise<unknown>>,
+  writes: JournalWrites,
   input: ScheduleInput,
 ): void => {
   if (input.attempt < 1 || input.attempt > MAX_RESUME_ATTEMPTS) {
@@ -235,7 +249,7 @@ const scheduleEntry = (
   }
   const entry = buildScheduledEntry(input, io.clock.now());
   live.set(entryKey(entry.repo, entry.pr), entry);
-  writeRecord(io, writes, buildScheduledRecord(entry, io.clock.now()));
+  writes.enqueue(buildScheduledRecord(entry, io.clock.now()));
   io.logger.info(
     `the rearm ledger scheduled the resume attempt ${entry.attempt} for ${entry.repo}#${entry.pr} (holds until ${new Date(entry.holdUntilMs).toISOString()})`,
   );
@@ -244,7 +258,7 @@ const scheduleEntry = (
 const cancelEntry = (
   io: LedgerIo,
   live: Map<string, RearmEntry>,
-  writes: Set<Promise<unknown>>,
+  writes: JournalWrites,
   repo: string,
   pr: number,
   reason: string,
@@ -262,7 +276,7 @@ const cancelEntry = (
   if (entry.sessionId !== undefined) {
     io.dispose?.(entry.sessionId);
   }
-  writeRecord(io, writes, {
+  writes.enqueue({
     ts: new Date(io.clock.now()).toISOString(),
     type: "rearm-cancelled",
     repo,
@@ -435,9 +449,10 @@ const restoreEntries = (
 /** Factory so the bot core consumes only the RearmLedger contract. */
 export function createRearmLedger(io: LedgerIo): RearmLedger {
   const live = new Map<string, RearmEntry>();
-  // This ledger's journal writes in flight: the flush seam drains them,
-  // so a reader that must see the file settled never polls it.
-  const writes = new Set<Promise<unknown>>();
+  // This ledger's journal writes: fire-and-forget, serialized in call
+  // order, drained by the flush seam so a reader that must see the file
+  // settled never polls it.
+  const writes = createJournalWrites(io);
   return {
     schedule: (input) => scheduleEntry(io, live, writes, input),
     cancel: (repo, pr, reason) =>
@@ -445,6 +460,6 @@ export function createRearmLedger(io: LedgerIo): RearmLedger {
     sweepOnce: () => drainEntries(io, live),
     restore: (lines) => restoreEntries(io, live, lines),
     live: () => [...live.values()],
-    flush: () => drainWrites(writes),
+    flush: () => writes.drain(),
   };
 }
