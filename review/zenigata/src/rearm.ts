@@ -177,8 +177,13 @@ const createJournalWrites = (io: LedgerIo): JournalWrites => {
       writes.add(write);
       tail = write;
     },
-    // One pass awaits what was in flight at entry; writes enqueued after
-    // that read ride the next flush, and an empty set ends.
+    // The flush drains recursively: each pass snapshots the writes in
+    // flight, settles them with allSettled, and re-snapshots, so writes
+    // enqueued while the flush runs are awaited by the same flush, and
+    // an empty set ends it. There is no rejection path: every enqueued
+    // write carries its own catch (a failed append logs and resolves),
+    // so the waiter settles — the contract server.ts's journalSettled
+    // reads.
     drain: (): Promise<void> => {
       const drainOnce = (): Promise<void> => {
         const inFlight = [...writes];

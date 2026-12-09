@@ -5,7 +5,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_RESUME_ATTEMPTS,
   REARM_HOLD_MS,
@@ -17,6 +17,25 @@ import {
 } from "../src/rearm.js";
 import { journalPath, walkJournal } from "../src/journal.js";
 import type { Clock, Logger } from "../src/ctx.js";
+
+// The failed-append injection seam (DV-747): the ledger's journal sink
+// is the journal module's appendJournal, so the mock swaps that one
+// function and the file layer itself stays untouched — a flagged call
+// rejects once, and every later call runs the real append.
+const appendFailure = vi.hoisted(() => ({ failNext: false }));
+vi.mock("../src/journal.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/journal.js")>();
+  return {
+    ...actual,
+    appendJournal: async (...args: Parameters<typeof actual.appendJournal>) => {
+      if (appendFailure.failNext) {
+        appendFailure.failNext = false;
+        throw new Error("the injected append failure");
+      }
+      return actual.appendJournal(...args);
+    },
+  };
+});
 
 const dirs: string[] = [];
 // Ledgers whose journal writes may still be in flight at teardown: the
@@ -441,5 +460,38 @@ describe("rearm ledger", () => {
         line.includes("carries no comparable hold stamp"),
       ),
     ).toBe(true);
+  });
+
+  it("isolates a failed append: the row skips, the failure logs loud, the ledger keeps working", async () => {
+    const r = await rig();
+    appendFailure.failNext = true;
+    r.ledger.schedule(scheduleInput());
+
+    // The append's rejection logs loud and the flush still settles: the
+    // write promise carries its own catch, so there is no rejection path.
+    await r.ledger.flush();
+    expect(
+      r.logger.lines.some((line) =>
+        line.includes(
+          "appending the rearm rearm-scheduled record for acme/widget#1 failed: the injected append failure",
+        ),
+      ),
+    ).toBe(true);
+    // The failed row skipped: the journal file holds nothing for it.
+    expect(await journalTypes(r.stateDir)).toEqual([]);
+
+    // The ledger keeps working: the next append lands and walks back as
+    // the only row the failed one never poisoned.
+    r.ledger.schedule(
+      scheduleInput({ pr: 2, originalEventId: "evt-2", attempt: 1 }),
+    );
+    await r.ledger.flush();
+    expect(await journalTypes(r.stateDir)).toEqual(["rearm-scheduled"]);
+    const lines = await walkJournal(journalPath(r.stateDir));
+    expect(lines[0]?.value).toMatchObject({
+      repo: "acme/widget",
+      pr: 2,
+      originalEventId: "evt-2",
+    });
   });
 });
