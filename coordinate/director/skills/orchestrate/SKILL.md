@@ -99,9 +99,23 @@ restart it.
    and diff summary, and either the next step or the next blocked question so the report carries the full context the
    operator needs in the message itself. One question per message; wait for the answer before the next. A report's
    status is computed at send time from live tool output; a status computed earlier in the conversation is stale and
-   gets re-verified before it is repeated. Never present an already-answered gate or a standing grant as still open. The
-   run manifest exists for the coordinator's own continuity across context loss. It is never a delivery surface: never
-   present operator-relevant content by reference to it ("recorded in the manifest", "see the run artifacts").
+   gets re-verified before it is repeated. Never present an already-answered gate or a standing grant as still open. A
+   slice's dispatch report carries the line-set, one line per entry, so the operator evaluates the slice from the
+   message alone and opens nothing:
+
+   ```
+   Worker dispatched for <the work>:
+   Ticket : <ticket link>, <title>, <state> — plus the intake note when the ticket was just filed.
+   Worker : <session link>, its own worktree, branch <branch> at origin/main, head <sha>.
+   Brief  : <one line — what changes, the gates, the commit count, the pull-request route, where merge authority sits>.
+   Watch  : branch watch armed; swapped to the pr-ci composite when the pull request opens.
+   ```
+
+   The watch is the director's to hold: the worker never watches its own CI, and the director re-arms the pr-ci
+   composite when the pull request opens. The report closes with the commitment: the worker's diff is verified and
+   reported when its first turn lands. The run manifest exists for the coordinator's own continuity across context loss.
+   It is never a delivery surface: never present operator-relevant content by reference to it ("recorded in the
+   manifest", "see the run artifacts").
 
 ## Thin state
 
