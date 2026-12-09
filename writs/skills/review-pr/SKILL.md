@@ -392,9 +392,22 @@ You will have the tell before anyone objects. If you can already write the sente
 change the verdict, that sentence is the reason to cut the comment, not a caveat to attach to it.
 
 **Inline comments.** One `###` subsection each, never a numbered list -- a list item can't be highlighted cleanly on its
-own. Target in the heading, payload between rules under it. Skip the section entirely when there are no comments.
+own. The heading reads exactly ``### Comment N — `path:line` ``: H3, the word Comment, the number, an em dash, then a
+backticked single-line anchor. Never an H2, never a bare path, never a line range, never the anchor written after a
+colon instead of inside the backticks. Target in the heading, payload between rules under it. Skip the section entirely
+when there are no comments.
 
-> ### Comment 1 -- `server/run.go:42`
+> ## Review body
+>
+> ---
+>
+> Agent-generated:
+>
+> REQUEST CHANGES -- the batcher drops the last event of every flush window.
+>
+> ---
+>
+> ### Comment 1 — `server/run.go:42`
 >
 > ---
 >
@@ -405,16 +418,18 @@ own. Target in the heading, payload between rules under it. Skip the section ent
 >
 > ---
 >
-> ### Comment 2 -- `server/config.go:18`
+> ### Comment 2 — `server/config.go:18`
 
 **Rules mark what gets posted.** Anything between a pair of `---` rules is verbatim payload; anything outside them is
 commentary for the user. Never fence a payload: a fence stops it rendering the way it will render on the PR, and any
 code block inside it then needs nested fences. Rules delimit without escaping, so backticks, code blocks, and
 indentation inside a payload all behave normally.
 
-How you arrange them is free. Bracket each comment on its own with commentary in between, or run several together in one
-block -- whatever reads best for what you are showing. If a payload needs its own `---`, say in the commentary outside
-the rules that it is intentional.
+The machine-parseable shape above is fixed. That is the contract with the process that posts the review, not a style
+preference: a parser reads these headings to assemble the payload it submits, and every variation is a failed build. The
+`## Review body` heading comes first in the draft, and the comment sections follow it; bracket each comment on its own
+between rules. The freedom is in the commentary between the payload rules -- not in the headings or their shape. If a
+payload needs its own `---`, say in the commentary outside the rules that it is intentional.
 
 Keep a blank line above an opening rule: `---` directly beneath a line of text is a setext heading, not a rule, and
 silently promotes that line to a heading.
@@ -482,11 +497,13 @@ The label is the tell. A `suggestion` asserts you know why the code is the way i
 the author's intent reads as condescension even when the guess is right. If you cannot state the reason without
 guessing, ask.
 
-**Overall review body.** The verbatim top-level summary that accompanies the status, also `Agent-generated:`-prefixed
-and bracketed by rules like any other payload. Carries the verdict and anything cross-cutting, with no recap of the
-individual inline findings. A finding in a file the PR does not touch has no line to anchor to and lands here instead.
-That is the one case where the body carries a critique, and when it does the critique takes a Conventional Comment label
-and decoration like any inline one; a body that only carries the verdict takes no label.
+**Overall review body.** The heading reads exactly `## Review body` -- H2, exactly those two words, no alternative. The
+verdict, the sizing, and the evidence paragraphs all sit under it. The body is the verbatim top-level summary that
+accompanies the status, also `Agent-generated:`-prefixed and bracketed by rules like any other payload. Carries the
+verdict and anything cross-cutting, with no recap of the individual inline findings. A finding in a file the PR does not
+touch has no line to anchor to and lands here instead. That is the one case where the body carries a critique, and when
+it does the critique takes a Conventional Comment label and decoration like any inline one; a body that only carries the
+verdict takes no label.
 
 Nothing that came back clean belongs here, and the reason is tone, not economy. Publishing a confirmation that someone
 else's work checks out reads as auditing a peer, which is not your place on their PR. This covers another reviewer's
