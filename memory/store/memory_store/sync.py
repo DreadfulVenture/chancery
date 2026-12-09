@@ -527,6 +527,7 @@ class SyncClient:
                 project=payload.get("project") or "",
                 parent_conversation_id=parent,
                 initiator=payload.get("initiator") or "",
+                project_type=payload.get("project_type") or "",
             )
         elif kind == "agent_memory":
             # Deliberate rows carry their session as a resolution triple,
@@ -544,6 +545,7 @@ class SyncClient:
                 tool=session.get("tool") or "",
                 client_conversation_id=session.get("conversation_id") or "",
                 project=session.get("project") or "",
+                project_type=session.get("project_type") or "",
             )
             # The pre-cutover wire carried the project in `repo` (the
             # renamed column's own name) beside a session triple already

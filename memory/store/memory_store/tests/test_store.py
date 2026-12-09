@@ -143,6 +143,76 @@ class SessionRegistryTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(got["project"], "example")
 
+    def test_the_session_row_records_how_the_project_was_resolved(self):
+        session_id = self.store.get_or_create_session(
+            "hal", "opencode", "ses_1", project="example", project_type="repo"
+        )
+        got = self.store.conn.execute(
+            "SELECT project_type FROM session WHERE id = ?", (session_id,)
+        ).fetchone()
+        self.assertEqual(got["project_type"], "repo")
+
+    def test_a_value_outside_the_vocabulary_reads_unknown(self):
+        # The column carries 'repo' | 'directory' and nothing else; a caller
+        # that sends a made-up value registers as unknown rather than
+        # stamping the row with a type no reader understands.
+        session_id = self.store.get_or_create_session(
+            "hal", "opencode", "ses_1", project="example", project_type="worktree"
+        )
+        got = self.store.conn.execute(
+            "SELECT project_type FROM session WHERE id = ?", (session_id,)
+        ).fetchone()
+        self.assertEqual(got["project_type"], "")
+
+    def test_a_row_that_predates_the_column_reads_unknown_then_backfills(self):
+        # The migration's empty default: a raw row inserted without the
+        # column (the shape every row had before it existed) reads '' —
+        # unknown, not repo, not directory — and a later registration that
+        # resolved the chain fills it, the way a late project name does.
+        self.store.conn.execute(
+            """INSERT INTO session
+                   (id, client_conversation_id, machine, tool, project)
+                   VALUES ('legacy', 'ses_old', 'hal', 'opencode', 'example')"""
+        )
+        got = self.store.conn.execute(
+            "SELECT project_type FROM session WHERE id = 'legacy'"
+        ).fetchone()
+        self.assertEqual(got["project_type"], "")
+        self.store.get_or_create_session(
+            "hal", "opencode", "ses_old", project="example", project_type="directory"
+        )
+        got = self.store.conn.execute(
+            "SELECT project_type FROM session WHERE id = 'legacy'"
+        ).fetchone()
+        self.assertEqual(got["project_type"], "directory")
+
+    def test_a_known_type_survives_later_typeless_registrations(self):
+        session_id = self.store.get_or_create_session(
+            "hal", "opencode", "ses_1", project="example", project_type="repo"
+        )
+        self.store.get_or_create_session("hal", "opencode", "ses_1", project="example")
+        got = self.store.conn.execute(
+            "SELECT project_type FROM session WHERE id = ?", (session_id,)
+        ).fetchone()
+        self.assertEqual(got["project_type"], "repo")
+
+    def test_a_child_registration_carries_the_type_to_its_parent_row(self):
+        # The parent registers first through the same call, so its row
+        # records the resolution too — the child's cwd named it.
+        self.store.get_or_create_session(
+            "hal",
+            "opencode",
+            "ses_child",
+            project="example",
+            project_type="repo",
+            parent_conversation_id="ses_top",
+        )
+        parent = self.store.conn.execute(
+            """SELECT project_type FROM session
+                WHERE client_conversation_id = 'ses_top' AND project = 'example'"""
+        ).fetchone()
+        self.assertEqual(parent["project_type"], "repo")
+
     def test_capture_turn_mirrors_under_its_session(self):
         row = {
             "id": "c1",
@@ -264,7 +334,9 @@ class AgentMemoryTests(unittest.TestCase):
         self.assertEqual(got, 1)
 
     def test_record_payload_carries_the_triple_never_a_session_id(self):
-        session = self.store.get_or_create_session("hal", "opencode", "ses_1", project="example")
+        session = self.store.get_or_create_session(
+            "hal", "opencode", "ses_1", project="example", project_type="repo"
+        )
         self.store.upsert_agent(
             {"id": "m1", "session_id": session, "content": "fact", "source": "fact"}
         )
@@ -277,6 +349,9 @@ class AgentMemoryTests(unittest.TestCase):
                 "tool": "opencode",
                 "conversation_id": "ses_1",
                 "project": "example",
+                # The resolution type rides the triple so the receiving
+                # machine's registry row records the same how.
+                "project_type": "repo",
             },
         )
 
@@ -2355,7 +2430,8 @@ class LegacyRepoColumnBootTests(unittest.TestCase):
         got = self.store.agent_row("mB1")
         self.assertEqual(got["project"], "example")
         # The wire payload reads the renamed column, and the session
-        # resolution triple stays the triple.
+        # resolution triple stays the triple — now carrying the
+        # resolution type (empty here: the session registered without one).
         payload = self.store.agent_record_payload("mA1")
         self.assertEqual(payload["project"], "example")
         self.assertEqual(
@@ -2365,6 +2441,7 @@ class LegacyRepoColumnBootTests(unittest.TestCase):
                 "tool": "opencode",
                 "conversation_id": "ses_gateway1",
                 "project": "example",
+                "project_type": "",
             },
         )
 

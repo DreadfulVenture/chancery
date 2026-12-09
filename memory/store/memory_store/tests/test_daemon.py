@@ -559,6 +559,16 @@ class DaemonStateTest(unittest.TestCase):
             (child["parent_session_id"],),
         ).fetchone()
         self.assertEqual(parent["client_conversation_id"], "ses_reg1")
+        # Both drain paths resolve the session from the turn's cwd, and
+        # both record how the name was resolved: the fixture's directory
+        # is no git repo, so the chain won on the basename.
+        rows = self.store.conn.execute(
+            "SELECT client_conversation_id, project_type FROM session"
+        ).fetchall()
+        self.assertEqual(
+            {row["client_conversation_id"]: row["project_type"] for row in rows},
+            {"ses_reg1": "directory", "ses_child": "directory"},
+        )
         # Nothing registered except the two sessions — the compaction
         # marker stays out, and mirrors exist for turns only.
         got = self.store.conn.execute("SELECT COUNT(*) AS n FROM session").fetchone()["n"]
@@ -567,12 +577,45 @@ class DaemonStateTest(unittest.TestCase):
         self.assertEqual(got, 1)
         # Wire: the turn's registration rides first (the row was fresh, so
         # the drain ships it to peers), then the capture, then the child's
-        # own registration line.
+        # own registration line. The type rides the session records so a
+        # peer's registry row converges on the same how.
         path = Path(self.queue_dir) / "outbound.jsonl"
         records = [json.loads(line) for line in path.read_text().splitlines()]
         self.assertEqual([r["kind"] for r in records], ["session", "capture", "session"])
         self.assertEqual(records[0]["payload"]["initiator"], "")
+        self.assertEqual(records[0]["payload"]["project_type"], "directory")
         self.assertEqual(records[2]["payload"]["parent_conversation_id"], "ses_reg1")
+        self.assertEqual(records[2]["payload"]["project_type"], "directory")
+
+    def test_the_drain_resolves_the_cwd_chain_once_per_site(self):
+        # The DRY ruling (review 1622): a site needing the project name and
+        # its type calls the resolution once — never name-then-type. One
+        # turn line, one resolution call, and the row records both values.
+        capture_path = os.path.join(self.queue_dir, "capture.jsonl")
+        queue_captures(
+            capture_path,
+            [
+                {
+                    "role": "user",
+                    "app": "test",
+                    "text": "[USER] one resolution probe",
+                    "cwd": self.fixture.tmp,
+                    "conversation_id": "ses_once",
+                    "ts": 100,
+                }
+            ],
+        )
+        with mock.patch.object(
+            daemon, "resolve_project_with_type", return_value=("example", "repo")
+        ) as resolve:
+            with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
+                drain_captures(self.store, self.sync, self.queue_dir)
+        self.assertEqual(resolve.call_count, 1)
+        got = self.store.conn.execute(
+            "SELECT project, project_type FROM session WHERE client_conversation_id = 'ses_once'"
+        ).fetchone()
+        self.assertEqual(got["project"], "example")
+        self.assertEqual(got["project_type"], "repo")
 
     def test_compaction_marker_forces_only_conversations_with_pending_speech(self):
         # The marker for ses_open precedes its turn line in the same batch:
@@ -1331,6 +1374,32 @@ class SessionOpenTests(DaemonStateTest):
     def _open(self, prompt="how does the deploy gate work?", project="example", **extra):
         with mock.patch.object(self.store, "embed", side_effect=self._stub_embed):
             return self.state.session_open({"prompt": prompt, "project": project, **extra})
+
+    def test_the_open_records_the_resolution_type_and_shows_nothing(self):
+        # The recording stands: session_open's lineage registration names
+        # how the project was resolved. The reply carries no type — the
+        # session row is the only surface (review 1622: record it, that's
+        # all) — and the site needing both values calls the resolution
+        # once, never name-then-type.
+        self._seed_kb()
+        with mock.patch.object(
+            daemon, "resolve_project_with_type", return_value=("example", "repo")
+        ) as resolve:
+            result = self.state.session_open(
+                {
+                    "prompt": "how does the deploy gate work?",
+                    "cwd": "/tmp/checkouts/example",
+                    "app": "opencode",
+                    "conversation_id": "ses_typed",
+                    "initiator": "human",
+                }
+            )
+        self.assertEqual(resolve.call_count, 1)
+        self.assertNotIn("project_type", result)
+        got = self.store.conn.execute(
+            "SELECT project_type FROM session WHERE client_conversation_id = 'ses_typed'"
+        ).fetchone()
+        self.assertEqual(got["project_type"], "repo")
 
     def test_exclusions_cannot_starve_the_block(self):
         # The regression that shaped the scorer contract: folded rows are

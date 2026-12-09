@@ -14,8 +14,11 @@ from memory_store.capture import (
     classify_capture,
     deliberate_source,
     detect_project,
+    detect_project_resolution,
     is_title_gen_template,
+    project_type_of,
     resolve_project,
+    resolve_project_with_type,
 )
 
 
@@ -108,6 +111,68 @@ class DetectProjectTests(unittest.TestCase):
             )
             # The worktree's basename is junk; detect_project must find myrepo.
             self.assertEqual(detect_project(str(Path(base) / "wt-main-xyz")), "myrepo")
+
+    def test_the_chain_names_the_remote_step_when_git_identity_wins(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as base:
+            main = Path(base) / "remoterepo"
+            main.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=main, check=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://example.com/some/remoterepo.git"],
+                cwd=main,
+                check=True,
+            )
+            self.assertEqual(detect_project_resolution(str(main)), ("remoterepo", "remote"))
+            self.assertEqual(resolve_project_with_type(str(main)), ("remoterepo", "repo"))
+
+    def test_the_chain_names_the_common_dir_step_for_a_worktree(self):
+        # A worktree carries no remote of its own; the chain wins on the
+        # common dir and the type is still repo-based — a worktree is a
+        # repo checkout, not a loose directory.
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as base:
+            main = Path(base) / "myrepo"
+            main.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=main, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=main, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=main, check=True)
+            (main / "f").write_text("x")
+            subprocess.run(["git", "add", "."], cwd=main, check=True)
+            subprocess.run(["git", "commit", "-qm", "init", "--no-gpg-sign"], cwd=main, check=True)
+            subprocess.run(
+                ["git", "worktree", "add", "-q", str(Path(base) / "wt-main-xyz")],
+                cwd=main,
+                check=True,
+            )
+            name, step = detect_project_resolution(str(Path(base) / "wt-main-xyz"))
+            self.assertEqual((name, step), ("myrepo", "common-dir"))
+            self.assertEqual(project_type_of(step), "repo")
+
+    def test_the_chain_names_the_basename_step_on_a_plain_directory(self):
+        # No git identity reachable: the terminal fallback wins and the
+        # type is the directory itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(detect_project_resolution(tmp), (os.path.basename(tmp), "basename"))
+            self.assertEqual(resolve_project_with_type(tmp), (os.path.basename(tmp), "directory"))
+
+    def test_the_project_type_maps_repo_directory_and_unknown(self):
+        self.assertEqual(project_type_of("remote"), "repo")
+        self.assertEqual(project_type_of("common-dir"), "repo")
+        self.assertEqual(project_type_of("basename"), "directory")
+        # No step, no type: unknown, never a made-up third value.
+        self.assertEqual(project_type_of(""), "")
+        self.assertEqual(project_type_of("somewhere-else"), "")
+
+    def test_no_directory_resolves_to_no_type(self):
+        self.assertEqual(detect_project_resolution(None), ("", ""))
+        self.assertEqual(detect_project_resolution(""), ("", ""))
+        self.assertEqual(resolve_project_with_type(None), ("", ""))
+        self.assertEqual(resolve_project_with_type(""), ("", ""))
+        self.assertEqual(resolve_project(None), "")
+        self.assertEqual(resolve_project(""), "")
 
     def test_no_directory_resolves_to_nothing(self):
         # The daemon serves every session from cwd '/', so resolving the

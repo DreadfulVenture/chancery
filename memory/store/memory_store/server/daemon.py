@@ -52,6 +52,7 @@ from memory_store.capture import (
     classify_capture,
     is_title_gen_template,
     resolve_project,
+    resolve_project_with_type,
 )
 from memory_store.consolidation.client_consolidation import ClientConsolidator
 from memory_store.consolidation.consolidation import pending_backlog, stamped
@@ -678,7 +679,7 @@ def drain_captures(
                 app = (turn.get("app") or "").strip()
                 if app and conversation_id:
                     parent = (turn.get("parent_conversation_id") or "").strip() or None
-                    project = resolve_project(turn.get("cwd"))
+                    project, project_type = resolve_project_with_type(turn.get("cwd"))
                     initiator = (turn.get("initiator") or "").strip().lower()
                     store.get_or_create_session(
                         machine=machine_id,
@@ -687,6 +688,7 @@ def drain_captures(
                         project=project,
                         parent_conversation_id=parent,
                         initiator=initiator,
+                        project_type=project_type,
                     )
                     try:
                         sync.enqueue(
@@ -697,6 +699,7 @@ def drain_captures(
                                 "conversation_id": conversation_id,
                                 "parent_conversation_id": parent,
                                 "project": project,
+                                "project_type": project_type,
                                 "initiator": initiator,
                             },
                         )
@@ -708,7 +711,7 @@ def drain_captures(
                 continue
             if is_title_gen_template(content):
                 continue
-            project = resolve_project(turn.get("cwd"))
+            project, project_type = resolve_project_with_type(turn.get("cwd"))
             conversation_id = turn.get("conversation_id") or "unknown"
             # Naming the client is the queueing client's job. Storing one
             # under a guess is worse than losing it: the row looks authored
@@ -735,6 +738,7 @@ def drain_captures(
                 client_conversation_id=conversation_id,
                 project=project,
                 initiator=initiator,
+                project_type=project_type,
             )
             if not was_registered:
                 try:
@@ -745,6 +749,7 @@ def drain_captures(
                             "tool": app,
                             "conversation_id": conversation_id,
                             "project": project,
+                            "project_type": project_type,
                             "initiator": initiator,
                         },
                     )
@@ -770,6 +775,7 @@ def drain_captures(
                 "session_id": conversation_id,
                 "kind": kind,
                 "project": project,
+                "project_type": project_type,
                 "origin": "capture",
                 "app": app,
                 "captured_by": machine_id,
@@ -1259,17 +1265,23 @@ class DaemonState:
         conversation_id = str(body.get("conversation_id") or "").strip()
         app = (body.get("app") or "").strip()
         initiator = (body.get("initiator") or "").strip().lower()
+        # One resolution call for both values (the chain walks once per
+        # cwd). A client-supplied project override names the KB lookup
+        # only; the type stays the cwd's verdict, and a call that names no
+        # cwd leaves it empty — unknown.
+        resolved_project, project_type = resolve_project_with_type(body.get("cwd"))
         if app and conversation_id and initiator in ("human", "agent"):
             self.store.get_or_create_session(
                 self.machine_id,
                 app,
                 conversation_id,
-                project=resolve_project(body.get("cwd")),
+                project=resolved_project,
                 initiator=initiator,
+                project_type=project_type,
             )
         # Project stamp is the server's job (one detect_project
         # implementation); a client-supplied value is only an override.
-        project = body.get("project") or resolve_project(body.get("cwd"))
+        project = body.get("project") or resolved_project
         if not prompt or not project:
             return {"status": "ok", "doc": None}
         with spans.span("session.open", prompt_chars=len(prompt)) as node:

@@ -518,6 +518,12 @@ _MIGRATIONS = [
     # Lineage-gated writes (PRD 20261114-lineage-gated-writes): who started
     # the conversation. Empty reads as the legacy pool (human).
     "ALTER TABLE session ADD COLUMN initiator TEXT NOT NULL DEFAULT ''",
+    # How the session's project name was resolved: 'repo' (git identity —
+    # remote origin or the common dir a worktree resolves through) or
+    # 'directory' (the directory basename alone). Empty on rows that
+    # predate the column: unknown, rendered as absent wherever the type
+    # surfaces — never read as either known value.
+    "ALTER TABLE session ADD COLUMN project_type TEXT NOT NULL DEFAULT ''",
 ]
 
 
@@ -622,6 +628,12 @@ CREATE TABLE IF NOT EXISTS session (
     -- from clients that do not say; the lineage resolver treats empty as
     -- the legacy pool (human), which every pre-lineage client was.
     initiator TEXT NOT NULL DEFAULT '',
+    -- How the project name above was resolved: 'repo' when the detection
+    -- chain won on git identity (remote origin, or the common dir a
+    -- worktree resolves through), 'directory' when only the directory
+    -- basename carried it. Empty on rows that predate the column —
+    -- unknown, not a third value; readers render it as absent.
+    project_type TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     UNIQUE(machine, tool, client_conversation_id)
@@ -1801,6 +1813,7 @@ class Store:
         project: str = "",
         parent_conversation_id: str | None = None,
         initiator: str = "",
+        project_type: str = "",
     ) -> str:
         """Register a session by its opaque client conversation id and return
         the store-owned session id. A child (parent_conversation_id given)
@@ -1813,18 +1826,26 @@ class Store:
         Cursor windows resolve on the first turn that names a workspace).
         `initiator` names who started the conversation ('human' | 'agent'),
         declared by the client layer from its own session metadata; a value
-        never overwrites a stated one."""
+        never overwrites a stated one. `project_type` names how `project`
+        was resolved ('repo' | 'directory', capture.py's chain verdict);
+        anything else reads as unknown and backfills only an unknown, the
+        way a legacy row's empty value does."""
         initiator = (initiator or "").strip().lower()
         if initiator not in ("human", "agent"):
             initiator = ""
+        project_type = (project_type or "").strip().lower()
+        if project_type not in ("repo", "directory"):
+            project_type = ""
         parent_id = (
-            self.get_or_create_session(machine, tool, parent_conversation_id, project=project)
+            self.get_or_create_session(
+                machine, tool, parent_conversation_id, project=project, project_type=project_type
+            )
             if parent_conversation_id
             else None
         )
         with self._lock, self.conn:
             existing = self.conn.execute(
-                "SELECT id, project, initiator, parent_session_id FROM session "
+                "SELECT id, project, initiator, project_type, parent_session_id FROM session "
                 "WHERE machine = ? AND tool = ? AND client_conversation_id = ?",
                 (machine, tool, client_conversation_id),
             ).fetchone()
@@ -1833,10 +1854,14 @@ class Store:
                 # before the registration line carrying the structural link
                 # drains, and without this the link never lands — the
                 # session stays unanchored for life (PRD
-                # 20261114-lineage-gated-writes).
+                # 20261114-lineage-gated-writes). project_type backfills the
+                # same way: a row that predates the column (or registered
+                # from a record that carried no resolution) reads unknown
+                # until a path that resolved the chain names the type.
                 if (
                     (project and not existing["project"])
                     or (initiator and not existing["initiator"])
+                    or (project_type and not existing["project_type"])
                     or (parent_id and not existing["parent_session_id"])
                 ):
                     self.conn.execute(
@@ -1845,6 +1870,8 @@ class Store:
                         "THEN ? ELSE project END, "
                         "initiator = CASE WHEN ? != '' AND initiator = '' "
                         "THEN ? ELSE initiator END, "
+                        "project_type = CASE WHEN ? != '' AND project_type = '' "
+                        "THEN ? ELSE project_type END, "
                         "parent_session_id = COALESCE(parent_session_id, ?), "
                         "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') "
                         "WHERE id = ?",
@@ -1853,6 +1880,8 @@ class Store:
                             project,
                             initiator,
                             initiator,
+                            project_type,
+                            project_type,
                             parent_id,
                             existing["id"],
                         ),
@@ -1862,8 +1891,8 @@ class Store:
             self.conn.execute(
                 """INSERT INTO session
                    (id, client_conversation_id, machine, tool, project,
-                    parent_session_id, role, initiator)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    parent_session_id, role, initiator, project_type)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     client_conversation_id,
@@ -1873,6 +1902,7 @@ class Store:
                     parent_id,
                     "subagent" if parent_conversation_id else "main",
                     initiator,
+                    project_type,
                 ),
             )
             return session_id
@@ -1975,6 +2005,7 @@ class Store:
             tool=row.get("app", "") or "",
             client_conversation_id=row.get("session_id") or "unknown",
             project=row.get("project", ""),
+            project_type=row.get("project_type", ""),
             # The originating drain resolved this session from the client's
             # declaration; the mirror carries the same value so a replayed
             # record cannot create an unidentified (agent-resolving) row
@@ -2115,7 +2146,8 @@ class Store:
             """SELECT a.id, a.scope, a.content, a.source, a.kind, a.timestamp,
                       a.importance, a.veracity, a.author_id, a.author_type,
                       a.project, a.app, a.metadata_json,
-                      s.machine, s.tool, s.client_conversation_id, s.project AS session_project
+                      s.machine, s.tool, s.client_conversation_id,
+                      s.project AS session_project, s.project_type AS session_project_type
                FROM agent_memory a JOIN session s ON a.session_id = s.id
                WHERE a.id = ?""",
             (row_id,),
@@ -2129,6 +2161,7 @@ class Store:
             "tool": payload.pop("tool", ""),
             "conversation_id": payload.pop("client_conversation_id", ""),
             "project": payload.pop("session_project", ""),
+            "project_type": payload.pop("session_project_type", ""),
         }
         return payload
 
@@ -3321,6 +3354,7 @@ class Store:
             tool=session.get("tool") or "",
             client_conversation_id=session.get("conversation_id") or "",
             project=session.get("project") or "",
+            project_type=session.get("project_type") or "",
         )
 
     def _rematerialize_for(self, op: str) -> None:

@@ -19,11 +19,14 @@ from memory_store.store import EMBEDDING_DIM, MAX_MEMORY_CHARS, Store
 from memory_store.sync import SyncClient
 
 
-def stub_repo(name):
-    """Patch detect_project to a fixed name so tests don't touch the
-    filesystem. The handlers resolve it from the memory module's
-    namespace."""
-    return mock.patch("memory_store.mcp_commands.memory.detect_project", return_value=name)
+def stub_repo(name, step="remote"):
+    """Patch the resolution chain to a fixed verdict so tests don't touch
+    the filesystem. The handlers resolve it from the memory module's
+    namespace; the step rides along the way the real chain returns it."""
+    return mock.patch(
+        "memory_store.mcp_commands.memory.detect_project_resolution",
+        return_value=(name, step),
+    )
 
 
 class RememberTests(unittest.TestCase):
@@ -46,6 +49,25 @@ class RememberTests(unittest.TestCase):
             )
         self.assertEqual(result["source"], "convention")
         self.assertEqual(result["project"], "example")
+
+    def test_remember_registers_the_session_with_the_resolution_type(self):
+        # The tool-carried cwd is one of the two write paths that resolve a
+        # session: the row it registers records HOW the project was
+        # resolved, not only the name.
+        with stub_repo("example", step="remote"):
+            self.h.call(
+                "memory_remember",
+                app="test",
+                conversation_id="ses_type1",
+                content="a typed write",
+                source="fact",
+                cwd="/tmp/opencode/some-worktree",
+            )
+        got = self.store.conn.execute(
+            "SELECT project, project_type FROM session WHERE client_conversation_id = 'ses_type1'"
+        ).fetchone()
+        self.assertEqual(got["project"], "example")
+        self.assertEqual(got["project_type"], "repo")
 
     def test_remember_past_the_injection_budget_says_so(self):
         # Consolidating duplicates is what pushes rows over, and the loss

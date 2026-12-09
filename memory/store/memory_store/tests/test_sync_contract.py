@@ -442,7 +442,13 @@ class RoundTripTests(_ContractCase):
         self.assertEqual(record["kind"], "agent_memory")
         self.assertEqual(
             record["payload"]["session"],
-            {"machine": "host-a", "tool": "test", "conversation_id": "ses_rt", "project": ""},
+            {
+                "machine": "host-a",
+                "tool": "test",
+                "conversation_id": "ses_rt",
+                "project": "",
+                "project_type": "",
+            },
         )
         self._assert_accepted(1)
         session = self.store.conn.execute(

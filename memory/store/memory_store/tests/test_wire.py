@@ -92,16 +92,25 @@ class PersonaWireTests(unittest.TestCase):
 
 
 class ProjectPatchMixin:
-    """Patch detect_project in BOTH namespaces the tools reach it through —
-    tools' direct import (memory_remember) and capture's own reference
-    (resolve_project, used by rule_codify/memory_recall) — and clear the
-    resolution memo around the patch window."""
+    """Patch the resolution chain in BOTH namespaces the tools reach it
+    through — tools' direct import (memory_remember) and capture's own
+    reference (resolve_project, used by rule_codify/memory_recall) — and
+    clear the resolution memo around the patch window. The patch returns
+    the chain's full verdict: the name and the step that won."""
 
     def patched_project(self, name="example"):
         capture._project_cache.clear()
         patchers = [
-            mock.patch.object(memory_commands, "detect_project", return_value=name),
-            mock.patch.object(capture, "detect_project", return_value=name),
+            mock.patch.object(
+                memory_commands,
+                "detect_project_resolution",
+                return_value=(name, "remote"),
+            ),
+            mock.patch.object(
+                capture,
+                "detect_project_resolution",
+                return_value=(name, "remote"),
+            ),
         ]
         for patcher in patchers:
             patcher.start()
@@ -164,15 +173,21 @@ class ScopeTests(ProjectPatchMixin, unittest.TestCase):
         self.assertEqual(row["scope"], "example")
 
     def test_workspace_memoized_per_cwd(self):
-        # Same cwd resolves once (one detect_project call); the memo serves
-        # repeats. A different cwd resolves its own entry.
-        with mock.patch.object(capture, "detect_project", return_value="example") as detector:
+        # Same cwd resolves once (one chain call); the memo serves
+        # repeats — including the pair accessor, so a site needing name
+        # and type still walks the chain once. A different cwd resolves
+        # its own entry.
+        with mock.patch.object(
+            capture, "detect_project_resolution", return_value=("example", "remote")
+        ) as detector:
             first = capture.resolve_project("/tmp/opencode/memo-probe")
             second = capture.resolve_project("/tmp/opencode/memo-probe")
             third = capture.resolve_project("/tmp/other/probe")
+            pair = capture.resolve_project_with_type("/tmp/opencode/memo-probe")
             self.assertEqual(first, "example")
             self.assertEqual(second, "example")
             self.assertEqual(third, "example")
+            self.assertEqual(pair, ("example", "repo"))
             self.assertEqual(detector.call_count, 2)
 
     def test_recall_scope_boost(self):
@@ -308,11 +323,13 @@ class SessionContextTests(ProjectPatchMixin, unittest.TestCase):
         self.assertEqual(result["project"], "example")
 
     def test_remember_resolves_the_directory_it_was_given(self):
-        # The other tests stub detect_project to a fixed name, which would pass
+        # The other tests stub the chain to a fixed name, which would pass
         # even if the stamp ignored cwd entirely. Mapping the path to its own
         # basename is what shows the directory reaching the resolver.
         with mock.patch.object(
-            memory_commands, "detect_project", side_effect=lambda cwd: Path(cwd).name
+            memory_commands,
+            "detect_project_resolution",
+            side_effect=lambda cwd: (Path(cwd).name, "basename"),
         ):
             result = self.harness.call(
                 "memory_remember",
