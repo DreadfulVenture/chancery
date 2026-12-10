@@ -105,15 +105,27 @@ registry before steering an unfamiliar lane, addressing sessions by role instead
 
 ## Publication hygiene
 
-This repo is published to a public GitHub mirror as MIT, while the private Forgejo stays the working origin. Nothing
-private enters the tree, the history, or a commit message. New prose and new code never name: the private forge or its
-domains, employer systems or addresses, the machine names of the operator's hosts, other private repos or trackers
-(other systems' PR or project numbers), internal tool names, or personal usernames in fixtures. Use the neutral
-placeholders the tree already carries: the example.com forge, git, and service hosts, the neutral login, "the operator",
-and host role words ("the hub host", "a client host", "a laptop"). PRJ-### ids and "the operator" are expected and fine.
+The surfaces this section governs, named once: everything the tree publishes (skills, product docs, the instruction
+files the tree ships, and AGENTS.md itself), a pull request's title and body (the squash merge bakes them into the
+mirrored history), and commit messages. Linear tickets are not publication surfaces — they stay private and carry
+process narration.
 
-A pull request's title and body are publication surfaces too: the squash merge bakes them into the mirrored history.
-Before creating a PR or updating its title or body, run a publication pass over the exact text — host names become role
-words ("the forge host", "the sessions host", "the daemon host"), private domains and paths go unnamed, deployment
-forensics and incident specifics reduce to the defect class, and process narration stays out (it lives in the ticket).
-The pass is a required step, not a style habit.
+The privacy axis applies to all of them, no exceptions. This repo is published to a public mirror while the private
+forge host stays the working origin. Nothing private enters the tree, the history, or a commit message. New prose and
+new code never name: the private forge or its domains, employer systems or addresses, the machine names of the
+operator's hosts, other private repos or trackers (other systems' PR or project numbers), internal tool names, or
+personal usernames in fixtures. Use the neutral placeholders the tree already carries: the example.com forge, git, and
+service hosts, the neutral login, "the operator", and host role words ("the hub host", "a client host", "a laptop").
+PRJ-### ids and "the operator" are expected and fine. Before creating a PR or updating its title or body, run a
+publication pass over the exact text — host names become role words ("the forge host", "the sessions host", "the daemon
+host"), private domains and paths go unnamed, deployment forensics and incident specifics reduce to the defect class,
+and process narration stays out (it lives in the ticket). The pass is a required step, not a style habit.
+
+The audience axis applies to prose written for a reader to act on: skills, product docs, and the instruction files the
+tree ships. It does not apply to repo-internal coordination text — AGENTS.md, commit messages, and pull request titles
+and bodies are written for the team. On that reader-facing prose: it addresses the public reader, any deployment's
+agent, any user; the operator is one reader, never the assumed one. A ruling written for the operator alone reads as
+instruction to every user's agent: a note about this repo's own review process, written as if only the operator would
+read it, once read as an invitation for every user's agent to file pull requests against the repo. House process and
+internal rulings stay out of reader-facing prose, or are stated as one deployment's configuration, not as instruction to
+the reader.
