@@ -18,6 +18,7 @@ import {
   passesOver,
   register,
   settle,
+  stampedWatches,
   waitFor,
   withWatcher,
 } from "./github-suite.ts";
@@ -776,7 +777,7 @@ test("a fork pull request's run awaiting approval holds the verdict beside finis
   }
 });
 
-test("a github-branch watch validates its ref, claims per branch, and survives its branch's deletion", async () => {
+test("a github-branch watch validates its ref and claims per branch; a pull request numbered like the branch is a different watch", async () => {
   const state = ghState();
   await withWatcher(state, async (fixture) => {
     await assert.rejects(
@@ -788,8 +789,9 @@ test("a github-branch watch validates its ref, claims per branch, and survives i
       /ref must be a branch name/,
     );
 
-    // The branch does not exist (yet, or any more): the watch registers,
+    // The branch exists, with no CI surfaces yet: the watch registers,
     // keeps its row, and wakes nothing.
+    state.branches["gone"] = SHA_A;
     const first = await register(fixture, "ses-1", {
       kind: "github-branch",
       repo: REPO,
@@ -824,5 +826,150 @@ test("a github-branch watch validates its ref, claims per branch, and survives i
     assert.equal(pr12.existing, false);
     assert.notEqual(pr12.id, branch12.id);
     await settle(2);
+  });
+});
+
+test("a github-branch watch's register refuses a branch the remote does not have: no row stamped", async () => {
+  const state = ghState();
+  await withWatcher(state, async (fixture) => {
+    // The register-time probe reads the branch once: the api's 404 is
+    // the absence answer, the register refuses named, and nothing
+    // stamps — a watch whose branch never existed can never serve a
+    // head, and the poll's dissolve strikes stay the
+    // existed-then-vanished class's exit.
+    await assert.rejects(
+      register(fixture, "ses-1", {
+        kind: "github-branch",
+        repo: REPO,
+        ref: "nik/never-pushed",
+      }),
+      /the branch is absent on the remote/,
+    );
+    assert.equal(stampedWatches(fixture, "ses-1").length, 0);
+  });
+});
+
+test("a github branch register whose probe read cannot run stamps the row pending, and the first pass clears it", async () => {
+  const state = ghState();
+  state.branches["feat/x"] = SHA_A;
+  state.workflowRuns[SHA_A] = [mkWorkflowRun(1)];
+  state.outage = true;
+  await withWatcher(state, async (fixture) => {
+    await register(fixture, "ses-1", {
+      kind: "github-branch",
+      repo: REPO,
+      ref: "feat/x",
+    });
+    const row = ghRow(fixture, "ses-1", "github-branch")!;
+    assert.equal(row.baseline, "pending");
+    assert.equal(typeof row.baselineAt, "number");
+
+    // The api answers again: the first pass resolves the head, spends
+    // the empty backlog, and wakes the verdict — the pending flag gone.
+    state.outage = false;
+    await waitFor(() => fixture.mails.length === 1);
+    assert.ok(fixture.mails[0].text.includes(`CI success on ${SHA_A}`));
+    assert.equal(ghRow(fixture, "ses-1", "github-branch")!.baseline, undefined);
+  });
+});
+
+test("a merged-and-deleted branch dissolves the watch at the second absent pass: silent, no mail, no forget owed", async () => {
+  const state = ghState();
+  state.branches["feat/x"] = SHA_A;
+  state.workflowRuns[SHA_A] = [mkWorkflowRun(1)];
+  await withWatcher(state, async (fixture) => {
+    await register(fixture, "ses-1", {
+      kind: "github-branch",
+      repo: REPO,
+      ref: "feat/x",
+    });
+    await waitFor(() => fixture.mails.length === 1);
+
+    // The branch is deleted on the remote: the branch read answers the
+    // api's 404 — the client's null, the only absence evidence. The
+    // first absent pass holds (one absence is a flake's evidence, not a
+    // death); the second ends the watch silently, the reviewer watch's
+    // dissolve shape — no mail, the row leaves the stamp, no forget
+    // owed, and no read follows the dissolve.
+    delete state.branches["feat/x"];
+    await passesOver(state, "/branches/feat", 1);
+    assert.ok(ghRow(fixture, "ses-1", "github-branch"), "one absence holds");
+    await waitFor(() => stampedWatches(fixture, "ses-1").length === 0);
+    assert.equal(fixture.mails.length, 1, "the dissolve sends no mail");
+    // The dissolved watch reads nothing further: the branch reads stop
+    // at the dissolve, the quota the dead watch spent stays spent.
+    const branchReads = () =>
+      state.calls.filter((call) => call.includes("/branches/feat")).length;
+    const readsAtDissolve = branchReads();
+    await settle(40);
+    assert.equal(branchReads(), readsAtDissolve);
+    assert.equal(fixture.mails.length, 1, "nothing follows the dissolve");
+  });
+});
+
+test("a transient branch-read failure holds the retry path: the watch survives and wakes when the api answers again", async () => {
+  const state = ghState();
+  state.branches["feat/x"] = SHA_A;
+  state.workflowRuns[SHA_A] = [mkWorkflowRun(1)];
+  await withWatcher(state, async (fixture) => {
+    await register(fixture, "ses-1", {
+      kind: "github-branch",
+      repo: REPO,
+      ref: "feat/x",
+    });
+    await waitFor(() => fixture.mails.length === 1);
+
+    // The api fails every read (an outage, not a 404): the branch read
+    // throws, the strike count never moves, and the watch keeps its row
+    // through as many failing passes as the settle runs.
+    state.outage = true;
+    await passesOver(state, "/branches/feat", 2);
+    assert.ok(
+      ghRow(fixture, "ses-1", "github-branch"),
+      "a failed read dissolves nothing",
+    );
+    assert.equal(fixture.mails.length, 1);
+
+    // The api answers again: a pushed new head's verdict wakes — the
+    // watch survived.
+    state.outage = false;
+    state.branches["feat/x"] = SHA_B;
+    state.workflowRuns[SHA_B] = [mkWorkflowRun(2)];
+    await waitFor(() => fixture.mails.length === 2);
+    assert.ok(fixture.mails[1].text.includes(`CI success on ${SHA_B}`));
+  });
+});
+
+test("a healthy read between absences resets the strike count: the watch wakes when the branch returns, and the next death still needs two absences", async () => {
+  const state = ghState();
+  state.branches["feat/x"] = SHA_A;
+  state.workflowRuns[SHA_A] = [mkWorkflowRun(1)];
+  await withWatcher(state, async (fixture) => {
+    await register(fixture, "ses-1", {
+      kind: "github-branch",
+      repo: REPO,
+      ref: "feat/x",
+    });
+    await waitFor(() => fixture.mails.length === 1);
+
+    // The branch is deleted: one absence holds — the strike count is 1,
+    // the row stays.
+    delete state.branches["feat/x"];
+    await passesOver(state, "/branches/feat", 1);
+    assert.ok(ghRow(fixture, "ses-1", "github-branch"), "one absence holds");
+
+    // The branch returns with a fresh head: the found resolution resets
+    // the count, and the new head's verdict wakes.
+    state.branches["feat/x"] = SHA_B;
+    state.workflowRuns[SHA_B] = [mkWorkflowRun(2)];
+    await waitFor(() => fixture.mails.length === 2);
+
+    // Deleted again: the count restarted — one absence holds — and the
+    // second consecutive absence dissolves.
+    delete state.branches["feat/x"];
+    await passesOver(state, "/branches/feat", 1);
+    assert.ok(ghRow(fixture, "ses-1", "github-branch"), "the count restarted");
+    await waitFor(() => stampedWatches(fixture, "ses-1").length === 0);
+    assert.equal(fixture.mails.length, 2, "the dissolve sends no mail");
   });
 });

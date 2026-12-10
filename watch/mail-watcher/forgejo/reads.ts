@@ -39,6 +39,11 @@ export type ForgejoReads = {
     page: number,
     limit: number,
   ) => Promise<unknown>;
+  // The settings endpoint's api block (GET /settings/api): the forge's
+  // own list-page ceiling (max_response_items) rides it, the number the
+  // branch walk asks for. Optional — a host built without it walks with
+  // the default ask and the empty-page termination carries correctness.
+  settingsApi?: () => Promise<unknown>;
 };
 
 // The ingest half (PRJ-542): the verified webhook deliveries' queue,

@@ -79,7 +79,14 @@ type WatchCore =
       claimed: false;
       existing: boolean;
     }
-  | { registered: false; reason: string };
+  | {
+      registered: false;
+      reason: string;
+      // The designed skip (the branch has no upstream): the next dispatch
+      // re-probes it, so it rides the debug surface, never the degrade's
+      // error line.
+      designed?: boolean;
+    };
 
 // The leg's full reply: a registered branch watch carries its
 // pr-reviews leg's outcome beside it; a degraded one is the core.
@@ -226,6 +233,56 @@ function forgejoHostsOf(ctx: HostContext): Set<string> | undefined {
   );
 }
 
+// The upstream probe (the auto-watch leak's dispatch half): a branch the
+// origin remote does not have — a local-only branch, a review-pr branch
+// never pushed — cannot have CI or reviews, so its auto-watch is noise by
+// construction (the accreted registry that exhausted the token's hourly
+// quota, 2026-12-09). One ls-remote against the origin answers it: a
+// non-empty answer names the branch present, an empty answer names it
+// absent (the ref match is exact — refs/heads/<branch>, never a tag's).
+// A probe that cannot run (an unreachable remote, an auth refusal) says
+// nothing either way: the register proceeds — the forge register's own
+// probe and the sources' branch dissolves carry the absent case from
+// here — and the next dispatch probes again. The probe runs before the
+// repo resolution: the absence answer is the branch's, not the repo's.
+const upstreamProbeOf = async (
+  directory: string,
+  branch: string,
+): Promise<"present" | "absent" | "unread"> => {
+  try {
+    const answer = await gitRun(
+      directory,
+      ["ls-remote", "origin", `refs/heads/${branch}`],
+      10_000,
+    );
+    return answer.trim() === "" ? "absent" : "present";
+  } catch {
+    return "unread";
+  }
+};
+
+// The designed skip: the branch has no upstream — no watch YET. The
+// reply carries the designed flag, so the dispatch's watch leg rides the
+// debug surface with it, never the degrade's error line, and the reason
+// names the remedy: the slice branch's first push registers the watch
+// (orchestrate's publication step), so a head exists exactly when a
+// watch can watch it and nothing ever polls a branch the remote does
+// not have.
+const upstreamSkipOf = async (
+  directory: string,
+  branch: string,
+  sessionID: string,
+  debug: DebugLog,
+): Promise<Extract<WatchCore, { registered: false }> | null> => {
+  if ((await upstreamProbeOf(directory, branch)) !== "absent") return null;
+  debug("watch.upstream.absent", { session: sessionID, branch, directory });
+  return {
+    registered: false,
+    reason: `branch ${branch} is absent on the origin remote — no watch was registered yet, and the slice proceeds without one; the branch's first push registers the watch, so a head exists exactly when a watch can watch it`,
+    designed: true,
+  };
+};
+
 // The auto-watch leg itself. Every gap degrades named — the watcher
 // family is not enrolled on every host's daemon — and the leg never
 // throws: the watch rides mail, the dispatch's work does not. Exported
@@ -240,42 +297,64 @@ export async function autoWatchBranch(
   debug: DebugLog,
 ): Promise<WatchReply> {
   try {
-    const read = await watcherToolOf(ctx, WATCHER_REGISTER);
-    if (read.state !== "resolved") return unresolvedWatch(read);
-    const branch = await watchBranchOf(directory, branchHint);
-    if ("reason" in branch) return branch;
-    const repo = await watchRepoOf(directory, forgejoHostsOf(ctx));
-    if ("reason" in repo) return repo;
-    const watch = await registerWatch(
-      read.tool,
-      sessionID,
-      branch.branch,
-      repo,
-      context,
-      debug,
-    );
-    if (!watch.registered) return watch;
-    // The branch watch landed: the pr-reviews leg resolves the branch's
-    // open pull request from the projection and watches its reviews —
-    // a review on it wakes this session as mail, not just the head's CI
-    // verdicts. A gap here degrades named inside the reply.
-    const prReviews = await registerPrReviews(
+    return await watchLegOf(
       ctx,
-      read.tool,
       sessionID,
-      repo.repo,
-      branch.branch,
-      watch.kind,
+      directory,
+      branchHint,
       context,
       debug,
     );
-    return { ...watch, prReviews };
   } catch (error) {
     return {
       registered: false,
       reason: `the auto-watch leg failed: ${errorText(error)}`,
     };
   }
+}
+
+// The leg's body: the tool lookup, the branch and repo reads, the
+// upstream probe's skip, the register, and the pr-reviews leg beside it.
+async function watchLegOf(
+  ctx: HostContext,
+  sessionID: string,
+  directory: string,
+  branchHint: string | undefined,
+  context: ToolContext | undefined,
+  debug: DebugLog,
+): Promise<WatchReply> {
+  const read = await watcherToolOf(ctx, WATCHER_REGISTER);
+  if (read.state !== "resolved") return unresolvedWatch(read);
+  const branch = await watchBranchOf(directory, branchHint);
+  if ("reason" in branch) return branch;
+  const skip = await upstreamSkipOf(directory, branch.branch, sessionID, debug);
+  if (skip) return skip;
+  const repo = await watchRepoOf(directory, forgejoHostsOf(ctx));
+  if ("reason" in repo) return repo;
+  const watch = await registerWatch(
+    read.tool,
+    sessionID,
+    branch.branch,
+    repo,
+    context,
+    debug,
+  );
+  if (!watch.registered) return watch;
+  // The branch watch landed: the pr-reviews leg resolves the branch's
+  // open pull request from the projection and watches its reviews —
+  // a review on it wakes this session as mail, not just the head's CI
+  // verdicts. A gap here degrades named inside the reply.
+  const prReviews = await registerPrReviews(
+    ctx,
+    read.tool,
+    sessionID,
+    repo.repo,
+    branch.branch,
+    watch.kind,
+    context,
+    debug,
+  );
+  return { ...watch, prReviews };
 }
 
 // The registry read's unresolved shapes, each reporting itself as what it
@@ -406,6 +485,58 @@ async function registerWatch(
     };
   }
   return watchReplyOf(result, { sessionID, repo, branch, kind }, debug);
+}
+
+// The dispatch's auto-watch leg (PRJ-581): the watcher family registers
+// the worktree branch's watch, so the head's CI verdicts mail this
+// session unasked. A named degrade never fails the dispatch; the
+// degrade is the deployment-side residual (the watcher family may not
+// be enrolled on every host's daemon). The leg's narration lives beside
+// the reply types it narrates.
+export async function dispatchWatchLeg(
+  ctx: HostContext,
+  debug: DebugLog,
+  context: ToolContext | undefined,
+  steps: string[],
+  io: { sessionID: string; directory: string; branch: string | undefined },
+): Promise<WatchReply> {
+  const watch = await autoWatchBranch(
+    ctx,
+    io.sessionID,
+    io.directory,
+    io.branch,
+    context,
+    debug,
+  );
+  if (watch.registered) {
+    steps.push(
+      `${io.sessionID} watched: ${watch.kind} ${watch.repo}@${watch.branch} (watch ${watch.id}${watch.claimed ? `, claimed by ${watch.claimedBy}` : watch.existing ? ", self-owned" : ""})${watch.prReviews.registered ? `, reviews watch ${watch.prReviews.id} on pr ${watch.prReviews.pr}${watch.prReviews.base ? ` (base ${watch.prReviews.base})` : ""}` : ""}`,
+    );
+    if (!watch.prReviews.registered) {
+      // The designed not-yet degrades (no open pull request yet, a
+      // stale row) are the leg's common path — the next dispatch
+      // re-resolves them — so they ride the debug surface, and the
+      // genuine degrades keep the error line.
+      if (watch.prReviews.designed)
+        debug("watch.prReviews.not-yet", {
+          session: io.sessionID,
+          reason: watch.prReviews.reason,
+        });
+      else
+        console.error(
+          `[director] dispatch auto-watch pr-reviews degraded for ${io.sessionID}: ${watch.prReviews.reason}`,
+        );
+    }
+  } else if (watch.designed) {
+    debug("watch.auto.skipped", {
+      session: io.sessionID,
+      reason: watch.reason,
+    });
+  } else
+    console.error(
+      `[director] dispatch auto-watch degraded for ${io.sessionID}: ${watch.reason}`,
+    );
+  return watch;
 }
 
 // The pr-reviews leg (DV-659): the branch's open pull request, resolved

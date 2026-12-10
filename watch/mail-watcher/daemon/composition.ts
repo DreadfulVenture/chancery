@@ -231,6 +231,9 @@ const forgejoReads = (forgejo: ReturnType<typeof forgejoClient>) => ({
   // one hooks list per watched repo per diagnosis round.
   hooksOf: (owner: string, name: string) =>
     forgejo.get(`/repos/${owner}/${name}/hooks`),
+  // The settings endpoint's api block: the forge's own list-page ceiling
+  // (max_response_items) rides it — the number the branch walk asks for.
+  settingsApi: () => forgejo.get("/settings/api"),
 });
 
 // The opt-in sources beside the Forgejo source: the Slack source when the
@@ -287,6 +290,7 @@ const forgejoSourceFor = (
       runJobs: reads.runJobs,
       jobLog: reads.jobLog,
       branchesOf: reads.branchesOf,
+      settingsApi: reads.settingsApi,
     },
     debug,
     ingest as never,

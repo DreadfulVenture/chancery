@@ -34,10 +34,18 @@
 //
 // - "github-branch" — one branch by name, the Forgejo branch watch's
 //   GitHub twin for a pushed head with no pull request yet. Its only wake
-//   is the head's CI verdict. The head resolves fresh each pass from the
-//   branch record, so a later push presents a new head; a deleted branch
-//   skips the pass and leaves the watch in place. No terminal: the watch
-//   ends at watcher_forget or when its stamped session dies.
+//   is the head's CI verdict. The register reads the branch once and
+//   refuses named on a 404 — the branch is absent on the remote (never
+//   pushed, or deleted) — so every stamped row's branch existed at
+//   register, and a slice branch still local-only at dispatch gets no
+//   watch yet: its first push registers it. The head resolves fresh each
+//   pass from the branch record, so a later push presents a new head;
+//   the branch read's 404 — the api's own absence answer for the route —
+//   dissolves the watch on the second consecutive absence (one absence
+//   holds the pass; a read that fails any other way never counts),
+//   silently, the reviewer watch's dissolve shape: a merged-and-deleted
+//   branch is not actionable news, and the row leaves with no forget
+//   owed.
 //
 // - "github-notifications" — the token user's own notifications feed
 //   (GET /notifications), the review coordinator's feed. What wakes: a
@@ -319,6 +327,11 @@ export class GitHubSource extends WatchSource {
   // extends, reset by nothing (expiry reads normally again).
   private backoffUntil = 0;
 
+  // The branch watches' absence counters, per watch id: the state the
+  // poll path's dissolve rule counts across passes (record.ts's strikes).
+  // The instance's process state — a restart re-counts, two more windows.
+  private branchAbsences = new Map<string, number>();
+
   // The token user's identity, resolved lazily for rows that carry no
   // frozen cache (the reviewer watch's): the login and team match keys
   // part-wise, filled by the reads that succeed. The reviewer module
@@ -494,9 +507,16 @@ export class GitHubSource extends WatchSource {
   // what predates the register instead — except the record read's
   // terminal refusals (registerRecordOf): a 404, or a 403 carrying the
   // SSO challenge. The kind guard and the unread-to-pending mapping are
-  // the base's template.
+  // the base's template. The branch kind reads a probe and spends
+  // nothing — its register-time gate is below.
   protected baselineKinds(): readonly string[] {
-    return [GH_KIND_PR, GH_KIND_ISSUE, GH_KIND_NOTIFICATIONS, GH_KIND_REVIEWER];
+    return [
+      GH_KIND_PR,
+      GH_KIND_ISSUE,
+      GH_KIND_NOTIFICATIONS,
+      GH_KIND_REVIEWER,
+      GH_KIND_BRANCH,
+    ];
   }
 
   protected noteBaselineUnread(_seed: WatchRowSeed, error: unknown): void {
@@ -505,21 +525,55 @@ export class GitHubSource extends WatchSource {
     this.debug("register.baseline.unread", { error: String(error) });
   }
 
+  // The notifications feed's backlog: the waking rows the feed already
+  // carries (a review request or a mention), spent at their own markers.
+  // A row of any other reason takes no marker — it can never wake.
+  private async notificationsSpendOf(): Promise<Record<
+    string,
+    boolean
+  > | null> {
+    const rows = parseNotificationRows(await this.githubReads.notifications());
+    if (rows === null) return null;
+    return Object.fromEntries(
+      rows.map((row) => [notificationMarkerOf(row), true]),
+    );
+  }
+
+  // The branch watch's register-time probe: one branch read. A 404 — the
+  // api's own absence answer — refuses the register named: a branch the
+  // remote does not have can never serve a head, and the poll's dissolve
+  // strikes exist for branches that existed and later vanished. A read
+  // that fails any other way answers null — the pending path, the github
+  // register's rule. A served branch spends nothing: the first pass
+  // wakes the current head's verdict, the branch kind's design.
+  private async branchProbeOf(
+    seed: WatchRowSeed,
+  ): Promise<Record<string, boolean> | null> {
+    const [owner, repo] = seed.repo.split("/");
+    let answer: unknown;
+    try {
+      answer = await this.githubReads.branch(owner, repo, seed.ref);
+    } catch (error) {
+      const until = this.limitNoteOf(error);
+      if (until !== null) this.noteRateLimit(until);
+      return null;
+    }
+    if (answer === null) {
+      throw new RegisterRefusalError(
+        `watcher_register: ${seed.kind} ${seed.repo}@${seed.ref} — the branch read answered HTTP 404: the branch is absent on the remote — it was never pushed, or it was deleted. No watch was registered.`,
+      );
+    }
+    return {};
+  }
+
   protected async readBaseline(
     seed: WatchRowSeed,
   ): Promise<Record<string, boolean> | null> {
     // The notifications feed's backlog: the waking rows the feed
     // already carries (a review request or a mention), spent at their
-    // own markers. A row of any other reason takes no marker — it can
-    // never wake.
+    // own markers — notificationsSpendOf.
     if (seed.kind === GH_KIND_NOTIFICATIONS) {
-      const rows = parseNotificationRows(
-        await this.githubReads.notifications(),
-      );
-      if (rows === null) return null;
-      return Object.fromEntries(
-        rows.map((row) => [notificationMarkerOf(row), true]),
-      );
+      return this.notificationsSpendOf();
     }
     // The reviewer watch's backlog: the timeline's rows, spent at
     // their markers. The record read runs first — the same refusal
@@ -534,6 +588,9 @@ export class GitHubSource extends WatchSource {
         Number(seed.ref),
       );
     }
+    // The branch watch's register-time probe: one branch read, the gate
+    // branchProbeOf carries.
+    if (seed.kind === GH_KIND_BRANCH) return this.branchProbeOf(seed);
     const [owner, repo] = seed.repo.split("/");
     const number = Number(seed.ref);
     const pr = seed.kind === GH_KIND_PR;
@@ -591,10 +648,17 @@ export class GitHubSource extends WatchSource {
         pass,
       );
     }
-    return recordPoll(this.passDeps(pass), watch, cursor, pass, {
-      pr: watch.kind === GH_KIND_PR,
-      branch: watch.kind === GH_KIND_BRANCH,
-    });
+    return recordPoll(
+      this.passDeps(pass),
+      watch,
+      cursor,
+      pass,
+      {
+        pr: watch.kind === GH_KIND_PR,
+        branch: watch.kind === GH_KIND_BRANCH,
+      },
+      this.branchAbsences,
+    );
   }
 
   // The verdicts: the event's fields laid back out under the mail

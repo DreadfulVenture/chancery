@@ -8,8 +8,7 @@
 
 import type { DebugLog } from "./debug.ts";
 import { unreadReports } from "./reports.ts";
-import { autoWatchBranch } from "./auto-watch.ts";
-import type { WatchReply } from "./auto-watch.ts";
+import { dispatchWatchLeg } from "./auto-watch.ts";
 import { dispatchLineageLeg } from "./lineage.ts";
 import {
   DIRECTOR_STAMP,
@@ -602,52 +601,6 @@ async function dispatchTail(
   });
   reply.watch = watch;
   return { content: JSON.stringify(reply), output: reply };
-}
-
-// The dispatch's auto-watch leg (PRJ-581): the watcher family registers
-// the worktree branch's watch, so the head's CI verdicts mail this
-// session unasked. A named degrade never fails the dispatch; the
-// degrade is the deployment-side residual (the watcher family may not
-// be enrolled on every host's daemon).
-async function dispatchWatchLeg(
-  ctx: HostContext,
-  debug: DebugLog,
-  context: ToolContext | undefined,
-  steps: string[],
-  io: { sessionID: string; directory: string; branch: string | undefined },
-): Promise<WatchReply> {
-  const watch = await autoWatchBranch(
-    ctx,
-    io.sessionID,
-    io.directory,
-    io.branch,
-    context,
-    debug,
-  );
-  if (watch.registered) {
-    steps.push(
-      `${io.sessionID} watched: ${watch.kind} ${watch.repo}@${watch.branch} (watch ${watch.id}${watch.claimed ? `, claimed by ${watch.claimedBy}` : watch.existing ? ", self-owned" : ""})${watch.prReviews.registered ? `, reviews watch ${watch.prReviews.id} on pr ${watch.prReviews.pr}${watch.prReviews.base ? ` (base ${watch.prReviews.base})` : ""}` : ""}`,
-    );
-    if (!watch.prReviews.registered) {
-      // The designed not-yet degrades (no open pull request yet, a
-      // stale row) are the leg's common path — the next dispatch
-      // re-resolves them — so they ride the debug surface, and the
-      // genuine degrades keep the error line.
-      if (watch.prReviews.designed)
-        debug("watch.prReviews.not-yet", {
-          session: io.sessionID,
-          reason: watch.prReviews.reason,
-        });
-      else
-        console.error(
-          `[director] dispatch auto-watch pr-reviews degraded for ${io.sessionID}: ${watch.prReviews.reason}`,
-        );
-    }
-  } else
-    console.error(
-      `[director] dispatch auto-watch degraded for ${io.sessionID}: ${watch.reason}`,
-    );
-  return watch;
 }
 
 // Unread mail the caller has not pulled yet: from this worker, and in

@@ -117,7 +117,24 @@ async function startForgejo() {
         request.method === "GET" &&
         route === "/repos/acme/widgets/branches"
       ) {
-        answer([]);
+        // The branch the dispatch's auto-watch registers on: the
+        // register-time probe walks this listing, and the branch watch's
+        // poll resolves its head from it.
+        answer([{ name: "dv-659-branch", commit: { id: "d".repeat(40) } }]);
+        return;
+      }
+      if (
+        request.method === "GET" &&
+        route === "/repos/acme/widgets/actions/runs"
+      ) {
+        answer({ total_count: 0, workflow_runs: [] });
+        return;
+      }
+      if (
+        request.method === "GET" &&
+        /^\/repos\/acme\/widgets\/commits\/[^/]+\/check-runs$/.test(route)
+      ) {
+        answer({ total_count: 0, check_runs: [] });
         return;
       }
       response.writeHead(404, { "Content-Type": "application/json" });

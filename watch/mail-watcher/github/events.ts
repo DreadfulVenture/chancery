@@ -163,6 +163,22 @@ export const changeEventOf = (record: ParsedRecord): WatchEvent => ({
   ],
 });
 
+// The branch watch's silent dissolve at the branch's death: a merged
+// branch is not actionable news — the watch's only wake was the head's
+// CI verdict, and the merge is the outcome the registering flow already
+// knows. The dissolve is the whole delivery; no forget follows it. The
+// how field rides only for the dissolve's debug line.
+export const branchGoneEventOf = (): WatchEvent => ({
+  id: "gone",
+  type: "closed",
+  terminal: true,
+  silent: true,
+  fields: [
+    { kind: "id", name: "lifecycle", value: "gone" },
+    { kind: "status", name: "how", value: "branch absent on the remote" },
+  ],
+});
+
 // The terminal close: one mail, then the watch dissolves. The fixed id
 // is the Forgejo lifecycle's pattern — the dissolve makes it once-only.
 export const closedEventOf = (record: ParsedRecord): WatchEvent => {

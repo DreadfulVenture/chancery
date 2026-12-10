@@ -67,7 +67,14 @@ import {
   reviewDedupeId,
 } from "./webhook.ts";
 import { reviewsPollOf, readBaselineOf } from "./reviews.ts";
-import { pollRun, pollHead, pollComposite, COMPOSITE_KIND } from "./head.ts";
+import {
+  BRANCH_PAGE_SIZE,
+  pollRun,
+  pollHead,
+  pollComposite,
+  COMPOSITE_KIND,
+  probeBranch,
+} from "./head.ts";
 import { repoPollOf, repoBaselineOf } from "./repo.ts";
 import { PR_LIST_PAGES, PRS_PER_READ } from "./projection/sync.ts";
 import { prepareOf } from "./prepare.ts";
@@ -119,6 +126,44 @@ export class ForgejoSource extends WatchSource {
   private readonly ingest: ForgejoIngest | null;
 
   readonly reads: ForgejoReads;
+
+  // The branch watches' absence counters, per watch id: the state the
+  // poll path's dissolve rule counts across passes (head.ts's strikes).
+  // The instance's process state — a restart re-counts, two more windows.
+  private readonly branchAbsences = new Map<string, number>();
+
+  // The forge's list-page ceiling, read once per process from the
+  // settings endpoint (GET /settings/api's max_response_items — 50, read
+  // live 2026-12-09): the number the branch walk asks for, so the ask
+  // matches what the forge can serve. One attempt, whatever the answer —
+  // the walk's empty-page termination carries the correctness when the
+  // ceiling stays unknown.
+  private branchPageSize: number | null = null;
+  private branchPageSizeTried = false;
+
+  // One settings read per process: the ceiling when the answer names a
+  // usable number, null (and the default ask) when the read failed or
+  // named nothing usable.
+  private async ensureBranchPageSize(): Promise<void> {
+    if (this.branchPageSizeTried) return;
+    this.branchPageSizeTried = true;
+    if (!this.reads.settingsApi) return;
+    try {
+      const answer = await this.reads.settingsApi();
+      const size =
+        answer &&
+        typeof answer === "object" &&
+        typeof (answer as Record<string, unknown>).max_response_items ===
+          "number"
+          ? (answer as Record<string, number>).max_response_items
+          : null;
+      if (size !== null && Number.isInteger(size) && size > 0) {
+        this.branchPageSize = size;
+      }
+    } catch {
+      // The ceiling stays unknown; the default ask rides.
+    }
+  }
 
   constructor(reads: ForgejoReads, debug: Debug, ingest?: ForgejoIngest) {
     super(debug);
@@ -195,16 +240,27 @@ export class ForgejoSource extends WatchSource {
   // and the head's already-terminal runs; its head's in-flight run at
   // register is followed, not spent (DV-674's backlog rule). The repo
   // watch spends the open PRs the repo already carries — each PR's
-  // first-sighting marker (DV-796). The kinds whose register reads one,
-  // and the read itself.
+  // first-sighting marker (DV-796). The branch kind spends no backlog —
+  // its register read is the probe (head.ts's probeBranch): a 404
+  // answer refuses the register named, a read that could not run stamps
+  // the pending row, and a served branch answers nothing spent.
+  // The kinds whose register reads one, and the read itself.
   protected baselineKinds(): readonly string[] {
-    return ["pr-reviews", "pr", "repo", COMPOSITE_KIND];
+    return ["pr-reviews", "pr", "repo", COMPOSITE_KIND, "branch"];
   }
 
   protected async readBaseline(
     seed: WatchRowSeed,
   ): Promise<Record<string, boolean> | null> {
     if (seed.kind === "repo") return repoBaselineOf(this.reads, seed);
+    if (seed.kind === "branch") {
+      await this.ensureBranchPageSize();
+      return probeBranch(
+        this.reads,
+        seed,
+        this.branchPageSize ?? BRANCH_PAGE_SIZE,
+      );
+    }
     return readBaselineOf(this.reads, seed);
   }
 
@@ -222,6 +278,7 @@ export class ForgejoSource extends WatchSource {
     cursor: WatchCursor,
     pass: PassContext,
   ): Promise<WatchEvent[] | null> {
+    await this.ensureBranchPageSize();
     const [owner, repo] = watch.repo.split("/");
     const host = this.host(watch);
     if (watch.kind === "pr-reviews") {
@@ -256,19 +313,25 @@ export class ForgejoSource extends WatchSource {
   }
 
   // The poll modules' host view of this instance: the composition's
-  // reads, the receive-side queue, the family's debug surface, and the
-  // cap journal's once-per-watch word (the repo walk's onCap).
+  // reads, the receive-side queue, the family's debug surface, the cap
+  // journal's once-per-watch word (the repo walk's onCap), the branch
+  // watches' absence counters (the dissolve rule's state), and the
+  // branch walk's ask once the settings read settled the ceiling.
   private host(watch?: AdoptedWatch): {
     debug: Debug;
     reads: ForgejoReads;
     ingest: ForgejoIngest | null;
     journalCap: () => void;
+    branchAbsences: Map<string, number>;
+    branchPageSize: number;
   } {
     return {
       debug: this.debug,
       reads: this.reads,
       ingest: this.ingest,
       journalCap: watch ? () => this.journalCapOf(watch) : () => {},
+      branchAbsences: this.branchAbsences,
+      branchPageSize: this.branchPageSize ?? BRANCH_PAGE_SIZE,
     };
   }
 
@@ -409,7 +472,8 @@ export class ForgejoSource extends WatchSource {
 
   // The delivery discipline's debug ops, named per family: verdict.* for
   // a run's CI verdict, review.* for a review wake, lifecycle.* for a
-  // pr watch's close.
+  // pr watch's close and a branch watch's silent dissolve — the silent
+  // flag's own op, so a filter tells the dissolve from a mailed close.
   debugOp(
     checkpoint: DeliverCheckpoint,
     watch: AdoptedWatch,
@@ -417,7 +481,19 @@ export class ForgejoSource extends WatchSource {
   ) {
     if (event.terminal) {
       if (checkpoint === "unstamped") {
-        return { op: "lifecycle.unstamped", attrs: { id: watch.id } };
+        return {
+          op: "lifecycle.unstamped",
+          attrs: {
+            id: watch.id,
+            ...(event.silent === true ? { silent: true } : {}),
+          },
+        };
+      }
+      if (event.silent === true) {
+        return {
+          op: "lifecycle.silent",
+          attrs: { id: watch.id, how: eventValue(event, "how") },
+        };
       }
       return {
         op: `lifecycle.${checkpoint}`,

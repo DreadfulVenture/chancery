@@ -33,6 +33,7 @@ import {
   type ParsedReview,
 } from "./parse.ts";
 import {
+  branchGoneEventOf,
   changeEventOf,
   ciEventOf,
   closedEventOf,
@@ -106,13 +107,17 @@ const changeWakeOf = (
   return undefined;
 };
 
-// The record kinds' pass: the pr, issue, and branch watches.
+// The record kinds' pass: the pr, issue, and branch watches. The branch
+// absence counter rides the source instance's map (the strikes live with
+// the source, the only state that survives across passes); an absent map
+// holds the branch as the old shape did.
 export const recordPoll = async (
   deps: GithubPassDeps,
   watch: AdoptedWatch,
   cursor: WatchCursor,
   pass: PassContext,
   kinds: { pr: boolean; branch: boolean },
+  branchAbsences?: Map<string, number>,
 ): Promise<WatchEvent[] | null> => {
   const [owner, repo] = watch.repo.split("/");
   const number = Number(watch.ref);
@@ -121,7 +126,9 @@ export const recordPoll = async (
     return null;
   }
 
-  if (kinds.branch) return pollBranch(deps, watch, cursor, pass, owner, repo);
+  if (kinds.branch) {
+    return pollBranch(deps, watch, cursor, pass, owner, repo, branchAbsences);
+  }
 
   const recordKey = `github record ${kinds.pr ? "pulls" : "issues"} ${watch.repo}#${number}`;
   const record = parseRecord(
@@ -307,9 +314,48 @@ const prCiEvents = async (
   }
 };
 
-// The branch watch's pass: the head resolves fresh each pass, so a
-// later push presents a new head and a fresh verdict to wait on. A
-// deleted branch skips the pass and leaves the watch in place.
+// The branch watch's absence strikes, stated exactly: one absence answer
+// is one strike; two consecutive absences — the strike count reaching
+// two with no found resolution between — dissolve the watch; any
+// resolved head resets the count to zero; and a read that throws never
+// counts and never resets (the pass holds, the count stands). The
+// absence evidence is the branch read's 404 — the client's null, the
+// api's own "no such ref" answer for the exact route on an authenticated
+// read that reached it; a read that fails any other way (an outage, a
+// timeout, a rate limit) throws. The dissolve rides the silent terminal,
+// the reviewer watch's dissolve shape: no mail, the row leaves the
+// registry and the stamp, no forget owed — and it exists for branches
+// that existed at register (the register probe's word, or the dispatch's
+// ls-remote) and later vanished. The counter is the source instance's,
+// per watch id; a restart re-counts (two more windows).
+const BRANCH_ABSENCE_STRIKES = 2;
+
+const branchAbsenceEvents = (
+  deps: GithubPassDeps,
+  watch: AdoptedWatch,
+  absences: Map<string, number> | undefined,
+): WatchEvent[] | null => {
+  if (!absences) return null;
+  const count = (absences.get(watch.id) ?? 0) + 1;
+  absences.set(watch.id, count);
+  if (count < BRANCH_ABSENCE_STRIKES) {
+    deps.debug("branch.absent.held", {
+      id: watch.id,
+      kind: watch.kind,
+      absent: count,
+    });
+    return null;
+  }
+  absences.delete(watch.id);
+  deps.debug("branch.absent.dissolving", { id: watch.id, kind: watch.kind });
+  return [branchGoneEventOf()];
+};
+
+// The branch watch's pass: the head resolves fresh each pass, so a later
+// push presents a new head and a fresh verdict to wait on. The branch
+// read answers the api's 404 as null — the absence evidence the strikes
+// count; every other failure throws past here and the kernel's per-watch
+// catch holds the pass.
 const pollBranch = async (
   deps: GithubPassDeps,
   watch: AdoptedWatch,
@@ -317,12 +363,17 @@ const pollBranch = async (
   pass: PassContext,
   owner: string,
   repo: string,
+  absences?: Map<string, number>,
 ): Promise<WatchEvent[] | null> => {
-  const sha = parseBranchHead(
-    await deps.memoRead(`github branch ${watch.repo}:${watch.ref}`, () =>
-      deps.reads.branch(owner, repo, watch.ref),
-    ),
+  const branchRead = await deps.memoRead(
+    `github branch ${watch.repo}:${watch.ref}`,
+    () => deps.reads.branch(owner, repo, watch.ref),
   );
+  if (branchRead === null) {
+    return branchAbsenceEvents(deps, watch, absences);
+  }
+  absences?.delete(watch.id);
+  const sha = parseBranchHead(branchRead);
   if (!sha) {
     deps.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
     return null;

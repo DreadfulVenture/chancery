@@ -150,7 +150,12 @@ provenance on its own.
   no merge endpoint in its toolset), state that fact once when the click falls to the operator, not as a repeated gate.
   The workers' brief restates the baseline because the standing floor travels with every session anyway. When a review
   request is pending on a pull request, hold the push until the review lands. A mid-review push kills the reviewer's
-  run, and the whole wait starts over.
+  run, and the whole wait starts over. At the slice branch's first push, register the branch's auto-watch then — the
+  dispatch's reply carried `registered: false` with `designed: true` while the branch was still local-only, and the
+  pushed head is the first thing a watch can watch: call the watcher family's `watcher_register` (kind `github-branch`
+  or `branch` per the origin, repo and ref as the dispatch's skipped reply named them) so the first pushed head's CI
+  verdicts mail this session. Nothing polls a branch the remote does not have: the dispatch's probe skipped the
+  local-only branch, the push moment arms the watch, and a branch that never pushed never registers one.
 - A worker's self-report is a claim. Facts come from the worktree.
 - Live-system state changes are never made by this session's hands: host and service config, daemon and service state,
   host-side files, and git state on live hosts and live clones. The lane's main checkout is the one exception: keeping

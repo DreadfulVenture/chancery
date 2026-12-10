@@ -200,6 +200,12 @@ type ForgejoState = {
   runsAnswer?: unknown;
   prStates: Map<string, PullState>;
   branches: Array<{ name: string; sha: string }>;
+  // When set, the branches listing clamps every served page to this many
+  // rows whatever the asked limit — the forge's own max_response_items
+  // behavior, read live at 50 — and the settings route names the same
+  // number. Unset: the listing serves the asked window and the settings
+  // route names 100.
+  branchClamp?: number;
   reviews: Map<string, ReviewSpec[]>;
   calls: Array<{ method: string; path: string; query: Record<string, string> }>;
   auth: string[];
@@ -281,6 +287,12 @@ export async function startForgejo(state: ForgejoState) {
       out.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       out.end(state.echo ? `${text}${state.echo}` : text);
     };
+    // The settings endpoint's api block: the page ceiling the branch
+    // walk's ask rides. A request under the outage gate answered above.
+    if (route.pathname === "/api/v1/settings/api") {
+      answerJson({ max_response_items: state.branchClamp ?? 100 });
+      return;
+    }
     const respond = () => {
       const limit = Math.max(1, Number(route.searchParams.get("limit") ?? 30));
       const page = Math.max(1, Number(route.searchParams.get("page") ?? 1));
@@ -344,11 +356,22 @@ export async function startForgejo(state: ForgejoState) {
         return;
       }
       if (rest === "branches") {
+        // The clamp: the forge's own ceiling bounds every served page
+        // whatever the ask, so the walk's termination must never key on
+        // a short page.
+        const ask = Math.max(1, Number(route.searchParams.get("limit") ?? 30));
+        const askPage = Math.max(
+          1,
+          Number(route.searchParams.get("page") ?? 1),
+        );
+        const effective = Math.min(ask, state.branchClamp ?? ask);
         answerJson(
-          window(state.branches).map((branch) => ({
-            name: branch.name,
-            commit: { id: branch.sha },
-          })),
+          state.branches
+            .slice((askPage - 1) * effective, askPage * effective)
+            .map((branch) => ({
+              name: branch.name,
+              commit: { id: branch.sha },
+            })),
         );
         return;
       }

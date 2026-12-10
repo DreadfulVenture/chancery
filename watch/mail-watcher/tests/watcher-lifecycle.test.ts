@@ -303,7 +303,7 @@ test("a pr watch's lifecycle stamp write that throws after it was applied still 
     await forgejo.close();
   }
 });
-test("a branch watch resolves the branch commit; a deleted branch never expires the watch", async () => {
+test("a branch watch resolves the branch commit; a deleted branch dissolves the watch at the second absent pass", async () => {
   const state = forgejoState();
   const forgejo = await startForgejo(state);
   try {
@@ -333,11 +333,145 @@ test("a branch watch resolves the branch commit; a deleted branch never expires 
           ),
         );
 
-        // The branch vanishes: the passes just find nothing and the
-        // watch stays registered — no expiry, no error escaping.
+        // The branch vanishes (merged-and-deleted): the first absent pass
+        // holds the watch — one absence is a flake's evidence, not a
+        // death — and the second ends it silently, the pr watch's
+        // dissolve shape. No mail, no forget owed, and no read follows.
         state.branches = [];
+        await waitFor(() => stampedWatches(fixture, "ses-1").length === 0);
+        assert.equal(fixture.mails.length, 1, "the dissolve sends no mail");
+        const readsAtDissolve = routeCount(state, /\/branches$/);
         await settle(60);
+        assert.equal(routeCount(state, /\/branches$/), readsAtDissolve);
         assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+test("a branch watch on a repo the configured forge does not have dissolves at the second 404 pass", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
+    state.branches = [{ name: "main", sha: SHA }];
+    state.runs.set(18197, makeRun({ commit_sha: SHA }));
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "branch", repo: "acme/widgets", ref: "main" },
+          { sessionID: "ses-1" },
+        );
+        await waitFor(() => fixture.mails.length === 1);
+
+        // The repo leaves the configured host (the wrong-forge rows the
+        // registry accreted): the listing read answers its marked 404
+        // every pass. Two of them dissolve the watch — silently, and the
+        // 404's error line stops with the watch.
+        state.notFound.add("/branches");
+        await waitFor(() => stampedWatches(fixture, "ses-1").length === 0);
+        assert.equal(fixture.mails.length, 1);
+        const readsAtDissolve = routeCount(state, /\/branches$/);
+        await settle(60);
+        assert.equal(routeCount(state, /\/branches$/), readsAtDissolve);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+test("a transient branch-read failure holds the retry path: the watch survives and wakes when the forge answers again", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
+    const SHA_TWO = "49583ae5f3f234e83f61027992b56271acbf1ffa";
+    state.branches = [{ name: "main", sha: SHA }];
+    state.runs.set(18197, makeRun({ commit_sha: SHA }));
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "branch", repo: "acme/widgets", ref: "main" },
+          { sessionID: "ses-1" },
+        );
+        await waitFor(() => fixture.mails.length === 1);
+
+        // The forge read fails (an outage, not a 404): the pass holds,
+        // the strike count never moves, and the watch keeps its row
+        // through as many failing passes as the settle runs.
+        state.fail.add("/branches");
+        await settle(60);
+        assert.equal(
+          stampedWatches(fixture, "ses-1").length,
+          1,
+          "a failed read dissolves nothing",
+        );
+        assert.equal(fixture.mails.length, 1);
+
+        // The forge answers again: a pushed new head's verdict wakes —
+        // the watch survived.
+        state.fail.delete("/branches");
+        state.branches = [{ name: "main", sha: SHA_TWO }];
+        state.runs.set(18199, makeRun({ id: 18199, commit_sha: SHA_TWO }));
+        await waitFor(() => fixture.mails.length === 2);
+        assert.ok(fixture.mails[1].text.includes("run 18199"));
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+test("a branch watch past the forge's page clamp resolves its head on every pass: a clamped page never strikes", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
+    const SHA_TWO = "49583ae5f3f234e83f61027992b56271acbf1ffa";
+    state.branchClamp = 50;
+    state.branches = Array.from({ length: 120 }, (_, i) => ({
+      name: `branch-${i + 1}`,
+      sha: SHA,
+    }));
+    // The watched branch sits at position 91: the clamp's second page.
+    state.branches[90] = { name: "nik/deep", sha: SHA };
+    state.runs.set(18197, makeRun({ commit_sha: SHA }));
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "branch", repo: "acme/widgets", ref: "nik/deep" },
+          { sessionID: "ses-1" },
+        );
+        await waitFor(() => fixture.mails.length === 1);
+
+        // A push: the walk finds the branch on the clamp's second page
+        // again and the new head's verdict wakes — the resolution reads
+        // past the clamp on every pass, and no absence ever struck.
+        state.branches[90] = { name: "nik/deep", sha: SHA_TWO };
+        state.runs.set(18199, makeRun({ id: 18199, commit_sha: SHA_TWO }));
+        await waitFor(() => fixture.mails.length === 2);
+        assert.ok(fixture.mails[1].text.includes("run 18199"));
         assert.equal(stampedWatches(fixture, "ses-1").length, 1);
       } finally {
         await cleanup?.();

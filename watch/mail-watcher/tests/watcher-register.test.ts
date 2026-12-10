@@ -576,3 +576,284 @@ test("watcher_list serves the durable store's rows when the host session metadat
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// The forge register's branch probe: the branch read at arm time. A 404
+// answer — the repo itself absent on the configured host, or the branch
+// never pushed — refuses the register named, no row stamped; a read that
+// could not run stamps the pending row (the github register's rule); a
+// served branch registers as the branch kind always did.
+test("the branch register refuses named when the repo is not the configured forge's: no row stamped", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.notFound.add("/branches");
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await assert.rejects(
+          tool(fixture, "watcher_register").execute(
+            { kind: "branch", repo: "acme/widgets", ref: "main" },
+            { sessionID: "ses-1" },
+          ),
+          /the branch is absent on the configured forge host/,
+        );
+        assert.equal(
+          stampedWatches(fixture, "ses-1").length,
+          0,
+          "no row was stamped",
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("the branch register refuses named when the forge serves the repo but carries no such branch", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.branches = [{ name: "main", sha: "a".repeat(40) }];
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await assert.rejects(
+          tool(fixture, "watcher_register").execute(
+            { kind: "branch", repo: "acme/widgets", ref: "nik/never-pushed" },
+            { sessionID: "ses-1" },
+          ),
+          /the branch is absent on the configured forge host/,
+        );
+        assert.equal(stampedWatches(fixture, "ses-1").length, 0);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a branch probe that cannot run keeps the pending path: the row stamps baseline-pending and the first pass splits", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
+    state.branches = [{ name: "main", sha: SHA }];
+    state.runs.set(18197, makeRun({ commit_sha: SHA }));
+    state.fail.add("/branches");
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "branch", repo: "acme/widgets", ref: "main" },
+          { sessionID: "ses-1" },
+        );
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(row.baseline, "pending");
+        assert.equal(typeof row.baselineAt, "number");
+
+        // The read heals: the first pass resolves the head, spends the
+        // empty backlog, and wakes the verdict — the pending flag gone.
+        state.fail.delete("/branches");
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("run 18197"));
+        const healed = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(healed.baseline, undefined);
+        assert.equal(healed.baselineAt, undefined);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a served branch registers as the branch kind always did: no pending flag, the probe spent nothing", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
+    state.branches = [{ name: "main", sha: SHA }];
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        const reply = JSON.parse(
+          (
+            await tool(fixture, "watcher_register").execute(
+              { kind: "branch", repo: "acme/widgets", ref: "main" },
+              { sessionID: "ses-1" },
+            )
+          ).content,
+        );
+        assert.equal(reply.outcome, undefined);
+        assert.equal(reply.existing, false);
+        assert.equal(typeof reply.id, "string");
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(row.baseline, undefined);
+        assert.deepEqual(row.delivered, {});
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+// The forge clamps every list page to its settings ceiling (50, read
+// live): the walk's termination keys on an empty page, never a short
+// one, and its ask rides the ceiling the settings read named.
+test("the branch walk reads past the forge's page clamp: a branch past position 50 registers, and the ask rides the ceiling", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const SHA = "6ee1211ada380e55f6a580c7cc20ec673b7b320b";
+    state.branchClamp = 50;
+    state.branches = Array.from({ length: 120 }, (_, i) => ({
+      name: `branch-${i + 1}`,
+      sha: SHA,
+    }));
+    // The watched branch sits at position 91: the clamp's second page.
+    state.branches[90] = { name: "nik/deep", sha: SHA };
+    state.runs.set(18197, makeRun({ commit_sha: SHA }));
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "branch", repo: "acme/widgets", ref: "nik/deep" },
+          { sessionID: "ses-1" },
+        );
+        assert.ok(
+          state.calls.some((call) => call.path.endsWith("/settings/api")),
+          "the ceiling rode the settings read",
+        );
+        const branchCalls = state.calls.filter((call) =>
+          call.path.endsWith("/branches"),
+        );
+        assert.equal(
+          branchCalls[0].query.limit,
+          "50",
+          "the walk asks what the forge can serve",
+        );
+        assert.equal(
+          branchCalls[1].query.page,
+          "2",
+          "a clamped short page is not the end",
+        );
+        // The watch resolves its head past the clamp and wakes.
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("run 18197"));
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("the probe still refuses a truly-absent branch: the walk ends at the listing's empty page past the clamp", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.branchClamp = 50;
+    state.branches = Array.from({ length: 120 }, (_, i) => ({
+      name: `branch-${i + 1}`,
+      sha: "a".repeat(40),
+    }));
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await assert.rejects(
+          tool(fixture, "watcher_register").execute(
+            { kind: "branch", repo: "acme/widgets", ref: "nik/never" },
+            { sessionID: "ses-1" },
+          ),
+          /the branch is absent on the configured forge host/,
+        );
+        assert.equal(stampedWatches(fixture, "ses-1").length, 0);
+        // 120 branches at the 50-row clamp: pages 1-3 served rows, page
+        // 4 came back empty, and that empty page — not a short one —
+        // ended the walk.
+        const branchCalls = state.calls.filter((call) =>
+          call.path.endsWith("/branches"),
+        );
+        assert.equal(
+          branchCalls.at(-1)?.query.page,
+          "4",
+          "the walk walked to the empty page",
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a walk that serves rows on every page of its bound rules nothing: the register proceeds pending", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.branchClamp = 50;
+    // 520 branches: the walk's ten 50-row pages all serve rows, so no
+    // empty page ever ends it — the branch may sit past the bound.
+    state.branches = Array.from({ length: 520 }, (_, i) => ({
+      name: `branch-${i + 1}`,
+      sha: "a".repeat(40),
+    }));
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({}, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "branch", repo: "acme/widgets", ref: "branch-9999" },
+          { sessionID: "ses-1" },
+        );
+        const row = stampedWatches(fixture, "ses-1").at(0)!;
+        assert.equal(row.baseline, "pending");
+        assert.equal(typeof row.baselineAt, "number");
+        const branchCalls = state.calls.filter((call) =>
+          call.path.endsWith("/branches"),
+        );
+        assert.equal(branchCalls.length, 10, "the walk ran its bound out");
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});

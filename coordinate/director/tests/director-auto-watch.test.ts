@@ -5,7 +5,15 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import plugin, { autoWatchBranch } from "../director.ts";
 import {
   dispatchWorker,
@@ -682,4 +690,153 @@ test("the watch.registered debug line carries the watch's kind", async () => {
   const { lines } = await watchForOrigin("https://github.com/acme/widgets.git");
   const registered = lines.find((line) => line.op === "watch.registered");
   assert.equal(registered?.attrs.kind, "github-branch");
+});
+
+// The upstream probe's fixtures: a throwaway repo whose origin is a real
+// local bare repository behind a file:// url, so ls-remote reads the
+// remote's truth offline — no network, no fake host.
+async function repoWithLocalOrigin(): Promise<{
+  root: string;
+  repo: string;
+  origin: string;
+}> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "director-upstream-")));
+  const origin = join(root, "origin.git");
+  await gitIn(root, ["init", "-q", "--bare", "origin.git"]);
+  const repo = join(root, "work");
+  mkdirSync(repo);
+  await gitIn(repo, ["init", "-q", "-b", "main", "."]);
+  await gitIn(repo, ["config", "user.email", "test@example.com"]);
+  await gitIn(repo, ["config", "user.name", "test"]);
+  writeFileSync(join(repo, "file.txt"), "one\n");
+  await gitIn(repo, ["add", "."]);
+  await gitIn(repo, ["commit", "-qm", "one"]);
+  await gitIn(repo, ["remote", "add", "origin", `file://${origin}`]);
+  return { root, repo, origin };
+}
+
+test("a branch the origin remote does not have registers no watch: the slice proceeds without one", async () => {
+  const { root, repo } = await repoWithLocalOrigin();
+  try {
+    // The dispatch's branch is local-only (a review-pr branch never
+    // pushed): the probe reads absent, the register is never called, and
+    // the skip rides the designed shape — the next dispatch re-probes.
+    await gitIn(repo, ["switch", "-qc", "review-pr-4242"]);
+    const calls: unknown[] = [];
+    const fixture = fakeContext([], {
+      directory: repo,
+      registry: [
+        watcherRegisterTool(async (input) => {
+          calls.push(input);
+          return { content: JSON.stringify({ ok: true, id: "watch-1" }) };
+        }),
+      ],
+    });
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const dispatched = await dispatchWorker(fixture, {
+        directory: repo,
+        brief: "do the slice work",
+      });
+      assert.equal(dispatched.ok, true);
+      assert.equal(fixture.prompts.length, 1, "the slice proceeds");
+      assert.deepEqual(dispatched.watch, {
+        registered: false,
+        designed: true,
+        reason:
+          "branch review-pr-4242 is absent on the origin remote — no watch was registered yet, and the slice proceeds without one; the branch's first push registers the watch, so a head exists exactly when a watch can watch it",
+      });
+      assert.equal(calls.length, 0, "no watch was registered");
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a branch present on the origin remote falls through the probe to the register leg as before", async () => {
+  const { root, repo, origin } = await repoWithLocalOrigin();
+  try {
+    // The branch is on the remote (pushed): the probe answers present
+    // and the leg continues — this file:// origin's repo resolution
+    // degrades named, never the probe's skip.
+    await gitIn(repo, ["push", "-q", origin, "main"]);
+    const calls: unknown[] = [];
+    const fixture = fakeContext([], {
+      directory: repo,
+      registry: [
+        watcherRegisterTool(async (input) => {
+          calls.push(input);
+          return { content: JSON.stringify({ ok: true, id: "watch-1" }) };
+        }),
+      ],
+    });
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const dispatched = await dispatchWorker(fixture, {
+        directory: repo,
+        brief: "do the slice work",
+      });
+      assert.equal(dispatched.ok, true);
+      assert.equal(dispatched.watch.registered, false);
+      assert.equal("designed" in dispatched.watch, false);
+      assert.match(
+        dispatched.watch.reason,
+        /does not name an owner\/name repo/,
+      );
+      assert.equal(calls.length, 0, "the file:// origin still keys no watch");
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a branch absent at dispatch skips, and the same branch pushed registers at the next dispatch: the coverage moves to the push", async () => {
+  const { root, repo, origin } = await repoWithLocalOrigin();
+  try {
+    // The dispatch runs on the local-only branch: the probe reads absent
+    // and the designed skip answers — no watch yet.
+    await gitIn(repo, ["switch", "-qc", "review-pr-4242"]);
+    const calls: unknown[] = [];
+    const fixture = fakeContext([], {
+      directory: repo,
+      registry: [
+        watcherRegisterTool(async (input) => {
+          calls.push(input);
+          return { content: JSON.stringify({ ok: true, id: "watch-1" }) };
+        }),
+      ],
+    });
+    const cleanup = await plugin.setup(fixture.ctx);
+    try {
+      const first = await dispatchWorker(fixture, {
+        directory: repo,
+        brief: "do the slice work",
+      });
+      assert.equal(first.watch.registered, false);
+      assert.equal(first.watch.designed, true);
+      assert.match(first.watch.reason, /no watch was registered yet/);
+      assert.equal(calls.length, 0);
+
+      // The push (the coordinator's publication step registers the watch
+      // here in the live flow): the probe reads present and the leg
+      // continues past it — the second dispatch's reply is the repo
+      // resolution's word, never the skip's.
+      await gitIn(repo, ["push", "-q", origin, "review-pr-4242"]);
+      const second = await dispatchWorker(fixture, {
+        directory: repo,
+        brief: "do the slice work",
+      });
+      assert.equal("designed" in second.watch, false);
+      assert.match(second.watch.reason, /does not name an owner\/name repo/);
+      assert.equal(calls.length, 0);
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

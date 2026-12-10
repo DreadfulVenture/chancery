@@ -260,3 +260,21 @@ export function prHeadMail(watch, push) {
   if (push.url) lines.push(`url ${push.url}`);
   return mailEnvelope(lines);
 }
+
+// The branch watch's silent dissolve at the branch's death: the same
+// shape the github source's branch dissolve rides — the merged branch is
+// not actionable news, no mail is rendered or sent, and the row leaves
+// with no forget owed. The how field rides only for the dissolve's
+// debug line.
+export const GONE = "gone";
+
+export const branchGoneEventOf = () => ({
+  id: GONE,
+  type: "closed",
+  terminal: true,
+  silent: true,
+  fields: [
+    { kind: "id", name: "lifecycle", value: GONE },
+    { kind: "status", name: "how", value: "branch absent on the forge host" },
+  ],
+});

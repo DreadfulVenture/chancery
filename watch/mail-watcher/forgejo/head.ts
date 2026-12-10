@@ -11,7 +11,9 @@ import type {
   Debug,
   WatchCursor,
   WatchEvent,
+  WatchRowSeed,
 } from "../kernel/kernel.ts";
+import { RegisterRefusalError } from "../kernel/kernel.ts";
 import {
   parsePullRecord,
   parseRunRows,
@@ -24,6 +26,7 @@ import {
   LIFECYCLE,
   runEventOf,
   baseEventOf,
+  branchGoneEventOf,
 } from "./mail.ts";
 import {
   webhookPrMarkerKey,
@@ -40,50 +43,199 @@ import type { PassContext } from "../kernel/kernel.ts";
 // the pr and pr-reviews kinds carry apart.
 export const COMPOSITE_KIND = "pr-ci";
 
-// The poll's host: the composition's reads, the queue, and the debug
-// surface (the polls' head/record/list debug ops included).
+// The poll's host: the composition's reads, the queue, the debug
+// surface, the branch watches' absence counters (the dissolve rule's
+// state — the source instance owns the map and passes it in this view; a
+// host built without one holds the absent branch as the old shape did),
+// and the forge's page ceiling once the settings read settled it (the
+// walk's ask; absent — the default ask rides).
 export type HeadPollHost = {
   debug: Debug;
   reads: ForgejoReads;
   ingest: ForgejoIngest | null;
+  branchAbsences?: Map<string, number>;
+  branchPageSize?: number;
 };
 
 // The runs listing's page: the composite's baseline spends the same
 // page its poll reads (reviews.ts imports the constant).
 export const RUNS_PER_HEAD = 20;
+// The branch walk's page bound, and the page size asked when the forge's
+// own ceiling is unknown. The forge clamps every list page to its
+// settings ceiling (GET /settings/api's max_response_items — 50, read
+// live 2026-12-09), so the asked size and the served size can disagree;
+// the walk's termination never keys on a short page for that reason.
 const BRANCH_PAGES = 10;
-const BRANCH_PAGE_SIZE = 100;
+export const BRANCH_PAGE_SIZE = 100;
 
-// A branch watch follows the listing: the current sha is resolved fresh
-// each pass, so a later push presents new runs of the same watch. An
-// unresolved head (a deleted branch) skips the pass and leaves the
-// watch in place — nothing expires silently.
-const branchSha = async (
+// The branch walk: the listing walked page by page until the branch
+// answers. Three answers: found; absent — an EMPTY page (the listing
+// genuinely ended without the branch) or the listing read's marked 404
+// (the repo itself is not the configured forge's); and unresolved — a
+// found row whose head is unusable, or a walk that exhausted its page
+// bound with rows still served (the forge served rows to the cap, so the
+// branch may sit past it: the walk rules nothing and strikes nothing).
+// A page shorter than the ask is never an end — the clamp guarantees
+// short pages on every repo past the ceiling.
+type BranchResolution =
+  | { kind: "found"; sha: string }
+  | { kind: "absent" }
+  | { kind: "unresolved" };
+
+const branchResolutionOf = async (
   debug: Debug,
   reads: ForgejoReads,
   watch: AdoptedWatch,
-): Promise<string | null> => {
-  const [owner, repo] = watch.repo.split("/");
-  // The listing is walked page by page until the branch answers. A page
-  // that comes back short ends the walk, so a deleted branch resolves
-  // to a clean, unexpired nothing. This is a search, not a sweep: a
-  // page Forgejo clamped shorter than asked costs a missed branch
-  // only in the head's next resolution, never a deleted row.
+  owner: string,
+  repo: string,
+  pageSize: number,
+): Promise<BranchResolution> => {
   for (let page = 1; page <= BRANCH_PAGES; page += 1) {
-    const data = await reads.branchesOf(owner, repo, page, BRANCH_PAGE_SIZE);
+    let data: unknown;
+    try {
+      data = await reads.branchesOf(owner, repo, page, pageSize);
+    } catch (error) {
+      // The client's marked 404 — "the forge has no such row" — is the
+      // absence answer: the read can never serve this branch. Any other
+      // failure is transient and throws past here (the pass holds; the
+      // strike count is untouched).
+      if ((error as { status?: number })?.status === 404) {
+        return { kind: "absent" };
+      }
+      throw error;
+    }
     const rows = Array.isArray(data) ? data : [];
     const row = rows.find((candidate) => candidate?.name === watch.ref);
     if (row) {
       const sha = row.commit?.id;
-      if (typeof sha === "string" && sha) return sha;
+      if (typeof sha === "string" && sha) return { kind: "found", sha };
       debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+      return { kind: "unresolved" };
+    }
+    // An empty page is the listing's end — the only absence evidence
+    // besides the repo's own 404. Rows still served: keep walking.
+    if (rows.length === 0) return { kind: "absent" };
+  }
+  debug("branch.walk.capped", {
+    id: watch.id,
+    kind: watch.kind,
+    pages: BRANCH_PAGES,
+  });
+  return { kind: "unresolved" };
+};
+
+// The absence strikes, stated exactly: one absence answer is one strike;
+// two consecutive absences — the strike count reaching two with no found
+// resolution between — dissolve the watch; any resolved head resets the
+// count to zero; and a read that throws never counts and never resets
+// (the pass holds, the count stands). The dissolve rides the silent
+// terminal, the pr watch's shape: no mail, the row leaves the registry
+// and the stamp, no forget owed. This is the wrong-forge rows' exit (a
+// Forgejo-kind watch on a repo the configured host does not have read
+// 404 every pass until now — 24k log lines) and the genuinely-dead
+// branch's — a watch whose branch existed at register (the register
+// probe's word, or the dispatch's ls-remote) and is gone on the forge.
+// The counter rides the source instance's map, per watch id; a host
+// built without one (a direct-call test) holds the branch as the old
+// shape did, and a restart re-counts.
+const BRANCH_ABSENCE_STRIKES = 2;
+
+const branchAbsenceEvents = (
+  debug: Debug,
+  watch: AdoptedWatch,
+  absences: Map<string, number> | undefined,
+): WatchEvent[] | null => {
+  if (!absences) return null;
+  const count = (absences.get(watch.id) ?? 0) + 1;
+  absences.set(watch.id, count);
+  if (count < BRANCH_ABSENCE_STRIKES) {
+    debug("branch.absent.held", {
+      id: watch.id,
+      kind: watch.kind,
+      absent: count,
+    });
+    return null;
+  }
+  absences.delete(watch.id);
+  debug("branch.absent.dissolving", { id: watch.id, kind: watch.kind });
+  return [branchGoneEventOf()];
+};
+
+// The branch kind's head leg: the resolution, the strikes beside it.
+const pollBranchHead = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  owner: string,
+  repo: string,
+): Promise<{ sha?: string; events?: WatchEvent[] | null }> => {
+  const resolution = await branchResolutionOf(
+    host.debug,
+    host.reads,
+    watch,
+    owner,
+    repo,
+    host.branchPageSize ?? BRANCH_PAGE_SIZE,
+  );
+  if (resolution.kind === "found") {
+    host.branchAbsences?.delete(watch.id);
+    return { sha: resolution.sha };
+  }
+  if (resolution.kind === "absent") {
+    return {
+      events: branchAbsenceEvents(host.debug, watch, host.branchAbsences),
+    };
+  }
+  return { events: null };
+};
+
+// The register-time branch probe (the forge register's refusal): the
+// branch read at arm time, one walk of the listing. Answers the spent
+// map ({} — the branch kind spends no backlog) when the forge serves the
+// branch; throws the register refusal when the branch is absent on the
+// configured host — a listing read's 404 (the repo itself is not the
+// configured forge's), or a walk whose empty page ended the listing
+// without the branch (never pushed); answers null when the read could
+// not run (an outage, a timeout) or could not finish (every page of the
+// bound served rows — the branch may sit past it) — the pending path,
+// the github register's rule: the row stamps baseline-pending and the
+// first pass splits instead.
+export const probeBranch = async (
+  reads: ForgejoReads,
+  seed: WatchRowSeed,
+  pageSize: number,
+): Promise<Record<string, boolean> | null> => {
+  const [owner, repo] = seed.repo.split("/");
+  for (let page = 1; page <= BRANCH_PAGES; page += 1) {
+    let data: unknown;
+    try {
+      data = await reads.branchesOf(owner, repo, page, pageSize);
+    } catch (error) {
+      if ((error as { status?: number })?.status === 404) {
+        throw new RegisterRefusalError(
+          branchAbsentRefusal(seed, "the branch read answered HTTP 404"),
+        );
+      }
       return null;
     }
-    if (rows.length < BRANCH_PAGE_SIZE) break;
+    const rows = Array.isArray(data) ? data : [];
+    if (rows.some((candidate) => candidate?.name === seed.ref)) return {};
+    // The empty page ends the listing: the branch is truly absent.
+    if (rows.length === 0) {
+      throw new RegisterRefusalError(
+        branchAbsentRefusal(
+          seed,
+          "the branch listing ended without the branch",
+        ),
+      );
+    }
   }
-  debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+  // Every page of the bound served rows: the walk rules nothing here
+  // either — the register proceeds pending, and the first pass re-walks.
   return null;
 };
+
+const branchAbsentRefusal = (seed: WatchRowSeed, detail: string): string =>
+  `watcher_register: ${seed.kind} ${seed.repo}@${seed.ref} — ${detail}: the branch is absent on the configured forge host — it was never pushed, or the repo is not the configured forge's. No watch was registered.`;
 
 // The run watch's poll read: the queue's deliveries for this run id,
 // ahead of the record read. The REST side absorbs a run a webhook
@@ -432,7 +584,9 @@ export const pollHead = async (
     sha = head.sha;
     extra = head.baseline ?? [];
   } else {
-    sha = await branchSha(host.debug, host.reads, watch);
+    const branch = await pollBranchHead(host, watch, owner, repo);
+    if (branch.events !== undefined) return branch.events;
+    sha = branch.sha;
   }
   if (typeof sha !== "string" || !sha) {
     return extra.length > 0 ? extra : null;
