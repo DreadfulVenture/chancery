@@ -7,6 +7,12 @@ import type { IngestQueue } from "./webhook.ts";
 // The REST reads the source polls with, over the Forgejo client.
 export type ForgejoReads = {
   prRecord: (owner: string, name: string, index: number) => Promise<unknown>;
+  prListPage: (
+    owner: string,
+    name: string,
+    page: number,
+    limit: number,
+  ) => Promise<unknown>;
   reviewsOf: (
     owner: string,
     name: string,

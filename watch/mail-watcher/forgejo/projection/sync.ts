@@ -22,8 +22,10 @@ import { parsePullRecord, prLifecycle, REVIEWS_PER_READ } from "../parse.ts";
 // The open-PR list walk's page: the size the walk asks for. The page
 // that comes back may be smaller — Forgejo's own page size governs —
 // which is why the walk ends on an EMPTY page, never a short one.
-const PRS_PER_READ = 50;
-const PR_LIST_PAGES = 10;
+// Exported for the repo watch's poll pass (DV-796), which walks the
+// same list with the same budget: one vocabulary for the two readers.
+export const PRS_PER_READ = 50;
+export const PR_LIST_PAGES = 10;
 
 // The commit-status read's page (the deployed route's own maximum).
 const STATUS_PER_READ = 50;
@@ -193,7 +195,7 @@ const syncRepo = async (deps: SyncDeps, repo: string, memo: unknown) => {
   // pass cannot read).
   let open = null;
   try {
-    const walked = await walkOpenPrs(deps.reads, owner, name);
+    const walked = await walkOpenPrs(deps.reads, owner, name, memo);
     if (walked.complete) {
       open = walked.open;
       if (walked.dropped) {
@@ -284,10 +286,29 @@ const readItems = async (
 // walk refuses (complete: false, with the reason) whenever it cannot
 // prove the list ended: a page that brings nothing new (a pager that
 // does not advance), or the page cap.
+// The page a wake's list walk already read this pass is not read twice
+// (DV-796): the repo watch's poll memoizes the pages it read, keyed per
+// repo and page, and the board walk reads them back. A key the memo
+// does not hold — a failed read leaves no entry, and a repo with no
+// repo watch holds none at all — the board walk reads itself, the way
+// it always has.
+const memoOrRead = async (
+  memo: unknown,
+  reads: SyncDeps["reads"],
+  owner: string,
+  name: string,
+  page: number,
+): Promise<unknown> => {
+  const key = `prList ${owner}/${name} ${page}`;
+  if (memo instanceof Map && memo.has(key)) return memo.get(key);
+  return reads.prListPage(owner, name, page, PRS_PER_READ);
+};
+
 const walkOpenPrs = async (
   reads: SyncDeps["reads"],
   owner: string,
   name: string,
+  memo: unknown,
 ) => {
   const open = [];
   const seen = new Set();
@@ -295,7 +316,7 @@ const walkOpenPrs = async (
   for (let page = 1; page <= PR_LIST_PAGES; page += 1) {
     let data;
     try {
-      data = await reads.prListPage(owner, name, page, PRS_PER_READ);
+      data = await memoOrRead(memo, reads, owner, name, page);
     } catch (error) {
       return {
         complete: false,
@@ -323,10 +344,8 @@ const walkOpenPrs = async (
       return { complete: true, open, dropped };
     }
     if (fresh === 0) {
-      return {
-        complete: false,
-        why: `the open-pr list answered page ${page} with nothing new; the pass cannot walk further, so the repo keeps its rows`,
-      };
+      const why = `the open-pr list answered page ${page} with nothing new; the pass cannot walk further, so the repo keeps its rows`;
+      return { complete: false, why };
     }
   }
   return {

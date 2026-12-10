@@ -6,6 +6,8 @@
 // - reads.ts — the REST reads' and the ingest half's shared shapes;
 // - reviews.ts — the pr-reviews watch's poll pass and its register-time
 //   baseline read;
+// - repo.ts — the repo watch's poll pass and its register-time baseline
+//   read (DV-796: the open-PR list walk and the sightings' diff);
 // - head.ts — the run, pr, and branch watches' poll pass (the head's
 //   resolution, the close, the runs read);
 // - prepare.ts — the verdict's detail reads (the job states, the log
@@ -32,10 +34,12 @@ import {
   type DeliverCheckpoint,
   type PassContext,
   type RegisterRequest,
+  type StampRow,
   type WatchCursor,
   type WatchEvent,
   type WatchRowSeed,
 } from "../kernel/kernel.ts";
+import { isRecord } from "../kernel/contract.ts";
 import { WatchSource } from "../kernel/source.ts";
 import { forgejoReady } from "./config.ts";
 import {
@@ -46,6 +50,10 @@ import {
 } from "./wait.ts";
 import {
   eventValue,
+  PR_HEAD_TYPE,
+  PR_OPEN_TYPE,
+  prHeadMail,
+  prOpenMail,
   reviewMail,
   runViewOf,
   verdictMail,
@@ -60,6 +68,8 @@ import {
 } from "./webhook.ts";
 import { reviewsPollOf, readBaselineOf } from "./reviews.ts";
 import { pollRun, pollHead, pollComposite, COMPOSITE_KIND } from "./head.ts";
+import { repoPollOf, repoBaselineOf } from "./repo.ts";
+import { PR_LIST_PAGES, PRS_PER_READ } from "./projection/sync.ts";
 import { prepareOf } from "./prepare.ts";
 import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
 
@@ -69,6 +79,7 @@ const WATCH_KINDS = new Set([
   "branch",
   "pr-reviews",
   COMPOSITE_KIND,
+  "repo",
   WAIT_REVIEW_KIND,
 ]);
 // The PagerDuty and Linear sources' claims rows (kinds "pagerduty" and
@@ -156,13 +167,25 @@ export class ForgejoSource extends WatchSource {
       if (!ref || ref.length > 200) {
         throw new Error("watcher_register: ref must be a branch name");
       }
+    } else if (kind === "repo") {
+      // The ref echoes the repo: every row keeps the family's repo+ref
+      // shape, and the echo validates the caller's intent — the repo is
+      // the subject, named once and repeated once.
+      if (!ref || ref.toLowerCase() !== repo) {
+        throw new Error(
+          `watcher_register: for kind repo the ref must repeat the repo as owner/name, e.g. ${repo} (got ${JSON.stringify(req.ref)})`,
+        );
+      }
     } else if (!/^\d+$/.test(ref)) {
       throw new Error(
         `watcher_register: ref must be a numeric ${kind} ${kind === "run" ? "id" : "index"} (got ${JSON.stringify(req.ref)})`,
       );
     }
     const note = this.normalizeNote(req);
-    return { kind, repo, ref, note };
+    // The repo watch's ref is the repo itself, lowercased: the echo the
+    // register validated, stamped in the row's canonical casing, so the
+    // watch's mail and list rows never render a casing disagreement.
+    return { kind, repo, ref: kind === "repo" ? repo : ref, note };
   }
 
   // The register baselines: the pr-reviews watch spends the reviews the
@@ -170,15 +193,18 @@ export class ForgejoSource extends WatchSource {
   // the base-move wake's first sighting, spent silently (DV-665) — and
   // the pr-ci composite spends both the reviews the PR already carries
   // and the head's already-terminal runs; its head's in-flight run at
-  // register is followed, not spent (DV-674's backlog rule).
-  // The kinds whose register reads one, and the read itself.
+  // register is followed, not spent (DV-674's backlog rule). The repo
+  // watch spends the open PRs the repo already carries — each PR's
+  // first-sighting marker (DV-796). The kinds whose register reads one,
+  // and the read itself.
   protected baselineKinds(): readonly string[] {
-    return ["pr-reviews", "pr", COMPOSITE_KIND];
+    return ["pr-reviews", "pr", "repo", COMPOSITE_KIND];
   }
 
   protected async readBaseline(
     seed: WatchRowSeed,
   ): Promise<Record<string, boolean> | null> {
+    if (seed.kind === "repo") return repoBaselineOf(this.reads, seed);
     return readBaselineOf(this.reads, seed);
   }
 
@@ -197,18 +223,22 @@ export class ForgejoSource extends WatchSource {
     pass: PassContext,
   ): Promise<WatchEvent[] | null> {
     const [owner, repo] = watch.repo.split("/");
+    const host = this.host(watch);
     if (watch.kind === "pr-reviews") {
-      return reviewsPollOf(this.host(), watch, cursor, pass, owner, repo);
+      return reviewsPollOf(host, watch, cursor, pass, owner, repo);
     }
     if (watch.kind === COMPOSITE_KIND) {
-      return pollComposite(this.host(), watch, cursor, pass, owner, repo);
+      return pollComposite(host, watch, cursor, pass, owner, repo);
     }
     if (watch.kind === WAIT_REVIEW_KIND)
       return waitPollOf(this, watch, cursor, pass, owner, repo);
     if (watch.kind === "run") {
-      return pollRun(this.host(), watch, cursor, owner, repo);
+      return pollRun(host, watch, cursor, owner, repo);
     }
-    return pollHead(this.host(), watch, cursor, owner, repo);
+    if (watch.kind === "repo") {
+      return repoPollOf(host, watch, cursor, pass, owner, repo);
+    }
+    return pollHead(host, watch, cursor, owner, repo);
   }
 
   // The reviews read, shared with the wait arm's close path through the
@@ -226,13 +256,36 @@ export class ForgejoSource extends WatchSource {
   }
 
   // The poll modules' host view of this instance: the composition's
-  // reads, the receive-side queue, and the family's debug surface.
-  private host(): {
+  // reads, the receive-side queue, the family's debug surface, and the
+  // cap journal's once-per-watch word (the repo walk's onCap).
+  private host(watch?: AdoptedWatch): {
     debug: Debug;
     reads: ForgejoReads;
     ingest: ForgejoIngest | null;
+    journalCap: () => void;
   } {
-    return { debug: this.debug, reads: this.reads, ingest: this.ingest };
+    return {
+      debug: this.debug,
+      reads: this.reads,
+      ingest: this.ingest,
+      journalCap: watch ? () => this.journalCapOf(watch) : () => {},
+    };
+  }
+
+  // The cap's once-per-watch word (the review's finding): a repo whose
+  // open set outgrew the walk's page budget refuses every pass, and a
+  // debug line alone never surfaces it. Said once per watch on its own
+  // line — a watch journaling forever is its own noise — and the watch
+  // stays silent rather than waking a partial board, until the repo's
+  // open set fits the budget again.
+  private readonly cappedSaid = new Set<string>();
+
+  private journalCapOf(watch: AdoptedWatch): void {
+    if (this.cappedSaid.has(watch.id)) return;
+    this.cappedSaid.add(watch.id);
+    console.error(
+      `[forgejo-watcher] watch ${watch.id} (repo ${watch.repo}) sits over the open-PR list walk's budget (${PR_LIST_PAGES} pages of ${PRS_PER_READ}); its passes skip rather than read a partial board, so it stays silent until the repo's open set fits the budget`,
+    );
   }
 
   // The verdict's detail reads, delegated to prepare.ts — nothing but
@@ -268,11 +321,52 @@ export class ForgejoSource extends WatchSource {
     if (event.type === "base") {
       return baseMail(watch, eventValue(event, "base"));
     }
+    if (event.type === PR_OPEN_TYPE) {
+      return prOpenMail(watch, {
+        pr: Number(eventValue(event, "pr")),
+        sha: eventValue(event, "sha"),
+        url: eventValue(event, "pr-url"),
+      });
+    }
+    if (event.type === PR_HEAD_TYPE) {
+      return prHeadMail(watch, {
+        pr: Number(eventValue(event, "pr")),
+        sha: eventValue(event, "sha"),
+        prevSha: eventValue(event, "prev-sha"),
+        url: eventValue(event, "pr-url"),
+      });
+    }
     return lifecycleMail(
       watch,
       eventValue(event, "how"),
       eventValue(event, "closed-at"),
     );
+  }
+
+  // The repo watch's row hygiene (DV-796): the head sha each PR's wake
+  // names is the before-value the next push's mail reads. Written in
+  // both homes inside the same stamp patch — the patch's row (the
+  // durable copy the stamp and the registry store carry) and the
+  // in-memory watch the poll reads from, because the store write stamps
+  // `stampRowOf(watch)`: a heads-less in-memory watch would overwrite
+  // the row's heads at the next mark, and the store row the restart
+  // loads would lose them (the review's blocker). A failed write leaves
+  // the in-memory map ahead of the markers by one sha, and the next
+  // pass's re-mark lands the same values — the map's only reader treats
+  // a stale-before value the same as an absent one. Only the repo
+  // events carry the pr and sha fields together; every other family's
+  // marks leave the row alone.
+  annotate(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
+    const pr = Number(eventValue(event, "pr"));
+    const sha = eventValue(event, "sha");
+    if (!Number.isInteger(pr) || pr <= 0 || typeof sha !== "string" || !sha) {
+      return;
+    }
+    watch.heads = { ...watch.heads, [String(pr)]: sha };
+    row.heads = {
+      ...(isRecord(row.heads) ? row.heads : {}),
+      [String(pr)]: sha,
+    };
   }
 
   // The lane's second id form (reviews 23627, 23642): the run family's
@@ -328,6 +422,13 @@ export class ForgejoSource extends WatchSource {
       return {
         op: `lifecycle.${checkpoint}`,
         attrs: { id: watch.id, how: eventValue(event, "how") },
+      };
+    }
+    if (event.type === PR_OPEN_TYPE || event.type === PR_HEAD_TYPE) {
+      const stem = event.type === PR_OPEN_TYPE ? "open" : "push";
+      return {
+        op: `${stem}.${checkpoint}`,
+        attrs: { id: watch.id, pr: eventValue(event, "pr") },
       };
     }
     const stem =

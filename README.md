@@ -35,37 +35,45 @@ request.
 An OpenCode plugin (`watch/mail-watcher`) and the standalone daemon behind it, watching event sources and delivering
 what they see as session mail. A forge is the generic term for a git host plus its CI runners (Forgejo, GitHub, and so
 on). Code that works only against Forgejo says Forgejo; forge is kept for the generic sense. The Forgejo source watches
-Forgejo runs and wakes its session when a pull-request review arrives after the watch registers; the PagerDuty source
-turns PagerDuty incidents into mail the same way; the Linear source turns ticket changes on watched Linear projects into
-mail under the same temporal rule — a ticket's changes wake only from its registration cursor onward, never the
-pre-registration backlog. The GitHub source follows pull requests (`github-pr`), issues (`github-issue`), pushed
-branches (`github-branch`), the token user's own notifications feed (`github-notifications`), and one pull request as
-the reviewer (`github-reviewer`) by polling the REST API. A `github-notifications` watch wakes once per review request
-aimed at the token's user — a first request or a re-request — or per mention of that user, the reason carried in the
-wake and its mail so a review request reads apart from a mention; any other reason never wakes, the waking rows at
-register are the spent backlog, the read includes read threads (the api's `all=true`) so a request the user reads in
-their own GitHub ui still wakes, and the watcher never marks a thread read — the user's unread state stays theirs. A
-feed watch upgrades with one burst of late mention mails: rows the old reason filter dropped took no spent marker, so
-the first pass after the upgrade wakes every unread mention still in the feed's read row window, once. A
-`github-reviewer` watch follows one GitHub pull request as the reviewer: one wake per review request aimed at the token
-user — directly, or through a team the user belonged to at register — and one wake per mention of that user, each
-carrying who asked and who or what team was asked (or that the user was mentioned), whether the request is a first
-request or a re-request where the pull request's reviews on record can settle it, and the pull request's number and url;
-no wake is ever a review, and no comment text rides one. The register reads the token user's login and team memberships
-once and freezes them on the watch — a team joined later takes a re-register — and a pull request that closes or merges
-dissolves the watch silently: no terminal mail, no forget. A `github-pr` or `github-branch` watch wakes once when its
-head commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that other apps post (a
-review bot, a security scanner), and the combined commit status, and holding while a workflow run or check run is still
-unfinished or a workflow run is awaiting a maintainer's approval. A new head pushed arms a fresh verdict. The director
-registers a `github-branch` watch at dispatch when a worktree's origin is on github.com, and the Forgejo `branch` watch
-for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each requested pull request's
-reviews once and answers per request immediately: a review request Forgejo still owes a verdict on — an unanswered
-REQUEST_REVIEW marker with no verdict after it — arms its own watch row that mails once when the requested reviewer's
-verdict lands and dissolves, while a pull request whose latest interaction is already a verdict (or that carries no
-reviews) answers nothing-pending in the tool result and creates no row, so the register-backlog spend never eats a
-review that is pending right now. All of the reading and every source token live in the standalone daemon
-(`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and proxies the watch tools to the
-daemon's local route.
+Forgejo runs and wakes its session when a pull-request review arrives after the watch registers; a `repo` watch follows
+one Forgejo repository as a whole — one wake per newly opened pull request on the repo, and one per new head sha on any
+open pull request of it, each mail naming the PR's number, the head shas the diff saw (a push names the sha the watch
+last carried for that PR, when it knows one), and the PR's url. The pull requests the repo already carries at register
+are the spent backlog; a PR closed and reopened with an unchanged head does not wake again; draft PRs wake like any
+other open PR; a PR opened and closed inside one pass interval is never reported; pushes to branches that carry no open
+pull request are not reported — the `branch` watch is the per-branch tool — and a repo carrying more open PRs than the
+read walk's budget (ten pages of fifty) stays silent, the refusal journaled once on its own line. The register refuses
+named when the repository answers 404 for the credential, and a second session's register on the same repository
+registers in parallel; the PagerDuty source turns PagerDuty incidents into mail the same way; the Linear source turns
+ticket changes on watched Linear projects into mail under the same temporal rule — a ticket's changes wake only from its
+registration cursor onward, never the pre-registration backlog. The GitHub source follows pull requests (`github-pr`),
+issues (`github-issue`), pushed branches (`github-branch`), the token user's own notifications feed
+(`github-notifications`), and one pull request as the reviewer (`github-reviewer`) by polling the REST API. A
+`github-notifications` watch wakes once per review request aimed at the token's user — a first request or a re-request —
+or per mention of that user, the reason carried in the wake and its mail so a review request reads apart from a mention;
+any other reason never wakes, the waking rows at register are the spent backlog, the read includes read threads (the
+api's `all=true`) so a request the user reads in their own GitHub ui still wakes, and the watcher never marks a thread
+read — the user's unread state stays theirs. A feed watch upgrades with one burst of late mention mails: rows the old
+reason filter dropped took no spent marker, so the first pass after the upgrade wakes every unread mention still in the
+feed's read row window, once. A `github-reviewer` watch follows one GitHub pull request as the reviewer: one wake per
+review request aimed at the token user — directly, or through a team the user belonged to at register — and one wake per
+mention of that user, each carrying who asked and who or what team was asked (or that the user was mentioned), whether
+the request is a first request or a re-request where the pull request's reviews on record can settle it, and the pull
+request's number and url; no wake is ever a review, and no comment text rides one. The register reads the token user's
+login and team memberships once and freezes them on the watch — a team joined later takes a re-register — and a pull
+request that closes or merges dissolves the watch silently: no terminal mail, no forget. A `github-pr` or
+`github-branch` watch wakes once when its head commit's CI reaches a verdict, reading the GitHub Actions workflow runs,
+the check runs that other apps post (a review bot, a security scanner), and the combined commit status, and holding
+while a workflow run or check run is still unfinished or a workflow run is awaiting a maintainer's approval. A new head
+pushed arms a fresh verdict. The director registers a `github-branch` watch at dispatch when a worktree's origin is on
+github.com, and the Forgejo `branch` watch for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`,
+PRJ-403) reads each requested pull request's reviews once and answers per request immediately: a review request Forgejo
+still owes a verdict on — an unanswered REQUEST_REVIEW marker with no verdict after it — arms its own watch row that
+mails once when the requested reviewer's verdict lands and dissolves, while a pull request whose latest interaction is
+already a verdict (or that carries no reviews) answers nothing-pending in the tool result and creates no row, so the
+register-backlog spend never eats a review that is pending right now. All of the reading and every source token live in
+the standalone daemon (`bin/watcher-daemon`, PRJ-540): the plugin in the session carries no credential and proxies the
+watch tools to the daemon's local route.
 
 ### the director
 

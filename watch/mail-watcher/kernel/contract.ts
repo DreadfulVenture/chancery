@@ -171,6 +171,16 @@ export type AdoptedWatch = {
    */
   login?: string;
   teams?: string[];
+  /**
+   * The repo watch's head record (DV-796): the last head sha each
+   * PR's wake named, keyed by the PR's index as a string. The before-
+   * value the next push's mail reads. The source's annotate hook
+   * writes it inside the same stamp patch as the event's marker, so
+   * the map and the markers cannot drift; restored on adoption. A PR
+   * the watch met at register carries no entry until its first wake —
+   * the delivered markers answer for it until then.
+   */
+  heads?: Record<string, string>;
 };
 
 // The kernel's shared mutable state: the fields the factory's closures
@@ -347,11 +357,14 @@ export interface WatchSource {
   /**
    * The source's row hygiene, run inside the mark's stamp patch, after
    * the event's delivered marker is set and before the write commits.
-   * The kernel owns every stamp write; the hook only shapes the
-   * source's own row — the PagerDuty source writes each marker's age
-   * (the key its prune reads) and drops the markers its read window
-   * has aged out, inside the very patch that grows the map. Absent for
-   * sources whose rows carry nothing beyond the markers.
+   * The kernel owns every stamp write; the hook shapes the source's own
+   * row — the PagerDuty source writes each marker's age (the key its
+   * prune reads) and drops the markers its read window has aged out,
+   * inside the very patch that grows the map — and may keep the
+   * source's own in-memory watch record current in the same call (the
+   * repo watch's heads map, the before-value the next push's mail
+   * reads). Absent for sources whose rows carry nothing beyond the
+   * markers.
    */
   annotate?(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void;
   /** The verdict: the wake text the kernel delivers verbatim. */

@@ -197,6 +197,66 @@ export const runIsTerminal = (run, debug) => {
   return null;
 };
 
+// The open-PR list page's boundary shape (DV-796): the fields the repo
+// watch's diff needs — the PR's identity, the head sha it wakes pushes
+// by, and the url the wake mails. The identity is `index`, with
+// `number` accepted as the flavor some surfaces carry. Loose, so a
+// future Forgejo field still loads; the fields a sighting needs before
+// the diff can name it are the strict ones. A row missing any of them
+// is not a pull request this watcher can name and fails whole; the url
+// is the one degrading leaf — a row without one keeps standing. Rows in
+// a state other than open are skipped, not dropped: the wire carries
+// state=open and the parser keeps that vocabulary client-side too.
+const ZPullListRow = z.looseObject({
+  index: z.number().int().positive().optional(),
+  number: z.number().int().positive().optional(),
+  state: z.string(),
+  head: z.looseObject({ sha: z.string().min(1) }).optional(),
+  html_url: z.string().min(1).optional().catch(undefined),
+  // The two timestamps the diff and the pending split read (DV-796's
+  // review): created_at splits a baseline-pending pass at the register
+  // time, updated_at keeps the newest row per PR when a mid-walk push
+  // shows the same PR on two pages. Either absent degrades: the row
+  // stays a sighting with no honest split or recency word.
+  created_at: z.string().min(1).optional().catch(undefined),
+  updated_at: z.string().min(1).optional().catch(undefined),
+});
+
+// The repo's open-PR list page, parsed. Returns null when the answer is
+// not a pull-request array at all, or when no row in it names a pull
+// request — either way the read failed and the caller skips its pass or
+// refuses its register; an unread list never reads as an empty board.
+export type OpenPrRow = {
+  pr: number;
+  headSha: string;
+  url?: string;
+  createdAt?: string;
+  updatedAt?: string;
+};
+
+export const parseOpenPrRows = (data): OpenPrRow[] | null => {
+  if (!Array.isArray(data)) return null;
+  const rows: OpenPrRow[] = [];
+  for (const raw of data) {
+    const parsed = ZPullListRow.safeParse(raw);
+    if (!parsed.success) continue;
+    const row = parsed.data;
+    const pr = row.index ?? row.number;
+    const sha = row.head?.sha;
+    if (!Number.isInteger(pr) || pr <= 0 || !sha) continue;
+    if (row.state.trim().toLowerCase() !== "open") continue;
+    rows.push({
+      pr,
+      headSha: sha,
+      ...(row.html_url !== undefined ? { url: row.html_url } : {}),
+      ...(row.created_at !== undefined ? { createdAt: row.created_at } : {}),
+      ...(row.updated_at !== undefined ? { updatedAt: row.updated_at } : {}),
+    });
+  }
+  if (data.length > 0 && rows.length === 0) return null;
+  return rows;
+};
+
 // The Actions job rows' boundary shape and the verdict's job line: the
 // states the verdict reads, capped by JOBS_READ_CAP at the read.
 export const jobsOf = (data) => {

@@ -280,6 +280,7 @@ const forgejoSourceFor = (
   new ForgejoSource(
     {
       prRecord: reads.prRecord,
+      prListPage: reads.prListPage,
       reviewsOf: reads.reviewsOf,
       runsOfHead: reads.runsOfHead,
       runRecord: reads.runRecord,

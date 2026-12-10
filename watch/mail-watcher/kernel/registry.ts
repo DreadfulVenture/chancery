@@ -116,6 +116,15 @@ export const adoptedWatchOf = (
     ...(Array.isArray(row.teams)
       ? { teams: row.teams.filter((t) => typeof t === "string") }
       : {}),
+    ...(isRecord(row.heads)
+      ? {
+          heads: Object.fromEntries(
+            Object.entries(row.heads).filter(
+              ([, sha]) => typeof sha === "string",
+            ),
+          ),
+        }
+      : {}),
   };
 };
 

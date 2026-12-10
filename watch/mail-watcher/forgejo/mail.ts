@@ -225,3 +225,38 @@ export const lifecycleEventOf = (life) => ({
       : []),
   ],
 });
+
+// The repo watch's wakes (DV-796): one per newly opened PR on the
+// watched repo, one per new head sha on an open PR. The mails carry the
+// PR's number, the head shas the diff saw (the push names the sha the
+// watch last carried, when it knows one), and the PR's url.
+export const PR_OPEN_TYPE = "pr-open";
+export const PR_HEAD_TYPE = "pr-head";
+
+export function prOpenMail(watch, open) {
+  const lines = [
+    "Forgejo mail — watch repo PR opened",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    `PR ${watch.repo}#${open.pr} opened`,
+  ];
+  if (open.sha) lines.push(`sha ${open.sha}`);
+  if (open.url) lines.push(`url ${open.url}`);
+  return mailEnvelope(lines);
+}
+
+export function prHeadMail(watch, push) {
+  const lines = [
+    "Forgejo mail — watch repo head pushed",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    `PR ${watch.repo}#${push.pr} head pushed`,
+  ];
+  if (push.prevSha) {
+    lines.push(`sha ${push.prevSha} → ${push.sha}`);
+  } else {
+    lines.push(`sha ${push.sha} (first push seen)`);
+  }
+  if (push.url) lines.push(`url ${push.url}`);
+  return mailEnvelope(lines);
+}
