@@ -6,6 +6,8 @@ description:
 
 # Check Linear queue
 
+Load the linear-mcp skill before calling any Linear tool.
+
 ## The three tiers
 
 Tickets should be worked in the following order:
