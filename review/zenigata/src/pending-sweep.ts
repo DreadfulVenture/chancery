@@ -9,10 +9,13 @@
  *
  * Never heard is the trigger gate, and the clock it trusts is named: no
  * wall clock. The gate's identity leg closes on the request's own
- * generation — a fire carries `sweep-pinned-<the request's row id>` as
- * its event id, and the journal records that acceptance carries, so the
- * next pass hears its own fire by identity and stands down whatever the
- * fork skew between the forge's clock and the bot's is. The stamp leg
+ * generation — a fire carries the generation in its event id (the
+ * hourly's `sweep-pinned-<the request's row id>`; the boot's first fire
+ * rides the same row-only id, the boot's refires of a moved head pin
+ * the head in theirs, `sweep-pinned-<row>@<head>`, DV-713), and the
+ * journal records that acceptance carries, so the next pass hears its
+ * own fire by identity and stands down whatever the fork skew between
+ * the forge's clock and the bot's is. The stamp leg
  * remains, as the provisional quiesce for webhook-heard generations: the
  * forge's submission stamp orders against the journal record stamps,
  * which come from a second clock. Both directions are bounded — the
@@ -27,21 +30,36 @@
  * intake guard exempts it from the external-requester gate, the guard's
  * fork check still applies to it, and a fire skipped for another reason
  * — the queue's bound, a fork — journals once per request generation
- * and stands quiet.
+ * and stands quiet, the refusal's record carrying the fire's head when
+ * the event named one (DV-713): a record with no head is no evidence
+ * about the head.
  *
  * The boot reconcile (DV-713): the boot's own pass answers the forge's
- * truth directly — every PR whose pending request still stands is fired
- * at boot, whatever the journal's hearing of past runs says. The stamp
- * leg is the clock-mistrust quiesce the restart does not owe a strand:
- * a failed attempt (its record at or after the request's stamp) left the
- * request outstanding, and the restart's whole point is to answer it —
- * the pass fires, and a failing run answers through the rearm chain
- * (DV-703) exactly as any review run does. The identity leg stays: one
- * fire per request generation is the whole dedup memory, shared with
- * the hourly passes, so a boot fire and a later fire for the same
- * generation never both run, and the journal's own acceptance stands
- * down the hourly sweep. No pass cap: a restart-drained backlog enqueues
- * whole, bounded by the review limiter and the intake's queue bound.
+ * truth directly — every PR whose pending request still stands is
+ * measured against the journal at the PR's current head. The fire's
+ * key is the HEAD, not the request row alone: the journal records the
+ * fire's head sha beside the generation (the acceptance's start record,
+ * the run's own review record, and the refusal a queue-bound skip or a
+ * dispatch failure journals), and the pass holds when the journal owns
+ * a fire at the current head — match-any, whichever record is newest;
+ * a revisited head stands on the fire its verdict owns. A head move is
+ * a fresh answer owed: the refire pins the head in its event id
+ * (`sweep-pinned-<row>@<head>`), a fresh identity the retry gate has
+ * never counted; a first fire carries the row-only id the hourly fires
+ * do. A run that failed at one head retries per the retry policy (the
+ * rearm chain), not the reconcile; the forge's stale flag on the old
+ * review is corroboration, never the trigger — the head sha is the
+ * pipeline's own fact, the stale flag the forge's display state. No
+ * stamp leg: its clock-mistrust quiesce is the hourly pass's business.
+ * A failed attempt left the request outstanding, and at a moved head
+ * the restart's whole point is to answer it — the pass fires, and a
+ * failing run answers through the rearm chain (DV-703) exactly as any
+ * review run does; at the same head the chain owns the retry, and the
+ * boot's hold stands. The identity leg stays: per row for the hourly
+ * passes, per (row, head) for the boot — one fire is the whole dedup
+ * memory, and the journal's own acceptance stands the hourly sweep
+ * down. No pass cap: a restart-drained backlog enqueues whole, bounded
+ * by the review limiter and the intake's queue bound.
  *
  * The walk's repo scope is the bot's own audited set (DV-713 review):
  * the repos the journal carries records for, and nothing else — the
@@ -78,7 +96,10 @@ export const SWEEP_REQUESTER_LOGIN = "zenigata pending-sweep";
 
 const SWEEP_EVENT_PREFIX = "sweep-pinned-";
 
-export const createSweepEvent = (row: SweepEventRow): ReviewRequestedEvent => ({
+export const createSweepEvent = (
+  row: SweepEventRow,
+  headSha?: string,
+): ReviewRequestedEvent => ({
   kind: "review_requested",
   eventId: `${SWEEP_EVENT_PREFIX}${row.requestRowId}`,
   repo: row.repo,
@@ -87,6 +108,29 @@ export const createSweepEvent = (row: SweepEventRow): ReviewRequestedEvent => ({
   commentId: "",
   text: "",
   origin: "internal",
+  ...(headSha === undefined ? {} : { headSha }),
+});
+
+/**
+ * The boot reconcile's refire for a moved head (DV-713): the head rides
+ * the event id beside the row — a fresh identity the retry gate has
+ * never counted, so the fire for new content runs while a replay of a
+ * spent generation stays refused — and the event records the head it
+ * fired for, the acceptance's journal line beside the generation.
+ */
+const createHeadPinnedSweepEvent = (
+  row: SweepEventRow,
+  headSha: string,
+): ReviewRequestedEvent => ({
+  kind: "review_requested",
+  eventId: `${SWEEP_EVENT_PREFIX}${row.requestRowId}@${headSha}`,
+  repo: row.repo,
+  pr: row.pr,
+  requesterLogin: SWEEP_REQUESTER_LOGIN,
+  commentId: "",
+  text: "",
+  origin: "internal",
+  headSha,
 });
 
 export const isSweepFire = (eventId: string): boolean =>
@@ -139,9 +183,11 @@ export interface PendingSweeper {
   /**
    * The boot reconcile (DV-713): the restart's own reconciliation. The
    * same walk, the forge's truth alone: every pending request the
-   * journal's generations do not already own a sweep fire for is
-   * enqueued, whatever a past run's stamp says. The boot pass is fed
-   * the server's own boot walk, as sweepOnce's boot trip is.
+   * journal does not already own a fire for at the pull request's
+   * current head is enqueued — a head move since the journaled fire is
+   * a fresh answer owed — whatever a past run's stamp says. The boot
+   * pass is fed the server's own boot walk, as sweepOnce's boot trip
+   * is.
    */
   reconcileBoot(lines?: JournalLine[]): Promise<PendingSweepSummary>;
   /** The latest pass's answer, for the status surface. */
@@ -160,43 +206,149 @@ type Hearings = Map<
   { own: Map<string, Hearing>; stamp: Hearing | null }
 >;
 
-const heardOf = (lines: JournalLine[]): Hearings => {
-  const heard: Hearings = new Map();
-  for (const { value } of lines) {
-    const probe = value as {
-      type?: unknown;
-      ts?: unknown;
-      repo?: unknown;
-      pr?: unknown;
-      eventId?: unknown;
-      outcome?: unknown;
-    };
-    if (probe?.type !== "review" && probe?.type !== "review-start") continue;
-    const stamp =
-      typeof probe.ts === "string" ? Date.parse(probe.ts) : Number.NaN;
-    const repo = typeof probe.repo === "string" ? probe.repo : "";
-    const pr = typeof probe.pr === "number" ? probe.pr : Number.NaN;
-    if (Number.isNaN(stamp) || !repo || !Number.isInteger(pr) || pr <= 0) {
-      continue;
+/**
+ * The boot reconcile's per-row hearing (DV-713): every sweep-fire record
+ * the journal carries for each request row. A head-keyed fire id
+ * (`sweep-pinned-<row>@<head>`) groups under the row before the `@`; the
+ * head itself reads from the record's own headSha field. A record with
+ * no head is no evidence about the head — it joins neither the heads
+ * map nor the move comparison — so the heads map keeps every head a
+ * fire actually named (the newest record at each), and the newest
+ * HEADED record is the move check's word.
+ */
+type RowFires = {
+  /** Every head a fire record named, the newest record at each. */
+  heads: Map<string, { ts: number; what: string }>;
+  /** The newest record whatever it names: the hold detail's word. */
+  newest?: { ts: number; what: string };
+  /** The newest record that carries a head: the move check's word. */
+  newestHeaded?: { ts: number; what: string; head: string };
+};
+type SweepFireHearings = Map<string, Map<string, RowFires>>;
+
+// The request row a sweep-fire event id carries: the id's own tail, the
+// head-keyed refire's row before the `@`.
+const sweepFireRowOf = (eventId: string): string => {
+  const rest = eventId.slice(SWEEP_EVENT_PREFIX.length);
+  const at = rest.indexOf("@");
+  return at === -1 ? rest : rest.slice(0, at);
+};
+
+// One sweep-fire record's hearing (DV-713): the boot's per-row map
+// folds the record into the row's heads map and newest words, a
+// headless record joining the newest word alone.
+const hearSweepFire = (
+  sweepFires: SweepFireHearings,
+  key: string,
+  eventId: string,
+  headSha: unknown,
+  stamp: number,
+  what: string,
+): void => {
+  const row = sweepFireRowOf(eventId);
+  if (row === "") return;
+  const rows = sweepFires.get(key) ?? new Map<string, RowFires>();
+  const fires = rows.get(row) ?? {
+    heads: new Map<string, { ts: number; what: string }>(),
+  };
+  fires.newest =
+    fires.newest === undefined || stamp >= fires.newest.ts
+      ? { ts: stamp, what }
+      : fires.newest;
+  const head =
+    typeof headSha === "string" && headSha !== "" ? headSha : undefined;
+  if (head !== undefined) {
+    const atHead = fires.heads.get(head);
+    if (atHead === undefined || stamp >= atHead.ts) {
+      fires.heads.set(head, { ts: stamp, what });
     }
-    const what = hearingTextOf(probe.type === "review-start", probe.outcome);
-    const key = `${repo}#${pr}`;
-    const held = heard.get(key) ?? {
+    if (fires.newestHeaded === undefined || stamp >= fires.newestHeaded.ts) {
+      fires.newestHeaded = { ts: stamp, what, head };
+    }
+  }
+  rows.set(row, fires);
+  sweepFires.set(key, rows);
+};
+
+// One journal line's hearing fields, or null when the line is no
+// review-run record the legs read. The event id is null when the record
+// carries no identity: the per-id and per-row hearings skip it, the
+// stamp pool never does.
+type HearingProbe = {
+  stamp: number;
+  key: string;
+  what: string;
+  eventId: string | null;
+  headSha: unknown;
+};
+
+const hearingProbeOf = (value: unknown): HearingProbe | null => {
+  const probe = value as {
+    type?: unknown;
+    ts?: unknown;
+    repo?: unknown;
+    pr?: unknown;
+    eventId?: unknown;
+    outcome?: unknown;
+    headSha?: unknown;
+  };
+  if (probe?.type !== "review" && probe?.type !== "review-start") return null;
+  const stamp =
+    typeof probe.ts === "string" ? Date.parse(probe.ts) : Number.NaN;
+  const repo = typeof probe.repo === "string" ? probe.repo : "";
+  const pr = typeof probe.pr === "number" ? probe.pr : Number.NaN;
+  if (Number.isNaN(stamp) || !repo || !Number.isInteger(pr) || pr <= 0) {
+    return null;
+  }
+  return {
+    stamp,
+    key: `${repo}#${pr}`,
+    what: hearingTextOf(probe.type === "review-start", probe.outcome),
+    eventId:
+      typeof probe.eventId === "string" && probe.eventId !== ""
+        ? probe.eventId
+        : null,
+    headSha: probe.headSha,
+  };
+};
+
+const heardOf = (
+  lines: JournalLine[],
+): {
+  heard: Hearings;
+  sweepFires: SweepFireHearings;
+} => {
+  const heard: Hearings = new Map();
+  const sweepFires: SweepFireHearings = new Map();
+  for (const { value } of lines) {
+    const probe = hearingProbeOf(value);
+    if (probe === null) continue;
+    const held = heard.get(probe.key) ?? {
       own: new Map<string, Hearing>(),
       stamp: null,
     };
-    if (typeof probe.eventId === "string" && probe.eventId !== "") {
+    if (probe.eventId !== null) {
       const seen = held.own.get(probe.eventId);
-      if (seen === undefined || stamp >= seen.ts) {
-        held.own.set(probe.eventId, { ts: stamp, what });
+      if (seen === undefined || probe.stamp >= seen.ts) {
+        held.own.set(probe.eventId, { ts: probe.stamp, what: probe.what });
+      }
+      if (isSweepFire(probe.eventId)) {
+        hearSweepFire(
+          sweepFires,
+          probe.key,
+          probe.eventId,
+          probe.headSha,
+          probe.stamp,
+          probe.what,
+        );
       }
     }
-    if (held.stamp === null || stamp >= held.stamp.ts) {
-      held.stamp = { ts: stamp, what };
+    if (held.stamp === null || probe.stamp >= held.stamp.ts) {
+      held.stamp = { ts: probe.stamp, what: probe.what };
     }
-    heard.set(key, held);
+    heard.set(probe.key, held);
   }
-  return heard;
+  return { heard, sweepFires };
 };
 
 const hearingTextOf = (started: boolean, outcome: unknown): string => {
@@ -330,54 +482,79 @@ const baseOf = (
 });
 
 /**
- * The boot reconcile's disposition (DV-713): the identity leg alone.
- * The forge's truth is the trigger — a pending request the journal's
- * generation does not already own a sweep fire for is enqueued,
- * whatever a past attempt's stamp says; a failed attempt left the
- * request outstanding, and the boot exists to answer it. No stamp leg
- * (its clock-mistrust quiesce is the hourly pass's business), no cap
- * (a restart-drained backlog enqueues whole).
+ * The boot reconcile's disposition (DV-713): the identity leg, keyed on
+ * the head. The forge's truth is the trigger — a pending request the
+ * journal does not already own a fire for at the pull request's current
+ * head is enqueued, whatever a past attempt's stamp says. The hold is
+ * match-any: one fire record naming the current head holds, whichever
+ * record is newest, so a revisited head stands on the fire its verdict
+ * owns. The move check compares the newest record that CARRIES a head —
+ * a record with no head is no evidence about the head, and a row with
+ * no headed record holds (the comparison cannot prove a move). A move
+ * between the newest headed word and the current head is a fresh answer
+ * owed, the refire pinning the new head in its event id. A run that
+ * failed at its head retries per the retry policy, not here. No stamp
+ * leg (its clock-mistrust quiesce is the hourly pass's business), no
+ * cap (a restart-drained backlog enqueues whole).
  */
 const bootDisposition = (
   base: ReturnType<typeof baseOf>,
   pending: PendingReviewRequest,
   repo: string,
   pr: number,
-  heard: Hearings,
+  sweepFires: SweepFireHearings,
+  currentHead: string,
 ): { row: PendingRow; event?: ReviewRequestedEvent } => {
-  const own = heard
-    .get(`${repo}#${pr}`)
-    ?.own.get(`sweep-pinned-${pending.requestRowId}`);
-  if (own !== undefined) {
-    return { row: { ...base, status: "blocked", detail: own.what } };
+  const fires = sweepFires.get(`${repo}#${pr}`)?.get(pending.requestRowId);
+  if (fires !== undefined) {
+    const atHead = fires.heads.get(currentHead);
+    if (atHead !== undefined) {
+      return { row: { ...base, status: "blocked", detail: atHead.what } };
+    }
+    if (fires.newestHeaded === undefined) {
+      return {
+        row: {
+          ...base,
+          status: "blocked",
+          detail: fires.newest?.what ?? "the review run",
+        },
+      };
+    }
+    return {
+      row: { ...base, status: "fired" },
+      event: createHeadPinnedSweepEvent(base, currentHead),
+    };
   }
   return {
     row: { ...base, status: "fired" },
-    event: createSweepEvent(base),
+    event: createSweepEvent(base, currentHead),
   };
 };
 
 /**
  * One read refusal's row: the detail redacted before it reaches the
- * status lane, the pull request named, no state guessed at.
+ * status lane, the pull request named, the refusing read named with it
+ * (a pending read and a head read refuse into different words — the
+ * row and the log must tell them apart), and no state guessed at.
  */
 const unreadableAnswer = (
   repo: string,
   pr: number,
   error: unknown,
+  read: string,
 ): { failure: string; row: PendingRow } => {
   const detail = redactSecrets(
     error instanceof Error ? error.message : String(error),
   );
   return {
-    failure: detail,
+    failure: `${read} for ${repo}#${pr} failed: ${detail}`,
     row: {
       repo,
       pr,
       requestedBy: [],
       requestRowId: "",
       status: "unreadable",
-      detail,
+      detail: `${read} failed: ${detail}`,
     },
   };
 };
@@ -403,7 +580,7 @@ const sweepPull = async (
   try {
     pending = await forge.getReviewRequest(repo, pr);
   } catch (error) {
-    return unreadableAnswer(repo, pr, error);
+    return unreadableAnswer(repo, pr, error, "the review-request read");
   }
   // Nothing pending: the latest interaction is a verdict, or the pull
   // request carries no reviews at all.
@@ -469,9 +646,7 @@ const sweepRepo = async (
     const leg = await sweepPull(repo, pr, forge, heard, stampBlocks, firesLeft);
     if (leg.failure !== undefined) {
       summary.failures += 1;
-      log.error(
-        `pending sweep: the review-request read for ${repo}#${pr} failed: ${leg.failure}`,
-      );
+      log.error(`pending sweep: ${leg.failure}`);
     }
     if (leg.row !== undefined) {
       summary.rows.push(leg.row);
@@ -523,14 +698,16 @@ const sweepAll = async (
 };
 
 /**
- * One boot pull's leg (DV-713): the pending read, its refusal named, and
- * the identity's answer. An absent event means nothing enqueued.
+ * One boot pull's leg (DV-713): the pending read, its refusal named, the
+ * pull request's current head for the fire's comparison, and the
+ * disposition's answer. An undefined row means nothing is pending; a
+ * refused head read stands as its row, never a guessed state.
  */
 const bootPull = async (
   repo: string,
   pr: number,
   forge: ForgeAdapter,
-  heard: Hearings,
+  sweepFires: SweepFireHearings,
 ): Promise<{
   row?: PendingRow;
   event?: ReviewRequestedEvent;
@@ -540,17 +717,24 @@ const bootPull = async (
   try {
     pending = await forge.getReviewRequest(repo, pr);
   } catch (error) {
-    return unreadableAnswer(repo, pr, error);
+    return unreadableAnswer(repo, pr, error, "the review-request read");
   }
   // Nothing pending: the latest interaction is a verdict, or the pull
   // request carries no reviews at all.
   if (pending === null) return {};
+  let head: string;
+  try {
+    head = (await forge.getPullRequest(repo, pr)).headSha;
+  } catch (error) {
+    return unreadableAnswer(repo, pr, error, "the pull-request head read");
+  }
   const leg = bootDisposition(
     baseOf(repo, pr, pending),
     pending,
     repo,
     pr,
-    heard,
+    sweepFires,
+    head,
   );
   return { row: leg.row, event: leg.event };
 };
@@ -558,14 +742,14 @@ const bootPull = async (
 /**
  * The boot reconcile's repo walk (DV-713): the same open-pull walk and
  * per-pull classification the hourly pass makes, dispositions riding the
- * identity leg alone. A refused read stands as its row, said loud on the
- * log, and the walk never caps: what the forge still owes enqueues
- * whole, past the boot's own walk.
+ * head-keyed identity leg alone. A refused read stands as its row, said
+ * loud on the log, and the walk never caps: what the forge still owes
+ * enqueues whole, past the boot's own walk.
  */
 const bootRepo = async (
   repo: string,
   forge: ForgeAdapter,
-  heard: Hearings,
+  sweepFires: SweepFireHearings,
   fire: (event: ReviewRequestedEvent) => void,
   log: { error: (message: string) => void },
 ): Promise<{ summary: PendingSweepSummary }> => {
@@ -588,12 +772,10 @@ const bootRepo = async (
     return { summary };
   }
   for (const { pr } of open) {
-    const leg = await bootPull(repo, pr, forge, heard);
+    const leg = await bootPull(repo, pr, forge, sweepFires);
     if (leg.failure !== undefined) {
       summary.failures += 1;
-      log.error(
-        `boot reconcile: the review-request read for ${repo}#${pr} failed: ${leg.failure}`,
-      );
+      log.error(`boot reconcile: ${leg.failure}`);
     }
     if (leg.row !== undefined) {
       summary.rows.push(leg.row);
@@ -633,13 +815,15 @@ const auditedRepos = (lines: JournalLine[]): string[] => {
 };
 
 /**
- * A pass's hearing: the journaled records the disposition legs read, and
- * the audited repo set the walk's scope comes from. A boot trip reuses
- * the caller's own walk (the boot walk, as the retention pass does);
- * later passes re-scan the file.
+ * A pass's hearing: the journaled records the disposition legs read —
+ * the hourly pass's per-id hearings and the boot pass's per-row
+ * sweep-fire hearing — and the audited repo set the walk's scope comes
+ * from. A boot trip reuses the caller's own walk (the boot walk, as the
+ * retention pass does); later passes re-scan the file.
  */
 interface PassScope {
   heard: Hearings;
+  sweepFires: SweepFireHearings;
   repos: string[];
 }
 
@@ -649,7 +833,8 @@ const readHearing = async (
   lines?: JournalLine[],
 ): Promise<PassScope> => {
   const walked = lines ?? (await walkJournal(journalPath(stateDir), logger));
-  return { heard: heardOf(walked), repos: auditedRepos(walked) };
+  const { heard, sweepFires } = heardOf(walked);
+  return { heard, sweepFires, repos: auditedRepos(walked) };
 };
 
 /**
@@ -678,8 +863,9 @@ const hourlyPass = async (
 
 /**
  * The boot reconcile's own pass over the audited repos (DV-713): what
- * the forge still owes enqueues whole, the repos counted whatever they
- * carry, and the summary answers for the status surface.
+ * the forge still owes at the current heads enqueues whole, the repos
+ * counted whatever they carry, and the summary answers for the status
+ * surface.
  */
 const bootPass = async (
   deps: PendingSweeperDeps,
@@ -688,7 +874,7 @@ const bootPass = async (
   const { forge, fire, logger, clock } = deps;
   const summary = emptySummary(clock);
   for (const repo of scope.repos) {
-    const walked = await bootRepo(repo, forge, scope.heard, fire, logger);
+    const walked = await bootRepo(repo, forge, scope.sweepFires, fire, logger);
     summary.repos += walked.summary.repos;
     summary.failures += walked.summary.failures;
     summary.rows.push(...walked.summary.rows);

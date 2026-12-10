@@ -219,13 +219,19 @@ export const ForgeEventSchema = z.discriminatedUnion("kind", [
 ]);
 
 // The bot's own fire marker (DV-784): the intake schema above doesn't
-// name it, so a delivered event can't claim it.
+// name it, so a delivered event can't claim it. The head sha a fire
+// carries rides the same boundary (DV-713's head-keyed reconcile): the
+// boot's fire records the head it fired for, the schema strips it from
+// the wire, and the delivered branch's `headSha?: undefined` mirrors
+// the strip in the type.
 export type InternalOrigin = "internal";
 
 export type ReviewRequestedEvent =
   | (Extract<ForgeEvent, { kind: "review_requested" }> & {
       origin?: undefined;
+      headSha?: undefined;
     })
   | (Extract<ForgeEvent, { kind: "review_requested" }> & {
       origin: InternalOrigin;
+      headSha?: string;
     });

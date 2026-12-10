@@ -1,22 +1,17 @@
 /**
  * The pending sweep (DV-620): the classification walk over the allowed
  * repos, the trigger gate against the journal (never heard = fire), the
- * pass's fire cap, and the answer the status surface reads.
+ * pass's fire cap, and the answer the status surface reads. The boot
+ * reconcile's own scenarios (DV-713) live in
+ * pending-sweep-reconcile.test.ts.
  */
 
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PENDING_SWEEP_PER_PASS_FIRES,
   STAMP_LEG_BOUND_PASSES,
   SWEEP_REQUESTER_LOGIN,
-  createPendingSweeper,
-  type PendingSweepSummary,
 } from "../src/pending-sweep.js";
-import type { Config } from "../src/config.js";
-import { ForgeDouble, type SeededPr } from "../src/adapters/forge-double.js";
 import { makeReviewRequested } from "../src/adapters/forge-double.js";
 import type { ForgeEvent } from "../src/contracts/forge.js";
 import type { ReviewRequestedEvent } from "../src/pipeline.js";
@@ -30,137 +25,18 @@ import {
   waitFor,
   type Harness,
 } from "./helpers.js";
-
-const dirs: string[] = [];
-afterEach(async () => {
-  for (const dir of dirs.splice(0)) {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-});
-
-const stateDir = async (): Promise<string> => {
-  const dir = await mkdtemp(join(tmpdir(), "zenigata-pending-"));
-  dirs.push(dir);
-  return dir;
-};
-
-const iso = (epochMs: number): string => new Date(epochMs).toISOString();
-const HOUR = 3600_000;
-const NOW = 1_700_000_000_000;
-
-/** A review event or start record the journal might carry. */
-const reviewRecord = (
-  ts: string,
-  over: Partial<{ type: string; outcome: string }> = {},
-): Record<string, unknown> => ({
-  ts,
-  type: over.type ?? "review",
-  reviewId: "r-1",
-  eventId: "evt-1",
-  repo: "acme/widget",
-  pr: 1,
-  requester: "wemmick",
-  phases: [],
-  inlineComments: 0,
-  outcome: over.outcome ?? "posted",
-});
-
-const config = (stateDirPath: string): Config =>
-  ({
-    listenPort: 0,
-    stateDir: stateDirPath,
-    worktreesDir: stateDirPath,
-    allowedLogins: [SWEEP_REQUESTER_LOGIN, "wemmick"],
-    humans: [],
-    adapterUrl: "http://127.0.0.1:9",
-    forgeUrl: "https://forge.example",
-    adapterToken: "x",
-    eventToken: "x",
-    opencodeUrl: "http://127.0.0.1:9",
-    memoryUrl: "http://127.0.0.1:9",
-    reviewTimeoutSeconds: 300,
-    agent: "build",
-    turnPollSeconds: 5,
-    turnBudgetSeconds: 600,
-    retentionWindowSeconds: 0,
-    retryPolicy: "never",
-  }) as unknown as Config;
-
-/** A seeded PR the unit double never reads beyond its key. */
-const barePr = (repo: string, pr: number): SeededPr => ({
-  repo,
-  pr,
-  headSha: "head",
-  baseSha: "base",
-  headRef: "feature",
-  baseRef: "main",
-  cloneUrl: "https://forge.example/.git",
-  title: "t",
-  body: "b",
-  isFork: false,
-  diff: "diff",
-});
-
-/** A unit double: PRs seeded for the list walk, pending states set per test. */
-function forgeWithPending(
-  prs: Array<{ repo: string; pr: number }> = [{ repo: "acme/widget", pr: 1 }],
-): ForgeDouble {
-  const seeded: Record<string, SeededPr> = {};
-  for (const { repo, pr } of prs) {
-    seeded[`${repo}#${pr}`] = barePr(repo, pr);
-  }
-  return new ForgeDouble({ prs: seeded });
-}
-
-/**
- * The audit seed: one old journal record naming a repo, the history the
- * sweeps' walk scope comes from. Its stamp sits two hours back, older
- * than every pending marker the tests make, so the stamp leg never
- * holds a generation on it.
- */
-const auditSeed = (repo = "acme/widget", pr = 1): Record<string, unknown> => ({
-  ts: iso(NOW - 2 * HOUR),
-  type: "review",
-  reviewId: `audit-${repo}-${pr}`,
-  eventId: `audit-${repo}-${pr}`,
-  repo,
-  pr,
-  requester: "wemmick",
-  phases: [],
-  inlineComments: 0,
-  outcome: "posted",
-});
-
-const sweeper = (
-  forge: ForgeDouble | (SeededPr extends never ? never : object),
-  opts: {
-    dir: string;
-  },
-  fire: (event: ReviewRequestedEvent) => void,
-): PendingSweeper =>
-  createPendingSweeper({
-    config: config(opts.dir),
-    forge: forge as Parameters<typeof createPendingSweeper>[0]["forge"],
-    fire,
-    logger: { info: () => {}, error: (message: string) => void message },
-    clock: { now: () => NOW },
-  });
-
-const pending = (
-  requestRowId: string,
-  submittedAt?: string,
-): {
-  requestedBy: string[];
-  requestRowId: string;
-  submittedAt?: string;
-} => ({
-  requestedBy: ["zenigata"],
-  requestRowId,
-  ...(submittedAt ? { submittedAt } : {}),
-});
-
-const fired = (summary: PendingSweepSummary): PendingSweepSummary["rows"] =>
-  summary.rows.filter((row) => row.status === "fired");
+import {
+  HOUR,
+  NOW,
+  auditSeed,
+  fired,
+  forgeWithPending,
+  iso,
+  pending,
+  reviewRecord,
+  stateDir,
+  sweeper,
+} from "./pending-sweep-helpers.js";
 
 describe("the pending sweep's pass", () => {
   it("fires what it has never heard a review request for", async () => {
@@ -561,217 +437,6 @@ describe("the pending sweep's pass", () => {
   });
 });
 
-describe("the boot reconcile (DV-713)", () => {
-  it("fires a request a failed run left outstanding at boot", async () => {
-    const dir = await stateDir();
-    const markerAt = NOW - HOUR;
-    const forge = forgeWithPending();
-    forge.setPendingReviewRequest(
-      "acme/widget",
-      1,
-      pending("341", iso(markerAt)),
-    );
-    // The bot ran for this generation and failed: the journal's record
-    // postdates the marker. The hourly pass would hold the stamp leg's
-    // block for its passes; the boot's reconcile answers the strand.
-    await appendJournal(
-      journalPath(dir),
-      reviewRecord(iso(markerAt + 60_000), { outcome: "failed" }),
-    );
-    const sent: ReviewRequestedEvent[] = [];
-    const summary = await sweeper(forge, { dir }, (e) =>
-      sent.push(e),
-    ).reconcileBoot();
-    expect(sent).toEqual([
-      {
-        kind: "review_requested",
-        eventId: "sweep-pinned-341",
-        repo: "acme/widget",
-        pr: 1,
-        requesterLogin: SWEEP_REQUESTER_LOGIN,
-        commentId: "",
-        text: "",
-        origin: "internal",
-      },
-    ]);
-    expect(summary.rows).toEqual([
-      {
-        repo: "acme/widget",
-        pr: 1,
-        requestedBy: ["zenigata"],
-        requestRowId: "341",
-        submittedAt: iso(markerAt),
-        status: "fired",
-      },
-    ]);
-  });
-
-  it("stands down a generation its own boot fire already ran", async () => {
-    const dir = await stateDir();
-    const markerAt = NOW - HOUR;
-    const forge = forgeWithPending();
-    forge.setPendingReviewRequest(
-      "acme/widget",
-      1,
-      pending("341", iso(markerAt)),
-    );
-    // A previous boot fired this generation and its run failed: the
-    // acceptance (the sweep-pinned start record, then the run's failed
-    // record) is the journal's hearing, and the next boot stands down —
-    // the rearm chain the failed run scheduled is the answer owed, not a
-    // second fire.
-    await appendJournal(journalPath(dir), {
-      ts: iso(markerAt + 60_000),
-      type: "review-start",
-      eventId: "sweep-pinned-341",
-      repo: "acme/widget",
-      pr: 1,
-      commentId: "",
-      eventKind: "review_requested",
-    });
-    await appendJournal(journalPath(dir), {
-      ts: iso(markerAt + 120_000),
-      type: "review",
-      reviewId: "r-1",
-      eventId: "sweep-pinned-341",
-      repo: "acme/widget",
-      pr: 1,
-      requester: SWEEP_REQUESTER_LOGIN,
-      phases: [],
-      inlineComments: 0,
-      outcome: "failed",
-    });
-    const sent: ReviewRequestedEvent[] = [];
-    const summary = await sweeper(forge, { dir }, (e) =>
-      sent.push(e),
-    ).reconcileBoot();
-    expect(sent).toEqual([]);
-    expect(summary.rows[0]).toMatchObject({
-      repo: "acme/widget",
-      pr: 1,
-      status: "blocked",
-      detail: "the review run failed",
-    });
-  });
-
-  it("fires a stranded start the restart dropped", async () => {
-    const dir = await stateDir();
-    const markerAt = NOW - HOUR;
-    const forge = forgeWithPending();
-    forge.setPendingReviewRequest(
-      "acme/widget",
-      1,
-      pending("341", iso(markerAt)),
-    );
-    // The run was accepted, its start journaled, and the restart cut it
-    // before any outcome: the boot reconciles this strand too.
-    await appendJournal(journalPath(dir), {
-      ts: iso(markerAt + 60_000),
-      type: "review-start",
-      eventId: "evt-2",
-      repo: "acme/widget",
-      pr: 1,
-      commentId: "c-1",
-      eventKind: "review_requested",
-    });
-    const sent: ReviewRequestedEvent[] = [];
-    const summary = await sweeper(forge, { dir }, (e) =>
-      sent.push(e),
-    ).reconcileBoot();
-    expect(sent).toHaveLength(1);
-    expect(sent[0]?.eventId).toBe("sweep-pinned-341");
-    expect(summary.rows[0]?.status).toBe("fired");
-  });
-
-  it("does not re-run a PR whose submission answered the request", async () => {
-    const dir = await stateDir();
-    // The forge's classification read answers nothing pending: the bot
-    // submitted its review over this request, so the boot re-runs
-    // nothing.
-    const forge = forgeWithPending();
-    await appendJournal(journalPath(dir), auditSeed());
-    forge.setPendingReviewRequest("acme/widget", 1, null);
-    forge.listOpenPullRequests = async () => [{ pr: 1 }];
-    const sent: ReviewRequestedEvent[] = [];
-    const summary = await sweeper(forge, { dir }, (e) =>
-      sent.push(e),
-    ).reconcileBoot();
-    expect(sent).toEqual([]);
-    expect(summary.rows).toEqual([]);
-    expect(summary.failures).toBe(0);
-  });
-
-  it("enqueues the whole outstanding backlog, past the hourly pass's cap", async () => {
-    const dir = await stateDir();
-    const prs = Array.from(
-      { length: PENDING_SWEEP_PER_PASS_FIRES + 2 },
-      (_v, i) => ({ repo: "acme/widget", pr: i + 1 }),
-    );
-    const forge = forgeWithPending(prs);
-    await appendJournal(journalPath(dir), auditSeed("acme/widget", 1));
-    for (const { repo, pr } of prs) {
-      forge.setPendingReviewRequest(
-        repo,
-        pr,
-        pending(`gen-${pr}`, iso(NOW - HOUR)),
-      );
-    }
-    const sent: ReviewRequestedEvent[] = [];
-    const summary = await sweeper(forge, { dir }, (e) =>
-      sent.push(e),
-    ).reconcileBoot();
-    expect(sent).toHaveLength(prs.length);
-    expect(fired(summary)).toHaveLength(prs.length);
-    expect(summary.rows.filter((row) => row.status === "pending")).toEqual([]);
-  });
-
-  it("hands the boot pass's answer to the status surface", async () => {
-    const dir = await stateDir();
-    const forge = forgeWithPending();
-    await appendJournal(journalPath(dir), auditSeed());
-    const s = sweeper(forge, { dir }, () => {});
-    expect(s.lastSummary()).toBeNull();
-    await s.reconcileBoot();
-    expect(s.lastSummary()?.syncedAt).toBe(iso(NOW));
-    expect(s.lastSummary()?.repos).toBe(1);
-  });
-
-  it("walks nothing when the journal's audit history names no repos", async () => {
-    const dir = await stateDir();
-    const sent: ReviewRequestedEvent[] = [];
-    const summary = await sweeper(forgeWithPending(), { dir }, (e) =>
-      sent.push(e),
-    ).reconcileBoot();
-    expect(summary).toEqual({
-      syncedAt: iso(NOW),
-      repos: 0,
-      failures: 0,
-      rows: [],
-    });
-    expect(sent).toEqual([]);
-  });
-
-  it("names an unreadable read instead of guessing the state", async () => {
-    const dir = await stateDir();
-    const forge = forgeWithPending();
-    await appendJournal(journalPath(dir), auditSeed());
-    forge.getReviewRequest = async () => {
-      throw new Error(
-        "the reviews page for acme/widget#1 refused after the url read x-access-token:sk-tokensecret@forge.example",
-      );
-    };
-    const sent: ReviewRequestedEvent[] = [];
-    const summary = await sweeper(forge, { dir }, (e) =>
-      sent.push(e),
-    ).reconcileBoot();
-    expect(summary.failures).toBe(1);
-    expect(summary.rows[0]?.status).toBe("unreadable");
-    expect(summary.rows[0]?.detail).not.toContain("sk-tokensecret");
-    expect(summary.rows[0]?.detail).toContain("forge.example");
-    expect(sent).toEqual([]);
-  });
-});
-
 // ---------------------------------------------------------------------------
 // The sweep through the real pipeline (the harness)
 // ---------------------------------------------------------------------------
@@ -897,6 +562,7 @@ describe("the pending sweep through the real pipeline", () => {
         eventId: "evt-spoof",
       }),
       origin: "internal",
+      headSha: "head-claimed",
     } as unknown as ForgeEvent;
     const spoofResponse = await h.source.postToIntake(
       intakeUrl(h),
@@ -938,6 +604,14 @@ describe("the pending sweep through the real pipeline", () => {
           (row.eventId === "evt-stranger" || row.eventId === "evt-spoof"),
       ),
     ).toHaveLength(2);
+    // The fire's head rides the same boundary as the internal origin:
+    // the wire's schema strips what it does not name, so a delivery
+    // claiming the head journals an acceptance that names none.
+    expect(
+      rows.find(
+        (row) => row.type === "review-start" && row.eventId === "evt-spoof",
+      )?.headSha,
+    ).toBeUndefined();
     expect(h.sessions.prompts).toHaveLength(0);
   });
 });

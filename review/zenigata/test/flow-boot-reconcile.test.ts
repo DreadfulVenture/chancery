@@ -16,6 +16,7 @@ import {
   PR,
   startHarness,
   intakeUrl,
+  waitFor,
   type Harness,
 } from "./helpers.js";
 import { harness, runRecords } from "./flow-helpers.js";
@@ -133,14 +134,17 @@ describe("the boot reconcile", () => {
       await first.handle.close();
     }
 
-    // The restart: the boot reconcile's identity hearing reads the first
-    // boot's fire (the start record and the failed run under the
-    // sweep-pinned id) and stands down; the restore revives the chain,
-    // and the chain's resume — not a second fire — answers.
+    // The restart: the head has not moved (the double's shape carries
+    // the first boot's head sha), the boot reconcile's identity hearing
+    // reads the first boot's fire (the start record and the failed run
+    // under the sweep-pinned id, both at that head) and stands down; the
+    // restore revives the chain, and the chain's resume — not a second
+    // fire — answers.
     const second = await harness({
       script: [POSTED_REPLY],
       ...grant,
       seedJournal: [auditSeed()],
+      forgeOverrides: { headSha: first.fixture.headSha },
       pendingRequests: [{ repo: REPO, pr: PR, pending: pending() }],
       env: { ZENIGATA_STATE_DIR: shared },
     });
@@ -162,5 +166,130 @@ describe("the boot reconcile", () => {
       outcome: "posted",
     });
     expect(second.forge.postedFailures).toHaveLength(0);
+  });
+
+  it("re-fires a head the journaled fire did not run at, across restarts", async () => {
+    const shared = await mkdtemp(join(tmpdir(), "boot-shared-"));
+    // First boot: the boot fire's run posts, the run's record carries
+    // the head it reviewed, and the acceptance's own line carries the
+    // head beside the generation — the ledger's head record rides the
+    // journal row.
+    const first = await startHarness({
+      script: [POSTED_REPLY],
+      ...grant,
+      seedJournal: [auditSeed()],
+      pendingRequests: [{ repo: REPO, pr: PR, pending: pending() }],
+      env: { ZENIGATA_STATE_DIR: shared },
+    });
+    try {
+      const posted = await waitForBootRecord(first.journal);
+      expect(posted.headSha).toBe(first.fixture.headSha);
+      await first.handle.journalSettled();
+      const accepted = first
+        .journalLines()
+        .find(
+          (row) =>
+            row.type === "review-start" &&
+            row.eventId === `sweep-pinned-${ROW_ID}`,
+        );
+      expect(accepted?.headSha).toBe(first.fixture.headSha);
+    } finally {
+      await first.handle.close();
+    }
+
+    // The restart: the head has moved (the second boot's own fixture
+    // builds a fresh commit), the request row still stands, and the
+    // forge's stale flag on the old review is its display state, not
+    // the trigger — the head comparison fires a fresh run for the new
+    // head, the refire's identity pinning it.
+    const second = await harness({
+      script: [POSTED_REPLY],
+      ...grant,
+      seedJournal: [auditSeed()],
+      pendingRequests: [{ repo: REPO, pr: PR, pending: pending() }],
+      env: { ZENIGATA_STATE_DIR: shared },
+    });
+
+    // The refire's run rebuilds the per-PR worktree at the new head and
+    // fetches the second fixture's objects, so the settle wait rides a
+    // generous deadline.
+    const refire = await waitFor(async () => {
+      const rows = (await second.journal()) as Array<Record<string, unknown>>;
+      return rows.find(
+        (row) =>
+          row.type === "review" &&
+          row.eventId === `sweep-pinned-${ROW_ID}@${second.fixture.headSha}` &&
+          row.outcome !== undefined,
+      );
+    }, 10_000);
+    expect(refire.headSha).toBe(second.fixture.headSha);
+    expect(refire.outcome).toBe("posted");
+    // Two boots, two full real runs (git fixtures, HTTP servers,
+    // worktree clones, settled sessions) ride no fakeable clock, so
+    // the ceiling covers the work a loaded runner can stretch
+    // (DV-661's pattern).
+  }, 60_000);
+
+  it("holds the fire-once discipline for the same head across restarts", async () => {
+    const shared = await mkdtemp(join(tmpdir(), "boot-shared-"));
+    // First boot: the boot fire's run posts at the head its record
+    // carries.
+    const first = await startHarness({
+      script: [POSTED_REPLY],
+      ...grant,
+      seedJournal: [auditSeed()],
+      pendingRequests: [{ repo: REPO, pr: PR, pending: pending() }],
+      env: { ZENIGATA_STATE_DIR: shared },
+    });
+    let sweepRecords: Array<Record<string, unknown>>;
+    try {
+      const posted = await waitForBootRecord(first.journal);
+      expect(posted.headSha).toBe(first.fixture.headSha);
+      await first.handle.journalSettled();
+      sweepRecords = first
+        .journalLines()
+        .filter(
+          (row) =>
+            typeof row.eventId === "string" &&
+            row.eventId.startsWith("sweep-pinned-"),
+        );
+    } finally {
+      await first.handle.close();
+    }
+
+    // The restart meets the same head (the double's shape carries the
+    // first boot's head sha): the journaled fire's head equals the
+    // current one, and the boot stands down — no second run for the
+    // same content.
+    const second = await harness({
+      script: [POSTED_REPLY],
+      ...grant,
+      seedJournal: [auditSeed()],
+      forgeOverrides: { headSha: first.fixture.headSha },
+      pendingRequests: [{ repo: REPO, pr: PR, pending: pending() }],
+      env: { ZENIGATA_STATE_DIR: shared },
+    });
+
+    // The boot pass answered (the status surface carries its summary)
+    // and fired nothing.
+    await waitFor(async () => {
+      const status = await (await fetch(`${intakeUrl(second)}/status`)).json();
+      return status.pendingReviews === null ? false : status.pendingReviews;
+    });
+    expect(second.sessions.prompts).toHaveLength(0);
+    expect(
+      second
+        .journalLines()
+        .filter(
+          (row) =>
+            typeof row.eventId === "string" &&
+            row.eventId.startsWith("sweep-pinned-"),
+        ),
+    ).toEqual(sweepRecords);
+
+    // The hourly pass answers blocked on the same hearing: one fire per
+    // request generation still holds across boots and hourly passes.
+    const hourly = await second.handle.pendingSweep();
+    expect(hourly.rows[0]?.status).toBe("blocked");
   });
 });

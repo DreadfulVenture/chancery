@@ -21,13 +21,14 @@ import { resumeSession } from "./review/resume.js";
 import { removeReviewWorktree, canonicalCloneDir } from "./canonical-clone.js";
 import { withTimeout } from "./with-timeout.js";
 import type {
-  ForgeEvent,
   InlineComment,
   PostedReview,
+  ReviewRequestedEvent,
   Verdict,
 } from "./contracts/forge.js";
 import {
   appendJournal,
+  eventHeadOf,
   journalPath,
   type PhaseTiming,
   type ReviewRecord,
@@ -47,8 +48,6 @@ export interface RunSummary {
   phases: PhaseTiming[];
   failure?: { stage: string; message: string };
 }
-
-type ReviewRequestedEvent = Extract<ForgeEvent, { kind: "review_requested" }>;
 
 export interface RunState {
   phases: PhaseTiming[];
@@ -894,6 +893,7 @@ export async function skipReview(
     humanizer: { changed: false },
     outcome: "skipped",
     failure: { stage: "intake", message: reason },
+    ...eventHeadOf(event),
   };
   try {
     await appendJournal(journalPath(config.stateDir), record);

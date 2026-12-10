@@ -531,13 +531,15 @@ function startPendingSweepTimer(
 
 // The pending sweep's boot pass (DV-620), reconciled as the boot
 // reconcile (DV-713): at boot, the forge's truth governs — every PR the
-// bot is a requested-but-not-yet-submitted reviewer on enqueues a run,
-// the stamp leg and the pass cap standing aside (their quiesce is the
-// hourly pass's business; a restart owes a strand an answer, and a
-// failing boot run rides the rearm chain like any run). Rows and
-// failures said, the failure logged, and the boot not delayed. The boot
-// pass reuses this boot's walk, as the retention pass does; later
-// passes re-walk.
+// bot is a requested-but-not-yet-submitted reviewer on is measured
+// against the journal's fires at the pull request's current head, the
+// HEAD being the key: a moved head enqueues a run, the same head holds
+// for the rearm chain to answer, and the stamp leg and the pass cap
+// stand aside (their quiesce is the hourly pass's business; a failing
+// boot run rides the rearm chain like any run). Rows and failures
+// said, the failure logged, and the boot not delayed. The boot pass
+// reuses this boot's walk, as the retention pass does; later passes
+// re-walk.
 function bootPendingSweepPass(
   bootLines: JournalLine[],
   sweeper: PendingSweeper,

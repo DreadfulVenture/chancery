@@ -421,13 +421,24 @@ the bot's sessions are just agent-lineage clients — which the deployed memory 
   generation. The guard's fork check applies to a sweep fire exactly as to a webhook event.
 - **The boot reconcile (DV-713).** The bot's boot pass reconciles against the forge's truth rather than its own journal
   hearing: every PR the bot is a requested-but-not-yet-submitted reviewer on (`GET /review-request` over the open pulls
-  of the audited repo set) enqueues a run at boot, the submission stamp and the hourly fire cap standing aside — a
-  failed attempt left the request outstanding, and the restart's whole point is to answer it. A failing boot run answers
-  through the rearm chain exactly as any review run does: in-session retries, then the program's plain failure comment,
-  with the pending request cleared once that comment posted (the pairing DV-703's post-exhaust leg carries, and a post
-  that failed clears nothing, the request staying pending with the sweep behind it; never a structural verdict), a boot
-  fire carries the same `sweep-pinned-<the request's row id>` event id the hourly fires do — so one run per request
-  generation still holds across boots and hourly passes, and the acceptance the run journals stands the sweep's hourly
+  of the audited repo set, then one `GET /pr` read per pending pull request for the head the comparison needs) is
+  measured against the journal, and what the journal has not already answered at the pull request's current head
+  enqueues a run at boot, the submission stamp and the hourly fire cap standing aside. The fire's key is the HEAD, not
+  the request row alone: the journal records the fire's head sha beside the generation (the acceptance's start record,
+  the run's own review record, and the refusal a queue-bound skip or a dispatch failure journals — a record with no head
+  is no evidence about the head), and the hold is match-any: one fire record naming the current head holds, whichever
+  record is newest, so a revisited head stands on the fire its verdict owns. A head move is a fresh answer owed, and the
+  boot fires again, the refire pinning the head in its event id (`sweep-pinned-<the request's row id>@<the head sha>`),
+  a fresh identity the retry gate has never counted. The same head holds: the fire-once discipline for unchanged
+  content, a run that failed at one head retrying per the retry policy (the rearm chain), not the reconcile. A fire
+  whose records name no head holds too — the comparison cannot prove a move. The forge's stale flag on the old review is
+  corroboration, never the trigger: the head sha is the pipeline's own fact, the stale flag the forge's display state. A
+  failing boot run answers through the rearm chain exactly as any review run does: in-session retries, then the
+  program's plain failure comment, with the pending request cleared once that comment posted (the pairing DV-703's
+  post-exhaust leg carries, and a post that failed clears nothing, the request staying pending with the sweep behind it;
+  never a structural verdict), a first boot fire carries the same `sweep-pinned-<the request's row id>` event id the
+  hourly fires do — one run per request generation still holds across boots and hourly passes (the hourly pass reads the
+  row-only identity, the boot pass the head beside it), and the acceptance the run journals stands the sweep's hourly
   walk down. A live re-arm chain the boot fire meets at accept time is cancelled by the intake's own fresh-request
   semantics (DV-703), and the run answers from scratch. The boot fire needs no grant either (DV-784): it is the bot's
   own fire, exempt from the grant gate the same way the hourly fire is. The repo scope needs no composition at all.

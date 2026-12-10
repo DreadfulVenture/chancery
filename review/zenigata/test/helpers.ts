@@ -123,10 +123,42 @@ export interface GitFixture {
   root: string;
 }
 
-async function git(args: string[], cwd?: string): Promise<string> {
-  const { stdout } = await exec("git", args, cwd === undefined ? {} : { cwd });
+async function git(
+  args: string[],
+  cwd?: string,
+  date?: number,
+): Promise<string> {
+  const { stdout } = await exec(
+    "git",
+    args,
+    cwd === undefined
+      ? {}
+      : {
+          cwd,
+          ...(date === undefined
+            ? {}
+            : {
+                env: {
+                  ...process.env,
+                  GIT_AUTHOR_DATE: `${date} +0000`,
+                  GIT_COMMITTER_DATE: `${date} +0000`,
+                },
+              }),
+        },
+  );
   return stdout;
 }
+
+// Each fixture's commits carry their own dates, spaced a minute past
+// every earlier fixture's: git stamps commits at second precision, so
+// two fixtures built within the same wall second would otherwise carry
+// identical trees, messages, and shas — and a test reading a second
+// fixture as "the head moved" would see the same head twice.
+let fixtureStamp = Math.floor(Date.now() / 1000) - 120;
+const nextFixtureStamp = (): number => {
+  fixtureStamp = Math.max(fixtureStamp + 60, Math.floor(Date.now() / 1000));
+  return fixtureStamp;
+};
 
 /**
  * Build a bare origin with a base commit on main and a head branch with one
@@ -137,6 +169,7 @@ export async function buildGitFixture(): Promise<GitFixture> {
   const root = await mkdtemp(join(tmpdir(), "zenigata-git-"));
   const work = join(root, "work");
   const origin = join(root, "origin.git");
+  const stamp = nextFixtureStamp();
 
   await git(["init", "--initial-branch", "main", work]);
   await git(["config", "user.email", "fixture@example.invalid"], work);
@@ -148,7 +181,7 @@ export async function buildGitFixture(): Promise<GitFixture> {
     "alpha line\nbeta line\ngamma line\ndelta line\nepsilon line\n",
   );
   await git(["add", file], work);
-  await git(["commit", "-m", "base"], work);
+  await git(["commit", "-m", "base"], work, stamp);
   const baseSha = (await git(["rev-parse", "HEAD"], work)).trim();
 
   await git(["checkout", "-b", "feature"], work);
@@ -157,7 +190,7 @@ export async function buildGitFixture(): Promise<GitFixture> {
     "alpha line\nbeta line\nadded one\nadded two\ngamma line\ndelta line\nepsilon line\n",
   );
   await git(["add", file], work);
-  await git(["commit", "-m", "head"], work);
+  await git(["commit", "-m", "head"], work, stamp + 60);
   const headSha = (await git(["rev-parse", "HEAD"], work)).trim();
 
   const diff = await git(["diff", `${baseSha}..${headSha}`], work);

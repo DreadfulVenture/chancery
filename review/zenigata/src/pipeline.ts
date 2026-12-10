@@ -15,6 +15,7 @@ import { isSweepFire } from "./pending-sweep.js";
 import type { RearmEntry, RearmLedger } from "./rearm.js";
 import {
   appendJournal,
+  eventHeadOf,
   journalPath,
   type ReplyRecord,
   type ReviewRecord,
@@ -78,6 +79,7 @@ function failedRecord(
       phases: [],
       inlineComments: 0,
       humanizer: { changed: false },
+      ...eventHeadOf(event),
     };
   }
   return {
@@ -290,6 +292,7 @@ export class EventPipeline {
       pr: event.pr,
       commentId: event.commentId,
       eventKind: event.kind,
+      ...(event.headSha === undefined ? {} : { headSha: event.headSha }),
     };
     this.live.accept(event, record, acceptedAtMs);
     // The projection row opens at the same lifecycle point the journal

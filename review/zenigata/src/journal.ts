@@ -271,7 +271,25 @@ export interface ReviewStartRecord {
   commentId: string;
   /** The accepted event's kind, carried verbatim for line readability. */
   eventKind: "review_requested";
+  /**
+   * The head the fire was for, when the fire carried one (the boot
+   * reconcile's fires, DV-713): the journaled fire's head sha beside the
+   * generation, the fact the next boot's head comparison reads.
+   */
+  headSha?: string;
 }
+
+/**
+ * The head a review record inherits from its event (DV-713): a record
+ * with no head is no evidence about the head, so a refusal or failure
+ * record keeps the fire's own headSha when the event carried one, and
+ * a delivered event — the wire strips any claimed head — journals
+ * none. Spreads into the record under construction.
+ */
+export const eventHeadOf = (event: {
+  headSha?: string;
+}): { headSha?: string } =>
+  event.headSha === undefined ? {} : { headSha: event.headSha };
 
 /**
  * DV-703: one re-arm chain's next resume, scheduled the moment a failed
