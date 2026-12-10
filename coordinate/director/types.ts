@@ -107,7 +107,9 @@ export type SessionRow = {
   model?: unknown;
   outcome?: unknown;
   location?: { directory?: string };
-  time?: { busy?: unknown; idle?: unknown };
+  // The host's archive stamp (v2.4.1): an epoch-millis number when the
+  // session is archived, absent on a live one.
+  time?: { busy?: unknown; idle?: unknown; archived?: unknown };
   metadata?: Record<string, unknown>;
 };
 

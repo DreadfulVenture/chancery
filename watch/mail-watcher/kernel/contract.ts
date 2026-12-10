@@ -10,6 +10,23 @@ export type Debug = (op: string, attrs?: Record<string, unknown>) => void;
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
+// The host's archive stamp (v2.4.1): an epoch-millis number on the
+// session info's time.archived, absent on a live session. The string
+// branch keeps a datetime-formatted row from misreading as a tiny
+// epoch.
+export const archivedOf = (info: unknown): number | undefined => {
+  const time = isRecord(info) && isRecord(info.time) ? info.time : {};
+  const value = time.archived;
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value !== "") {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return numeric;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+};
+
 // A register-time refusal: the source's baseline read answered a
 // terminal "not servable" — a 404, the watched thing absent for the
 // credential — not a transient failure. The register refuses named
@@ -152,6 +169,14 @@ export type AdoptedWatch = {
   baseline?: "pending";
   /** The register time (epoch ms) of a baseline-pending row. */
   baselineAt?: number;
+  /**
+   * The mail target's archive state (DV-806): the host published
+   * session.archived for the row's session. A parked row consumes
+   * events but wakes nothing — one park per session event, and
+   * session.unarchived clears it. Stamped on the row and restored on
+   * adoption.
+   */
+  parked?: true;
   claimedBy?: string;
   note?: string;
   /**

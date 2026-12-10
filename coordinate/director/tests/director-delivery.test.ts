@@ -586,3 +586,52 @@ test("the read-row prune drops stale read rows (readAt or created), never unread
 // PRJ-342: the read-only discovery tool. The fake's list rows are the
 // Session.Info shape the host serves to both session.list and session.get,
 // so what the tool reads here is what a live host hands it.
+
+// DV-806: the gate follows the wake target. The host (v2.4.1) admits a
+// synthetic into an archived session without a guard, so the notice
+// reads the director's archive state first — an archived director
+// receives the stored report and no wake, and a re-opened lane wakes on
+// the next turn end.
+test("an archived director keeps the report and gets no wake", async () => {
+  const fixture = fakeContext();
+  const cleanup = await plugin.setup(fixture.ctx);
+  try {
+    const dispatched = await dispatchWorker(fixture, {
+      directory: "/tmp/worktree-a",
+      brief: "do the slice work",
+    });
+    const worker = dispatched.sessionID;
+    // The director row goes archived before the turn ends.
+    fixture.sessions.set("ses-director", {
+      id: "ses-director",
+      title: "fired lane",
+      time: { created: 1, updated: 2, archived: 1750000000000 },
+    });
+    await fixture.emit("session.execution.started", { sessionID: worker });
+    await fixture.emit("session.text.ended", {
+      sessionID: worker,
+      text: "STATUS: done\nthe slice landed",
+    });
+    await fixture.emit("session.execution.succeeded", { sessionID: worker });
+    await waitFor(() => storedRows(fixture).length === 1);
+    assert.equal(fixture.mails.length, 0);
+
+    // The lane reopens: the next turn end wakes it — the stored report
+    // stays, the new notice names the unread total.
+    fixture.sessions.set("ses-director", {
+      id: "ses-director",
+      title: "reopened lane",
+      time: { created: 1, updated: 3 },
+    });
+    await fixture.emit("session.execution.started", { sessionID: worker });
+    await fixture.emit("session.text.ended", {
+      sessionID: worker,
+      text: "STATUS: done\nthe follow-up landed",
+    });
+    await fixture.emit("session.execution.succeeded", { sessionID: worker });
+    await waitFor(() => fixture.mails.length === 1);
+    assert.ok(fixture.mails[0].text.includes("2 reports unread"));
+  } finally {
+    await cleanup?.();
+  }
+});

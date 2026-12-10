@@ -8,6 +8,7 @@
 // lane's dedup, the registry store's write legs) — no cycle.
 
 import {
+  archivedOf,
   isRecord,
   type AdoptedWatch,
   type DeliverCheckpoint,
@@ -22,7 +23,7 @@ import {
   recordLaneSettled,
   twinDelivered,
 } from "./lane.ts";
-import { storeDel } from "./registry.ts";
+import { setWatchParked, storeDel } from "./registry.ts";
 
 export const opsOf = (
   state: KernelState,
@@ -43,12 +44,40 @@ export const opsOf = (
 
 // The verdict's mail leg: the stamp write has committed, so the mail is
 // sent, stopped or not — a miss is said, never retried (the module's
-// mail rule).
+// mail rule). DV-806: a parked watch's target is archived, so the wake
+// is suppressed here — the marker already spent, so an unarchive never
+// replays the parked window. The parked flag is only as good as event
+// capture (the pump exits permanently on a subscription failure), so
+// the leg reads the target's archive state fresh and treats the flag as
+// a fast path: a missed session.archived parks the row here, a missed
+// session.unarchived re-arms it before the mail. A failed probe decides
+// on the flag alone and never loses the mail.
 export const sendVerdictMail = async (
   state: KernelState,
   watch: AdoptedWatch,
   mail: string,
 ) => {
+  let archived: number | undefined;
+  try {
+    const info = await state.ctx.session.get({ sessionID: watch.session });
+    archived = archivedOf(info);
+  } catch (error) {
+    console.error(
+      `[forgejo-watcher] the archive probe for ${watch.session} failed: ${error} — the mail decides on the flag alone`,
+    );
+  }
+  if (archived !== undefined) {
+    if (!watch.parked) {
+      const held = await setWatchParked(state, watch, true);
+      if (held)
+        console.error(
+          `[forgejo-watcher] watch ${watch.id} (${watch.kind} ${watch.repo}#${watch.ref}) parked at the mail leg — its target ${watch.session} is archived (a missed session.archived healed here); events are consumed, not held`,
+        );
+    }
+    state.debug("mail.parked", { id: watch.id, session: watch.session });
+    return;
+  }
+  if (watch.parked) await setWatchParked(state, watch, false);
   try {
     await state.ctx.session.synthetic({ sessionID: watch.session, text: mail });
   } catch (error) {

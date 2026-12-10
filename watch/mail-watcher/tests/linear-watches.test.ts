@@ -652,3 +652,83 @@ test("a missing token disables the linear source with its named line; the Forgej
     await forgejo.close();
   }
 });
+
+// DV-806, review 1760: the Linear wake posts synthetic mail directly, so
+// its post site reads the target's archive state fresh — the claim rows
+// never join the registry, so the parked flag cannot reach them. An
+// archived target takes no wake (the wake is spent — the marker wrote —
+// so the suppressed wake is consumed, not held), and a reopened target
+// wakes again on the next change.
+test("a linear wake to an archived target is suppressed, and the lane resumes when it reopens", async () => {
+  const state = lnState();
+  state.issues = [mkIssue({ identifier: "PRJ-100" })];
+  const ln = await startLinear(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-director", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, {
+      token: LN_TOKEN,
+      url: ln.url,
+      projects: [
+        {
+          project: PROJECT_ID,
+          wake: "ses-director",
+          note: "the chancery lane",
+        },
+      ],
+    });
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await waitFor(() => issueCalls(state).length > 0);
+        await settle(40);
+        assert.equal(fixture.mails.length, 0, "the backlog never wakes");
+
+        // The target is archived on its row; the event never arrives.
+        // The row merges — replacing it would wipe the claims row's
+        // stamp, and the config re-ensure would re-base the cursor.
+        fixture.sessions.set("ses-director", {
+          ...fixture.sessions.get("ses-director")!,
+          time: { created: 1, updated: 2, archived: 1750000000000 },
+        });
+        const now = new Date().toISOString();
+        state.issues = state.issues.map((issue) =>
+          issue.identifier === "PRJ-100"
+            ? { ...issue, updatedAt: now, stateName: "In Progress" }
+            : issue,
+        );
+        await waitFor(
+          () =>
+            linearRow(fixture, "ses-director", PROJECT_ID)!.delivered[
+              `9f1b2c3d-0000-4000-8000-000000000abc:${now}`
+            ],
+        );
+        await settle(60);
+        assert.equal(
+          fixture.mails.length,
+          0,
+          "an archived target takes no linear wake",
+        );
+
+        // The lane reopens: the next change wakes it.
+        fixture.sessions.set("ses-director", {
+          ...fixture.sessions.get("ses-director")!,
+          time: { created: 1, updated: 3 },
+        });
+        const reopened = new Date(Date.now() + 1_000).toISOString();
+        state.issues = state.issues.map((issue) =>
+          issue.identifier === "PRJ-100"
+            ? { ...issue, updatedAt: reopened, stateName: "Done" }
+            : issue,
+        );
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("state Done"));
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await ln.close();
+    await forgejo.close();
+  }
+});

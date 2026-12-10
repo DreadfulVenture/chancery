@@ -127,6 +127,7 @@ import {
   listOf,
   loadStoreRows,
   openRegistryStore,
+  setWatchParked,
   startReloadAdoption,
   storeDel,
   storePut,
@@ -625,6 +626,77 @@ const wakeOf = (state: KernelState): (() => void) => {
   };
 };
 
+// DV-806: the archive park. The host publishes session.archived /
+// session.unarchived (durable, v2.4.1) and admits synthetic mail into an
+// archived session without a guard, so the park sits here: the rows of
+// the named session flip their parked flag — in memory, on the stamp,
+// and in the durable store — and the mail leg (terminal.ts) suppresses
+// their wakes while it holds. A verdict arriving during the park is
+// consumed, never replayed after an unarchive. The events' payload is
+// { sessionID }.
+const setParked = async (
+  state: KernelState,
+  sessionID: string,
+  parked: boolean,
+): Promise<void> => {
+  let touched = 0;
+  for (const watch of state.registry.values()) {
+    if (watch.session !== sessionID) continue;
+    if (parked === Boolean(watch.parked)) continue;
+    if (await setWatchParked(state, watch, parked)) touched += 1;
+  }
+  if (touched === 0) return;
+  state.debug("watch.parked.set", {
+    session: sessionID,
+    parked,
+    count: touched,
+  });
+  console.error(
+    parked
+      ? `[forgejo-watcher] session ${sessionID} archived — its ${touched} watch(es) stop waking until it unarchives; events are consumed, not held`
+      : `[forgejo-watcher] session ${sessionID} unarchived — its ${touched} watch(es) resume waking for new events`,
+  );
+};
+
+// The session events the pump serves: adoption, deletion, and the
+// archive park (DV-806). One arm per event type; the payload the host
+// publishes for all of them is { sessionID } (metadata on created).
+const sessionEventOf = async (
+  state: KernelState,
+  event: { type: string; data?: unknown },
+): Promise<void> => {
+  const data = (event.data ?? {}) as {
+    sessionID?: unknown;
+    metadata?: unknown;
+  };
+  switch (event.type) {
+    case "session.created":
+      if (typeof data.sessionID === "string") {
+        adoptInto(state, data.sessionID, data.metadata);
+      }
+      break;
+    case "session.deleted": {
+      for (const watch of state.registry.values()) {
+        if (watch.session === data.sessionID) {
+          state.registry.delete(watch.id);
+          storeDel(state, watch.id);
+        }
+      }
+      break;
+    }
+    case "session.archived": {
+      if (typeof data.sessionID === "string")
+        await setParked(state, data.sessionID, true);
+      break;
+    }
+    case "session.unarchived": {
+      if (typeof data.sessionID === "string")
+        await setParked(state, data.sessionID, false);
+      break;
+    }
+  }
+};
+
 // The event handler's errors are said and swallowed: one session's
 // metadata drift never takes the pass down.
 function startEventPump(state: KernelState): AbortController {
@@ -635,26 +707,7 @@ function startEventPump(state: KernelState): AbortController {
         signal: controller.signal,
       })) {
         try {
-          const data = (event.data ?? {}) as {
-            sessionID?: unknown;
-            metadata?: unknown;
-          };
-          switch (event.type) {
-            case "session.created":
-              if (typeof data.sessionID === "string") {
-                adoptInto(state, data.sessionID, data.metadata);
-              }
-              break;
-            case "session.deleted": {
-              for (const watch of state.registry.values()) {
-                if (watch.session === data.sessionID) {
-                  state.registry.delete(watch.id);
-                  storeDel(state, watch.id);
-                }
-              }
-              break;
-            }
-          }
+          await sessionEventOf(state, event);
         } catch (handlerError) {
           console.error(
             `[forgejo-watcher] event handler failed (${event.type}): ${handlerError}`,

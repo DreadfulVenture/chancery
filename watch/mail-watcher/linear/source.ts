@@ -112,6 +112,10 @@ import {
 } from "./wakes.ts";
 export { classifyWakes };
 
+// The kernel contract's archivedOf: the host's archive stamp reader the
+// park model and the post sites share (DV-806).
+import { archivedOf } from "../kernel/contract.ts";
+
 // The source's wiring (config types, context, stamp machinery contract,
 // dependency bag, the GraphQL client, and the config read) lives in
 // linear/config.ts.
@@ -575,12 +579,42 @@ export class LinearSource {
 
   // The mail leg: sent after the marker write committed; a delivery
   // that throws says its own undelivered op, so a debug trace never
-  // reads a missed wake as landed.
+  // reads a missed wake as landed. DV-806: the wake's target session is
+  // read fresh at the post site, and an archived target takes no wake —
+  // the claim rows never join the registry (config-owned, re-ensured
+  // from the config every pass), so the parked flag cannot reach them
+  // and the fresh read is the gate. The wake itself is already spent
+  // (the marker above), so the suppressed wake is consumed, not held.
+  // The first suppressed wake says so once per target.
+  private parkedNoted = new Set<string>();
+
   private async sendWakeMail(
     entry: LinearProjectEntry,
     wake: ParsedWake,
     mail: string,
   ): Promise<void> {
+    let archived: number | undefined;
+    try {
+      const info = await this.ctx.session.get({ sessionID: entry.wake });
+      archived = archivedOf(info);
+    } catch (error) {
+      console.error(
+        `[forgejo-watcher] the linear archive probe for ${entry.wake} failed: ${error} — the wake proceeds`,
+      );
+    }
+    if (archived !== undefined) {
+      this.debug("ticket.parked", {
+        project: entry.project,
+        [wake.kind]: wake.id,
+      });
+      if (!this.parkedNoted.has(entry.wake)) {
+        this.parkedNoted.add(entry.wake);
+        console.error(
+          `[forgejo-watcher] linear project ${entry.project}'s wakes to ${entry.wake} stop while the session is archived (DV-806)`,
+        );
+      }
+      return;
+    }
     try {
       await this.ctx.session.synthetic({
         sessionID: entry.wake,

@@ -17,6 +17,18 @@ export function epoch(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+// The archive stamp, read the way the host's session API carries it
+// (v2.4.1): an epoch-millis number on time.archived, absent on a live
+// session. The string branch keeps a datetime-formatted row from
+// misreading as a tiny epoch.
+export function archivedOf(info: unknown): number | undefined {
+  const time =
+    ((info as { time?: unknown } | null | undefined)?.time as
+      | { archived?: unknown }
+      | undefined) || {};
+  return epoch(time.archived);
+}
+
 export function stateOf(info: unknown): "busy" | "idle" {
   const time =
     ((info as { time?: unknown } | null | undefined)?.time as

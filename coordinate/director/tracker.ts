@@ -24,6 +24,7 @@ import {
   unreadReports,
 } from "./reports.ts";
 import { stampOf, stampRowOf } from "./stamps.ts";
+import { archivedOf } from "./session-state.ts";
 import {
   asRow,
   asString,
@@ -306,6 +307,10 @@ async function warnShareOf(
 // and report_read drains it. The claim is kept on failure: releasing it
 // would let a sibling activation re-notice the same terminal event, and
 // overwrite the row with its own buffer's text.
+// DV-806: the gate follows the wake target. The host (v2.4.1) admits a
+// synthetic into an archived session without a guard, so the notice
+// reads the director's archive state first — an archived director
+// receives the stored report (report_read drains it) and no wake.
 async function sendNotice(
   ctx: HostContext,
   sessionID: string,
@@ -315,6 +320,25 @@ async function sendNotice(
   eventType: string,
   debug: DebugLog,
 ): Promise<void> {
+  try {
+    const director = await ctx.session.get({ sessionID: entry.director });
+    if (archivedOf(director) !== undefined) {
+      debug("notice.archived", {
+        session: sessionID,
+        director: entry.director,
+      });
+      console.error(
+        `[director] report for ${sessionID} stored for archived director ${entry.director} — no wake; report_read drains it when the lane reopens.`,
+      );
+      return;
+    }
+  } catch (error) {
+    // A failed archive read never loses the wake: the notice below
+    // proceeds the way the pre-gate code did.
+    console.error(
+      `[director] director archive read for ${entry.director} failed (${error}) — the wake proceeds.`,
+    );
+  }
   try {
     await ctx.session.synthetic({
       sessionID: entry.director,

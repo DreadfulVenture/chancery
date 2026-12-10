@@ -57,7 +57,15 @@ export type SessionRow = {
   }>;
   location?: { directory: string };
   outcome?: "succeeded" | "failed" | "interrupted";
-  time?: { created: number; updated: number; busy?: number; idle?: number };
+  time?: {
+    created: number;
+    updated: number;
+    busy?: number;
+    idle?: number;
+    // The host's archive stamp (v2.4.1): an epoch-millis number when the
+    // session is archived, absent on a live one.
+    archived?: number;
+  };
 };
 
 export const settleOnce = () =>

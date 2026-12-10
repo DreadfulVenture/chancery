@@ -23,10 +23,13 @@ export type LinearConfig = {
 
 export type Debug = (op: string, attrs?: Record<string, unknown>) => void;
 
-// The context the source touches directly: the wake delivery. Everything
-// else rides through the stamp machinery passed in beside it.
+// The context the source touches directly: the wake delivery and the
+// target's session read (the archive gate at the post site reads the
+// target's live state, DV-806). Everything else rides through the stamp
+// machinery passed in beside it.
 export type SourceContext = {
   session: {
+    get: (input: { sessionID: string }) => Promise<unknown>;
     synthetic: (input: { sessionID: string; text: string }) => Promise<unknown>;
   };
 };

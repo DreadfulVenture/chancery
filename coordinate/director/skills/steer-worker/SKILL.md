@@ -13,7 +13,8 @@ description: >-
 
 **Resume, the common case.** `director_steer(sessionID, instruction)` delivers the next instruction as a waking prompt
 and returns immediately; each turn end files a report and wakes this session with a fixed notice — call `report_read`
-for the bodies.
+for the bodies. A steer to an archived session refuses named instead of queuing: an archived session is a closed lane,
+so the work goes to a fresh dispatch, not a steer (the operator archives finished sessions; only they unarchive one).
 
 **Continue without waiting.** Steering is already non-waiting: the coordinator moves on, and the wake notice finds this
 session when the turn settles. The coordinator does not wait on parked workers.
@@ -27,8 +28,8 @@ resume, verify what changed in the worktree, and report with a status computed f
 
 **Probe an idle worker.** Two sources, in this order:
 
-1. The session: `director_worker_status(sessionID)` reads the worker's live state — busy or idle, its last outcome, and
-   the unread-report counts — from the session API.
+1. The session: `director_worker_status(sessionID)` reads the worker's live state — busy or idle, its last outcome,
+   `archived: true` on an archived one, and the unread-report counts — from the session API.
 2. The worktree: `git log --oneline` and `git status --short` show whether anything landed.
 
 ## The report is the signal, not the truth

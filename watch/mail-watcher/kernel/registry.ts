@@ -20,7 +20,13 @@ import {
   type KernelState,
   type WatchSource,
 } from "./contract.ts";
-import { readStamps, stampOf, stampRowOf, type StampRow } from "./stamps.ts";
+import {
+  readStamps,
+  stampOf,
+  stampRowOf,
+  patchStamps,
+  type StampRow,
+} from "./stamps.ts";
 import { openWatchRegistry, type WatchStore } from "./watch-store.ts";
 
 // A degraded kernel's refusal: the named reason the store could not
@@ -65,6 +71,43 @@ export const storeDel = (state: KernelState, id: string): void => {
   }
 };
 
+// One watch row's park flip (DV-806): the in-memory flag, the stamp
+// row, and the durable store move together. The caller holds the
+// registry row; a row the stamp no longer carries drops like the other
+// paths' exits. Answers whether the row is still held.
+export const setWatchParked = async (
+  state: KernelState,
+  watch: AdoptedWatch,
+  parked: boolean,
+): Promise<boolean> => {
+  if (parked) watch.parked = true;
+  else delete watch.parked;
+  // The durable store first: a failed stamp write still parks the row
+  // across a restart, and the patch's own failure is already said.
+  storePut(state, watch);
+  const next = await patchStamps(
+    state.ctx,
+    state.debug,
+    watch.session,
+    (rows) => {
+      const row = rows.find((candidate) => candidate?.id === watch.id);
+      if (!row) return null;
+      if (parked) row.parked = true;
+      else delete row.parked;
+      return rows;
+    },
+  );
+  if (next === null || next === undefined) {
+    // Forgotten or its stamp left with the session meanwhile: the
+    // other paths' exit, mirrored.
+    state.registry.delete(watch.id);
+    storeDel(state, watch.id);
+    state.debug("watch.inert", { id: watch.id });
+    return false;
+  }
+  return true;
+};
+
 // A register whose own baseline read could not run leaves the baseline
 // to the first poll pass; the marker and the register time ride the
 // stamp so a reload does not turn the backlog into a wake, nor a
@@ -105,6 +148,7 @@ export const adoptedWatchOf = (
       ? ({ ...row.delivered } as Record<string, boolean>)
       : {},
     ...pendingOf(row),
+    ...(row.parked === true ? { parked: true as const } : {}),
     ...(row.claimedBy && typeof row.claimedBy === "string"
       ? { claimedBy: row.claimedBy }
       : {}),

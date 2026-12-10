@@ -122,6 +122,7 @@ export const stampRowOf = (watch: AdoptedWatch): StampRow => ({
   ...(watch.claimedBy ? { claimedBy: watch.claimedBy } : {}),
   ...(watch.baseline ? { baseline: watch.baseline } : {}),
   ...(watch.baselineAt !== undefined ? { baselineAt: watch.baselineAt } : {}),
+  ...(watch.parked ? { parked: watch.parked } : {}),
   ...(watch.note ? { note: watch.note } : {}),
   ...(watch.reviewers ? { reviewers: watch.reviewers } : {}),
   ...(watch.login ? { login: watch.login } : {}),

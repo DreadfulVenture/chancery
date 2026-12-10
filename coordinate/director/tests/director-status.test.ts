@@ -86,6 +86,24 @@ test("steer re-prompts a dispatched worker and reports where mail flows", async 
       ),
       /No live session with id ses-missing/,
     );
+
+    // An archived target is refused named too (DV-806): the host admits
+    // a prompt into an archived session without a guard, so the gate
+    // lives here — nothing enqueues into the closed lane.
+    const promptsBefore = fixture.prompts.length;
+    fixture.sessions.set("ses-archived", {
+      id: "ses-archived",
+      title: "closed lane",
+      time: { created: 1, updated: 2, archived: 1750000000000 },
+    });
+    await assert.rejects(
+      steer.execute(
+        { sessionID: "ses-archived", instruction: "hello?" },
+        { sessionID: "ses-director" },
+      ),
+      /Session ses-archived is archived/,
+    );
+    assert.equal(fixture.prompts.length, promptsBefore);
   } finally {
     await cleanup?.();
   }
@@ -143,6 +161,29 @@ test("worker_status reads the live session record and names the dispatch stamp",
     );
     assert.equal(idle.state, "idle");
     assert.equal(idle.outcome, "succeeded");
+
+    // The archive stamp rides the status (DV-806): a live row carries no
+    // archived field, an archived one carries archived: true.
+    assert.equal("archived" in idle, false);
+    fixture.sessions.set(dispatched.sessionID, {
+      ...dispatched,
+      time: {
+        created: 1,
+        updated: 3,
+        idle: 110,
+        archived: 1750000000000,
+      },
+      outcome: "succeeded",
+    });
+    const archived = JSON.parse(
+      (
+        await status.execute(
+          { sessionID: dispatched.sessionID },
+          { sessionID: "ses-director" },
+        )
+      ).content,
+    );
+    assert.equal(archived.archived, true);
 
     await assert.rejects(
       status.execute(
