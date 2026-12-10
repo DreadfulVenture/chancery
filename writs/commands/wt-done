@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Remove the session's worktree and archive the session without moving it:
+# the session stays anchored at the removed worktree's path, so the archived
+# transcript carries the worktree's address as its location. A session left
+# in a missing directory is unusable until manually re-homed — the missing
+# directory is the guard that keeps an archived session from being pulled up
+# and worked in by accident. An argument of "force" discards uncommitted
+# changes. Checks run before any state change; after them, the session
+# archives before the worktree deletes, so every failure past the checks
+# leaves an archived session with its worktree intact to unarchive and retry.
+set -euo pipefail
+main=$(git worktree list --porcelain | sed -n 's/^worktree //p' | head -1)
+if [ "$PWD" = "$main" ]; then
+  echo "refusing: this session is not in a worktree (PWD is the main checkout)"
+  exit 1
+fi
+force=false
+if [ "${1:-}" = "force" ]; then force=true; fi
+dirty=$(git -C "$PWD" status --porcelain)
+if [ -n "$dirty" ] && ! $force; then
+  echo "refusing: the worktree is dirty; review it and re-run with force to discard"
+  exit 1
+fi
+pid=$(opencode api get /api/project | jq -r --arg m "$main" '.[] | select(.canonical==$m) | .id' | head -1)
+if [ -z "$pid" ]; then
+  echo "refusing: no project record matches the main checkout (canonical path spelling?)"
+  exit 1
+fi
+opencode api patch "/api/session/$OPENCODE_SESSION_ID" --data '{"archived":true}'
+body=$(jq -n --arg projectID "$pid" --arg directory "$PWD" --argjson force "$force" '{projectID: $projectID, directory: $directory, force: $force}')
+opencode api delete /api/worktree --data "$body"
+echo "worktree removed, session archived in place: $PWD"

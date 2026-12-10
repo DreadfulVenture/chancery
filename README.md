@@ -205,10 +205,12 @@ clients look, writes the client config, and runs the daemon under its own servic
 - `.#memory-store-plugin`: the OpenCode capture plugin, one folder at `share/opencode/plugins/memory`.
 - `.#plan-reminder` and `.#discovery-reminder`: one plugin file each under `share/opencode/plugins/`.
 - `.#memory-store-opencode`: the guidance assets. `share/opencode/agents` and `share/opencode/commands` hold one
-  markdown file per agent or command. `share/opencode/rules` holds the working rules as instruction files (`writing.md`,
-  `delivery.md`, `code.md`, `comments.md`, `communication.md`, `review.md`). `share/cursor/rules` holds `memory.mdc` and
-  `writing.mdc`, the contract and the writing rule as always-applied Cursor rules. `share/skills.cursor` and
-  `share/skills.opencode` hold one directory per skill.
+  markdown file per agent or command, and the commands directory also holds the two scripts the `/wt` and `/wt-done`
+  commands run through the shell tool (`wt`, `wt-done`); those scripts need `git`, `opencode`, and `jq` on the client's
+  PATH. `share/opencode/rules` holds the working rules as instruction files (`writing.md`, `delivery.md`, `code.md`,
+  `comments.md`, `communication.md`, `review.md`). `share/cursor/rules` holds `memory.mdc` and `writing.mdc`, the
+  contract and the writing rule as always-applied Cursor rules. `share/skills.cursor` and `share/skills.opencode` hold
+  one directory per skill.
 - `.#director` and `.#linear-adapter`: folder plugins for the OpenCode config's `plugins` list.
 - `.#mail-watcher` (below), `.#oc-wake`, `.#memory-hub` (the sync relay, `bin/memory-hub`), and the zenigata and
   forgejo-adapter packages, whose own docs carry their deployment contracts.

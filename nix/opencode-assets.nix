@@ -147,6 +147,7 @@ runCommand "memory-store-opencode"
         "$out/share/opencode/rules" "$out/share/cursor/rules"
       cp ${../writs/agents}/*.md "$out/share/opencode/agents/"
       cp ${../writs/commands}/*.md "$out/share/opencode/commands/"
+      cp ${../writs/commands}/wt ${../writs/commands}/wt-done "$out/share/opencode/commands/"
     ''
     + lib.concatStrings (
       map (name: ''

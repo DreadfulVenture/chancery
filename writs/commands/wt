@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Create an opencode worktree and move the current session into it.
+set -euo pipefail
+name="${1:?usage: wt <slug-name>}"
+session="${OPENCODE_SESSION_ID:?session id required}"
+main=$(git worktree list --porcelain | sed -n 's/^worktree //p' | head -1)
+pid=$(opencode api get /api/project | jq -r --arg m "$main" '.[] | select(.canonical==$m) | .id' | head -1)
+body=$(jq -n --arg projectID "$pid" --arg name "$name" '{projectID: $projectID, name: $name}')
+dir=$(opencode api post /api/worktree --data "$body" | jq -r '.directory')
+[ -n "$dir" ] && [ "$dir" != "null" ]
+move=$(jq -n --arg directory "$dir" '{directory: $directory}')
+opencode api post "/api/session/$session/move" --data "$move"
+echo "worktree: $dir"

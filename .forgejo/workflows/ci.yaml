@@ -34,6 +34,7 @@ jobs:
               - 'coordinate/**'
               - 'writs/plan-reminder/**'
               - 'writs/discovery-reminder/**'
+              - 'writs/commands/**'
               - 'nix/**'
               - 'Makefile'
               - 'flake.nix'
