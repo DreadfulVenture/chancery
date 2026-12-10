@@ -7,6 +7,8 @@ import {
   TOOLS_WITH_SESSION,
   isMomentTool,
   disposeOf,
+  wakingTextOf,
+  type ContextHookEvent,
   type HostContext,
   type PromptHookEvent,
   type ToolHookEvent,
@@ -36,24 +38,21 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
   const dispose = disposeOf(registered);
   if (dispose) core.mcpHeal.mcpRegistration.current = { dispose };
 
-  // The session-start block persists as a synthetic through the session
-  // API: it lowers to a user-role message riding this turn's projection at
-  // the tail, never renders in the TUI (synthetics without a description
-  // get no row), and the daemon's dedupe still sees the text in context
-  // because the synthetic stays in the session history. No hook-order
-  // dependence: the standing contract and floor moved to the config
-  // `instructions` route, which the harness watches and re-delivers on
-  // change. A director-dispatched worker takes the coalesced route instead
-  // (PRJ-344, isDirectorDispatched): its block rides the waking prompt's own
-  // inbox item, so the brief never waits behind one at a turn boundary.
+  // The session-start block's routes: persisted as a synthetic for
+  // interactive sessions (lowers to a user-role message at the tail,
+  // never renders in the TUI, and stays in history for the daemon's
+  // dedupe), coalesced into the waking prompt for a director-dispatched
+  // worker (PRJ-344 — the brief never waits behind one at a turn
+  // boundary), and request-scoped through the context hook when that
+  // waking turn is itself a synthetic (sessionOpenContext — no prompt
+  // hook runs for it). The standing contract and floor ride the config
+  // `instructions` route, re-delivered on change.
   await ctx.session.hook("prompt", (event) => promptHook(ctx, core, event));
 
-  // The tool-surface record the heal leg reads: what the session's last
-  // model request actually carried. Recording only — the prompt hook
-  // owns the repair moment, and the next prompt acts on the record.
-  await ctx.session.hook("context", (event) =>
-    recordSurfaceTools(core.mcpHeal, event.tools),
-  );
+  // The context hook: the tool-surface record the heal leg reads and the
+  // session-start block's request-scoped delivery for sessions whose
+  // waking turn was a synthetic (the prompt hook never ran for them).
+  await ctx.session.hook("context", (event) => contextHook(ctx, core, event));
 
   await ctx.session.hook("compaction", (event) => {
     const note = core.compacting(event.sessionID);
@@ -78,6 +77,25 @@ const setup = async (ctx: HostContext): Promise<() => void> => {
 function mcpSurface(ctx: HostContext): McpHealSurface | undefined {
   if (typeof ctx.mcp.list !== "function") return undefined;
   return { list: ctx.mcp.list, transform: ctx.mcp.transform };
+}
+
+// The context hook: the tool-surface record the heal leg reads — what
+// the session's last model request actually carried, recording only,
+// the prompt hook owning the repair moment — and the session-start
+// block's request-scoped delivery for sessions whose waking turn was
+// a synthetic (the prompt hook never ran for them).
+async function contextHook(
+  ctx: HostContext,
+  core: Core,
+  event: ContextHookEvent,
+): Promise<void> {
+  recordSurfaceTools(core.mcpHeal, event.tools);
+  if (!Array.isArray(event.system)) return;
+  await core.sessionOpenContext(
+    event.sessionID,
+    event.system,
+    wakingTextOf(event.messages),
+  );
 }
 
 // The prompt hook: the session-start block, the turn capture, and the

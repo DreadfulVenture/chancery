@@ -18,6 +18,28 @@ export const asRow = (value: unknown): Row =>
 export const asString = (value: unknown): string =>
   typeof value === "string" ? value : "";
 
+// The request's waking text: the newest user-role message's text parts,
+// joined. A synthetic-led wake (a dispatched worker's brief, watch mail)
+// carries its words there — synthetic and typed prompts lower to the same
+// user role at the model boundary. An unreadable shape answers empty and
+// the caller skips its fetch, the way every absent field degrades.
+export const wakingTextOf = (messages: unknown): string => {
+  if (!Array.isArray(messages)) return "";
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = asRow(messages[index]);
+    if (message.role !== "user") continue;
+    if (typeof message.content === "string") return message.content.trim();
+    if (!Array.isArray(message.content)) return "";
+    return message.content
+      .map((part) =>
+        asRow(part).type === "text" ? asString(asRow(part).text) : "",
+      )
+      .join("")
+      .trim();
+  }
+  return "";
+};
+
 // The dispose handle a ctx.mcp.transform registration carries (opencode
 // v2.4.4 resolves the Registration { dispose } shape), read defensively:
 // a host may hand back anything, and only a function counts.
@@ -40,11 +62,16 @@ export type CompactionHookEvent = {
   system: Array<{ type: string; text: string }>;
 };
 // opencode v2.4.4 SessionContext (packages/plugin/src/effect/session.ts):
-// the model request under construction, `tools` keyed by the names the
-// request will offer.
+// the model request under construction — `tools` keyed by the names the
+// request will offer, `system` the live system-part array a hook can push
+// into (the compaction hook's pattern), `messages` the provider-shaped
+// request history, synthetic and typed prompts alike lowered to user-role
+// messages at the boundary.
 export type ContextHookEvent = {
   sessionID: string;
   tools?: Record<string, unknown>;
+  system?: Array<{ type: string; text: string }>;
+  messages?: unknown;
 };
 
 // The tool hook payload: before reads and overwrites input fields, after

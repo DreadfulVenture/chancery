@@ -71,6 +71,13 @@ export type CoreState = {
   sessionOpenDone: Set<string>;
   sessionOpenBusy: Set<string>;
   sessionOpenBusyUntil: Map<string, number>;
+  // The session-start blocks riding the context hook (the request-scoped
+  // route, doSessionOpenContext): sessions whose waking turn was a
+  // synthetic — the prompt hook never ran — hold their settled block text
+  // here, and every primary request re-pushes it onto the system array.
+  // The prompt-hook routes never enter this map; their block lives in
+  // stored history, and re-pushing on top of it would deliver twice.
+  sessionOpenRiding: Map<string, string>;
   toolMomentBusyUntil: Map<string, number>;
   // The compliance turn leg backs off the same way a refused delivery does:
   // a wedged daemon must not collect a timeout from every prompt.
@@ -153,6 +160,7 @@ export function coreState(input: {
     sessionOpenDone: new Set(),
     sessionOpenBusy: new Set(),
     sessionOpenBusyUntil: new Map(),
+    sessionOpenRiding: new Map(),
     toolMomentBusyUntil: new Map(),
     complianceBusyUntil: new Map(),
     toolMomentPending: new Map(),
@@ -318,7 +326,10 @@ export async function isDirectorDispatched(
 // director-dispatched session the block therefore coalesces into the
 // waking prompt itself, through the hook's mutable prompt contract.
 // Interactive sessions keep the synthetic injection: the contract
-// there is configured and shipped as is.
+// there is configured and shipped as is. A dispatched wake whose
+// waking turn is itself a synthetic runs no prompt hook at all; its
+// block takes the context hook's request-scoped route instead
+// (doSessionOpenContext below).
 // One-time registration of the link the origin declaration carries,
 // mirroring the driven adoption. A record declaring initiator
 // "program" with a parent other than this session registers the row:
@@ -667,6 +678,40 @@ export async function doSessionOpen(
   }
 }
 
+// The session-start block's request-scoped route — the synthetic-led twin
+// of the coalescing route above: a dispatched session whose waking turn
+// arrived as a synthetic (watch mail, a director brief admitted to the
+// inbox) never runs the prompt hook, so nothing settles the block through
+// it. The context hook fires for that session's first primary request
+// anyway, and this leg rides it: the same guards and the same one fetch,
+// the block pushed onto the request's live system array instead of
+// stored history. Request-scoped on purpose — the block re-rides every
+// request, so it survives compaction by re-injection, and it never
+// occupies history, where the deployed provider folds a reminder-only
+// lead into a bare period (director.ts:85-110 recon): a persisted
+// block-synthetic would promote at the next boundary, folded and too
+// late for the first turn. A fetch that failed or a session settled
+// elsewhere answers undefined and nothing rides yet — the retry and the
+// prompt-hook routes own their own turns.
+export async function doSessionOpenContext(
+  state: StampState,
+  sessionApi: { get(input: { sessionID: string }): Promise<unknown> },
+  sessionID: string,
+  system: Array<{ type: string; text: string }>,
+  wakingText: string,
+): Promise<void> {
+  const riding = state.sessionOpenRiding.get(sessionID);
+  if (riding !== undefined) {
+    system.push({ type: "text", text: riding });
+    return;
+  }
+  if (!(await isDirectorDispatched(state, sessionApi, sessionID))) return;
+  const open = await doSessionOpen(state, sessionID, wakingText);
+  if (open === undefined) return;
+  state.sessionOpenRiding.set(sessionID, open);
+  system.push({ type: "text", text: open });
+}
+
 // Captures the turn for the store. Nothing is delivered here: content
 // never rides message arrival (ADR 20261104-retire-per-message-delivery)
 // — this is the capture boundary, not a recall one.
@@ -769,6 +814,7 @@ export function doSessionDeleted(state: StampState, sessionID: string): void {
   state.sessionOpenDone.delete(sessionID);
   state.sessionOpenBusy.delete(sessionID);
   state.sessionOpenBusyUntil.delete(sessionID);
+  state.sessionOpenRiding.delete(sessionID);
   state.sessionStamps.delete(sessionID);
   state.dispatchLinked.delete(sessionID);
   state.toolMomentBusyUntil.delete(sessionID);
@@ -803,6 +849,13 @@ export function createCore({
     mcpHeal: state.mcpHeal,
     isDirectorDispatched: (sessionID: string) =>
       isDirectorDispatched(state, sessionApi, sessionID),
+    // The request-scoped delivery leg (doSessionOpenContext): the
+    // context hook's block push for sessions the prompt hook never saw.
+    sessionOpenContext: (
+      sessionID: string,
+      system: Array<{ type: string; text: string }>,
+      wakingText: string,
+    ) => doSessionOpenContext(state, sessionApi, sessionID, system, wakingText),
     // The creation seat's write gate (DV-626 review 22016), resolved
     // against the same stamps the dispatch link reads.
     memoryWriteDenied: (sessionID: string) =>

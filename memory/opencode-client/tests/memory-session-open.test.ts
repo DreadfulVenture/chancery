@@ -93,6 +93,142 @@ test("a director-dispatched worker's block coalesces into the waking prompt", as
   );
 });
 
+// Part A's dispatch shape: the waking brief arrives as a synthetic, which
+// admits straight to the inbox and wakes the session without ever running
+// the prompt hook. The context hook fires for the request that wake
+// builds, and the block rides its system array.
+const requestOf = (sessionID: string, text: string) => ({
+  sessionID,
+  system: [] as Array<{ type: string; text: string }>,
+  messages: [{ role: "user", content: [{ type: "text", text }] }],
+});
+
+test("a dispatched session woken by a synthetic gets the block at its first request", async () => {
+  await withDaemon(
+    both(OPEN),
+    async ({ fire, sessionHooks, bodies, sessions }) => {
+      sessions.set("s-worker", WORKER_ROW);
+      // The waking brief rides the request as a user-role message; no
+      // prompt hook ever fired for this session.
+      const first = requestOf(
+        "s-worker",
+        "prj-3xx slice: land the brief on the first turn",
+      );
+      await fire(sessionHooks, "context", first);
+      assert.equal(
+        first.system.length,
+        1,
+        "exactly one block part rode the request's system array",
+      );
+      assert.match(first.system[0].text, /Project knowledge:/);
+      assert.match(first.system[0].text, /The store writes deliberate rows/);
+      // The fetch matched facts against the waking brief.
+      assert.deepEqual(
+        bodies.map((b) => b.path),
+        ["/session-open"],
+      );
+      assert.equal(
+        bodies[0].body.prompt,
+        "prj-3xx slice: land the brief on the first turn",
+      );
+      // A later request in the same turn — the block re-rides, the
+      // daemon is asked nothing.
+      const second = requestOf("s-worker", "prj-3xx slice: next step");
+      await fire(sessionHooks, "context", second);
+      assert.equal(
+        second.system.length,
+        1,
+        "the request-scoped route re-injects at every request",
+      );
+      assert.equal(
+        bodies.filter((b) => b.path === "/session-open").length,
+        1,
+        "one fetch per session, as the prompt-hook routes settle",
+      );
+      // A real prompt arriving later is never rewritten: the session
+      // settled through the context route, and the block was never in
+      // stored history to coalesce a second copy of.
+      const event = await fire(sessionHooks, "prompt", {
+        sessionID: "s-worker",
+        prompt: { text: "next instruction from the coordinator" },
+      });
+      assert.equal(event.prompt.text, "next instruction from the coordinator");
+    },
+  );
+});
+
+test("a coalesced block does not also ride the request's system", async () => {
+  await withDaemon(both(OPEN), async ({ fire, sessionHooks, sessions }) => {
+    sessions.set("s-worker", WORKER_ROW);
+    await fire(sessionHooks, "prompt", {
+      sessionID: "s-worker",
+      prompt: { text: "the waking brief" },
+    });
+    // The prompt hook settled the session (the block coalesced into
+    // the stored waking prompt), so the context hook adds nothing on
+    // top of it.
+    const request = requestOf("s-worker", "the waking brief");
+    await fire(sessionHooks, "context", request);
+    assert.equal(
+      request.system.length,
+      0,
+      "a history-settled session takes no system copy",
+    );
+  });
+});
+
+test("a synthetic-led session without a dispatch stamp takes no block from the context hook", async () => {
+  await withDaemon(
+    both(OPEN),
+    async ({ fire, sessionHooks, synthetics, bodies, sessions }) => {
+      // A human's own session woken by something else's synthetic (watch
+      // mail): the block still waits for the first real prompt.
+      sessions.set("s-human", { metadata: {} });
+      const request = requestOf("s-human", "watch mail woke this session");
+      await fire(sessionHooks, "context", request);
+      assert.equal(request.system.length, 0, "no block without the stamp");
+      assert.equal(
+        bodies.filter((b) => b.path === "/session-open").length,
+        0,
+        "and no fetch was paid for it",
+      );
+      await fire(sessionHooks, "prompt", {
+        sessionID: "s-human",
+        prompt: { text: "fix the flaky kb test" },
+      });
+      assert.ok(
+        synthetics.some((s) => s.text.includes("Project knowledge:")),
+        "the prompt hook still delivers the block for the interactive route",
+      );
+    },
+  );
+});
+
+test("a refused fetch on the context route retries on the next request", async () => {
+  let calls = 0;
+  await withDaemon(
+    (body, url) => {
+      if (url !== "/session-open") return SILENT;
+      calls += 1;
+      return calls === 1 ? { status: 503, json: { status: "busy" } } : OPEN;
+    },
+    async ({ fire, sessionHooks, sessions }) => {
+      sessions.set("s-worker", WORKER_ROW);
+      const first = requestOf("s-worker", "the waking brief");
+      await fire(sessionHooks, "context", first);
+      assert.equal(first.system.length, 0, "the 503 delivered nothing");
+      const second = requestOf("s-worker", "the waking brief");
+      await fire(sessionHooks, "context", second);
+      assert.equal(
+        second.system.length,
+        1,
+        "the retry on the next request landed the block",
+      );
+    },
+    { session_open_backoff_ms: "0" },
+  );
+});
+
 test("an interactive session keeps the synthetic route and its text untouched", async () => {
   await withDaemon(
     both(OPEN),
