@@ -82,6 +82,18 @@ standing  : <the never-restart line from the client section>; no push, PR, merge
 report    : end every turn with STATUS: <done | working | blocked> + one line
 ```
 
+Standing requirements, carried in every brief:
+
+- The brief names the Linear ticket id the work carries, or states in one line why none exists. A dispatch missing both
+  is a gap the coordinator names in its own turn before dispatching, never a silent skip.
+- The worker reports on terminal CI verdicts or blockers only: no interim per-leg progress narration, and no
+  re-confirming a verdict the coordinator already holds.
+- CI waiting is the coordinator's arrangement, named in the brief: the dispatch's auto-watch leg covers the worktree
+  branch, and the coordinator re-arms the pr-ci composite watch when the pull request opens. The worker's CI duty is to
+  finish and report; it never arms watches, schedules check-backs, or polls.
+- A pull request body describes the change and nothing else. Asks, prerequisites, and deployment dependencies go to the
+  coordinator and onto the blocked ticket, never into pull request prose.
+
 Worker contract, verbatim in every brief:
 
 - First turn is the plan turn: one-line acknowledgment plus the plan of attack, ending with `STATUS: planned`. The
