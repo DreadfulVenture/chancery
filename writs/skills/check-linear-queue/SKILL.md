@@ -25,6 +25,20 @@ Completed and canceled tickets are never part of queue selection. If a result co
 not applied: fix the call, do not filter the result in your head. Looking up a completed or canceled ticket is fine when
 the operator asks about its state; that is never a way to select work.
 
+## Scope every call to the coordinator's project
+
+The sweep's scope is the calling coordinator's own project by default: the standard lane is one repo, and its Linear
+project is the scope. A coordinator whose brief explicitly covers cross-repo concerns may pick across the projects the
+brief names — the brief is the scope for those, and the orchestration registry entry carries it (lane, role, scope).
+
+Every `list_issues` call carries the `project` filter set to a project the scope covers — a multi-project brief sweeps
+each of its projects with its own call. The filter enforces the scope at the call instead of trusting the result shape:
+what an unfiltered call returns is whatever this deployment serves, never the sweep's scope.
+
+A ticket whose project is outside the coordinator's scope — own project by default, brief-named projects for a
+cross-repo brief — is never picked, dispatched, or steered. It belongs to its own lane's sweep, and at most it is
+surfaced to the operator.
+
 ## Run each tier through the shared setup
 
 Every tier runs the same pipeline:
@@ -43,12 +57,13 @@ Every tier runs the same pipeline:
 
 Run up to 3 to 5 tickets in parallel when the work allows. Pick from the highest tier that has work. When the in-flight
 count sits below the target, fill the remaining slots from the next tiers in order, backlog included. Tier order is a
-priority order over picks, never a gate that idles slots.
+priority order over picks, never a gate that idles slots. The coordinator's scope is the one gate: a pick outside it is
+not a pick, however idle the slots.
 
 Reading the ticket is part of the pick. Before a ticket is picked, dispatched, or steered, read its description and
-every comment on it. Carry what the comments hold in the dispatch brief. A ticket whose comments carry an ask for a
-response gets that response before or with the pick. Comments the picker never reads make the tracker a diary instead of
-a record.
+every comment on it, and verify the ticket's project is one the coordinator's scope covers before the pick commits.
+Carry what the comments hold in the dispatch brief. A ticket whose comments carry an ask for a response gets that
+response before or with the pick. Comments the picker never reads make the tracker a diary instead of a record.
 
 ## Never invent or truncate identifiers
 
