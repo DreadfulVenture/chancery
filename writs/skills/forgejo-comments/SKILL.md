@@ -12,7 +12,8 @@ metadata:
 A Forgejo PR carries three kinds of comments. A GitHub-shaped client reads them wrong twice: it looks for review bodies
 and inline comments in the issue-comments list (they are not there), and it looks for a parent field linking a reply to
 its root (there is none — a reply is a second row at the same anchor). This skill walks the three surfaces with the MCP
-tools, the thread walk from any comment to its latest word, and the severity rule.
+tools, the thread walk from any comment to its latest word, the read-in-full and enumerate-first discipline behind any
+response to review feedback, and the severity rule.
 
 Throughout, `{owner}` is the repo owner and `example-repo` the repository. The forge host appears as `git.example.com`.
 
@@ -48,7 +49,8 @@ row carries:
   and `html_url` linking to the comment in the UI. `original_commit_id` may be an empty string — treat it as absent.
 - `pull_request_review_id` — which review the comment rides. The only linkage field the row carries.
 - `id`, `user.login`, `body`, `created_at`, `updated_at`.
-- `resolver` — present, and null on every live row. Never read resolution state from it.
+- `resolver` — names who resolved a thread; null on an open one. It says who settled the thread, never whether the
+  feedback was handled.
 
 `position` matched the new-file line number of the anchored change on every live row checked, but the field name does
 not say whether it counts diff lines or file lines. Confirm an anchor by reading `diff_hunk` against the position, not
@@ -69,6 +71,9 @@ From any comment:
 4. Order the group by `created_at`. The last row is the thread's latest word. Use `created_at` for the order, not
    `updated_at` — an edit moves `updated_at` without moving the row's place in the conversation.
 
+The severity rule: a thread's state is its last row's — read the thread's word from that row, not from the opening
+comment.
+
 Authors mix inside one group freely: the live thread held the bot's opening comment and the operator's one-line reply.
 The grouping runs inside one review's list; if the reply you expect is not there, check the PR's other reviews for a row
 at the same anchor.
@@ -79,6 +84,29 @@ at the same anchor.
 `updated_at`, `html_url`. No anchors, no threads, no labels. Review bodies and inline comments never surface here — a PR
 can hold a three-round review fight while this list carries nothing but a tracker bot's ticket link, which is exactly
 what the live PR's list held.
+
+## Reading before responding
+
+Every response to review feedback, and every claim about review state, stands on four requirements.
+
+**Read every content field in full.** When judging whether a record's content field — a review body, a review comment, a
+PR body — exists, or what it says, read the field whole. The tools return bodies complete; a slice made for display is
+your own artifact, carries no truncation marker, and proves nothing: what it hides looks identical to what is absent.
+When an operator references content a read did not show, re-read the field in full before any claim about its existence.
+
+**Enumerate before you respond.** Before any review response or status claim, list every review with
+`list_pull_reviews`, then fetch every review's comment threads with `list_pull_review_comments`, once per review id —
+exhausting each list per The traps. No "latest review" filter is ever valid: reviewers submit more than once, and a
+review lands mid-flight as easily as between sessions. Re-enumerate immediately before every response round.
+
+**Keep a per-thread ledger.** The deliverable of the read is one row per thread: the comment id, the `path`, the author,
+the ask in one line, and the disposition — fixed, follow-up ticket, declined with why, or open question to the operator.
+Record the ledger in your notes; a thread handled only in your head is a thread lost.
+
+**Never resolve another reviewer's thread.** The `resolver` field names who resolved a thread; null means it is still
+open. No MCP tool sets it, so resolution stays with the thread's author. Read the field for who settled a thread, never
+as a verdict proxy: resolution carries no signal about whether the feedback was handled — that judgment is the thread's
+author's to make, not yours to infer.
 
 ## The traps
 

@@ -238,12 +238,12 @@ gh api graphql -f query='
 query($owner:String!,$repo:String!,$number:Int!){
   repository(owner:$owner,name:$repo){
     pullRequest(number:$number){
-      reviewThreads(first:100){ nodes{
+      reviewThreads(first:100){ pageInfo{ hasNextPage endCursor } nodes{
         isResolved isOutdated path line
-        comments(first:30){ nodes{ author{login} body } }
+        comments(first:30){ pageInfo{ hasNextPage endCursor } nodes{ author{login} body } }
       }}
-      reviews(first:50){ nodes{ author{login} body state } }
-      comments(first:50){ nodes{ author{login} body } }
+      reviews(first:50){ pageInfo{ hasNextPage endCursor } nodes{ author{login} body state } }
+      comments(first:50){ pageInfo{ hasNextPage endCursor } nodes{ author{login} body } }
     }
   }
 }' -F owner=<org> -F repo=<repo> -F number=<number>
@@ -251,6 +251,18 @@ query($owner:String!,$repo:String!,$number:Int!){
 
 `reviewThreads` are inline threads (with `isResolved`); `reviews` are review summaries including Bugbot; `comments` are
 top-level discussion.
+
+Each list above caps at 50 (100 for `reviewThreads`, 30 inside each thread); a list that fills its cap means page for
+more before treating the enumeration as complete.
+
+**Enumerate, then read in full.** Before judging what feedback exists or says, list every review, then every review's
+comment threads — no "latest review" filter, since reviewers submit more than once and a review lands mid-flight. Read
+every body and every thread's comments whole: a slice made for display is a preview, not a record, and proves nothing
+about absence; when someone references content your read didn't show, re-read the field in full before any claim about
+it. Keep a per-thread ledger — id, path, author, the ask in one line, the disposition (fixed / follow-up ticket /
+declined with why / open question to the user) — in your notes, never implicit. Never resolve another reviewer's thread:
+your ledger is your own record, and resolution stays with the thread's author. `forgejo-comments` carries the same
+requirements, with the full mechanics, for Forgejo-hosted PRs.
 
 Read **resolved threads too** -- do not skip them. A resolved thread often records _why_ a concern turned out to be a
 non-issue (a deliberate decision, a constraint, a follow-up ticket). That rationale is exactly what keeps you from
