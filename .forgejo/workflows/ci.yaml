@@ -50,11 +50,12 @@ jobs:
               - 'review/forgejo-adapter/**'
 
   pre-commit:
-    runs-on: ubuntu-latest
+    # The nix runner embeds nix with warm caches, so nothing installs it
+    # here; the light jobs below stay on the stock image, which carries
+    # no nix.
+    runs-on: nix
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Run prek hooks
         run: nix develop -c prek run --all-files
