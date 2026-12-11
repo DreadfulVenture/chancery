@@ -42,6 +42,10 @@ const reads = (over: Partial<Reads> = {}): Reads & { trace: string[] } => {
     runJobs: async () => [],
     jobLog: async () => "",
     branchesOf: async () => [],
+    // The scheduled-merge read's neutral partner: an empty page ends
+    // the walk, so every test here exercises its own leg and the
+    // timeline leg stays silent.
+    timelineOf: async () => [],
     ...over,
   };
   return {
@@ -53,6 +57,7 @@ const reads = (over: Partial<Reads> = {}): Reads & { trace: string[] } => {
     runJobs: named("runJobs", base.runJobs),
     jobLog: named("jobLog", base.jobLog),
     branchesOf: named("branchesOf", base.branchesOf),
+    timelineOf: named("timelineOf", base.timelineOf),
   } as Reads & { trace: string[] };
 };
 

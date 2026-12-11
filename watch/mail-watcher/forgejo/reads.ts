@@ -44,6 +44,18 @@ export type ForgejoReads = {
   // branch walk asks for. Optional — a host built without it walks with
   // the default ask and the empty-page termination carries correctness.
   settingsApi?: () => Promise<unknown>;
+  // The issue timeline's paged read (DV-787): the scheduled-merge read's
+  // surface. `since` bounds the read to rows at or after the floor —
+  // the timeline pages ascending from its oldest row, so the floor is
+  // what keeps the read on the tail.
+  timelineOf: (
+    owner: string,
+    name: string,
+    index: number,
+    limit: number,
+    page: number,
+    since?: string,
+  ) => Promise<unknown>;
 };
 
 // The ingest half (PRJ-542): the verified webhook deliveries' queue,

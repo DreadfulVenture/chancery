@@ -62,6 +62,9 @@ import {
   baseMail,
   MERGEABLE_TYPE,
   mergeableMail,
+  scheduledMail,
+  scheduledFloorMarkerOf,
+  SCHEDULED_TYPE,
   LIFECYCLE,
 } from "./mail.ts";
 import {
@@ -79,6 +82,8 @@ import {
   probeBranch,
 } from "./head.ts";
 import { repoPollOf, repoBaselineOf } from "./repo.ts";
+import { TIMELINE_PAGES } from "./scheduled-merge.ts";
+import { TIMELINE_PER_READ } from "./parse.ts";
 import { PR_LIST_PAGES, PRS_PER_READ } from "./projection/sync.ts";
 import { prepareOf } from "./prepare.ts";
 import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
@@ -334,6 +339,7 @@ export class ForgejoSource extends WatchSource {
     reads: ForgejoReads;
     ingest: ForgejoIngest | null;
     journalCap: () => void;
+    journalTimelineCap: () => void;
     branchAbsences: Map<string, number>;
     branchPageSize: number;
   } {
@@ -342,6 +348,9 @@ export class ForgejoSource extends WatchSource {
       reads: this.reads,
       ingest: this.ingest,
       journalCap: watch ? () => this.journalCapOf(watch) : () => {},
+      journalTimelineCap: watch
+        ? () => this.journalTimelineCapOf(watch)
+        : () => {},
       branchAbsences: this.branchAbsences,
       branchPageSize: this.branchPageSize ?? BRANCH_PAGE_SIZE,
     };
@@ -363,10 +372,43 @@ export class ForgejoSource extends WatchSource {
     );
   }
 
+  // The timeline walk's once-per-watch word (the same precedent): the
+  // since-window outgrew the walk's safety cap, so a scheduled merge
+  // past the cap is late — the pass's floor commit sits at the rows the
+  // walk read, and the next pass resumes from there.
+  private readonly timelineCapSaid = new Set<string>();
+
+  private journalTimelineCapOf(watch: AdoptedWatch): void {
+    if (this.timelineCapSaid.has(watch.id)) return;
+    this.timelineCapSaid.add(watch.id);
+    console.error(
+      `[forgejo-watcher] watch ${watch.id} (repo ${watch.repo}) sits over the timeline walk's safety cap (${TIMELINE_PAGES} pages of ${TIMELINE_PER_READ}); a scheduled merge past the cap is late — the next pass resumes from the floor the pass committed, never past the rows the walk read`,
+    );
+  }
+
   // The verdict's detail reads, delegated to prepare.ts — nothing but
   // the mail follows the stamp write.
   async prepare(watch: AdoptedWatch, event: WatchEvent) {
     return prepareOf({ debug: this.debug, reads: this.reads }, watch, event);
+  }
+
+  // The run verdict's render: the jobs text and the log tail beside the
+  // run view, under the verdict mail's own names.
+  private verdictRender(
+    watch: AdoptedWatch,
+    event: WatchEvent,
+    detail: unknown,
+  ): string {
+    const jobs = (detail ?? null) as {
+      jobsText?: string | null;
+      tail?: { job: string; lines: string[] } | null;
+    } | null;
+    return verdictMail(
+      watch,
+      runViewOf(event),
+      jobs?.jobsText ?? null,
+      jobs?.tail ?? null,
+    );
   }
 
   // The verdicts, byte for byte the mail builders' mails: the event's
@@ -374,16 +416,7 @@ export class ForgejoSource extends WatchSource {
   // job states and the log tail) exactly as prepare read it.
   render(watch: AdoptedWatch, event: WatchEvent, detail: unknown): string {
     if (event.type === "run") {
-      const jobs = (detail ?? null) as {
-        jobsText?: string | null;
-        tail?: { job: string; lines: string[] } | null;
-      } | null;
-      return verdictMail(
-        watch,
-        runViewOf(event),
-        jobs?.jobsText ?? null,
-        jobs?.tail ?? null,
-      );
+      return this.verdictRender(watch, event, detail);
     }
     if (event.type === MERGEABLE_TYPE) {
       return mergeableRender(watch, event);
@@ -414,6 +447,13 @@ export class ForgejoSource extends WatchSource {
         url: eventValue(event, "pr-url"),
       });
     }
+    if (event.type === SCHEDULED_TYPE) {
+      return scheduledMail(
+        watch,
+        eventValue(event, "scheduler"),
+        eventValue(event, "scheduled-at"),
+      );
+    }
     return lifecycleMail(
       watch,
       eventValue(event, "how"),
@@ -423,32 +463,48 @@ export class ForgejoSource extends WatchSource {
 
   // The row hygiene inside the kernel's mark patch (and, since the
   // baseline spend calls the hook, inside the pending spend's patch):
-  // the mergeable leg's word (DV-812) and the repo watch's heads map
-  // (DV-796), written onto the row copy inside the same stamp patch as
-  // the marker — the shape commits only when the write commits, so a
-  // failed write leaves the row and the word exactly as they were. The
-  // memory side of the word moves in the committed hook, never here —
-  // a word that moved inside the patch would outrun the failed write
-  // and kill the next pass's retry. The heads map keeps its wake-only
-  // rule — a baseline event that reaches the hook (the pending spend's
-  // sightings) stays row-blind, exactly as before the hook served
-  // spends.
+  // the mergeable leg's word (DV-812), the scheduled-merge read's floor
+  // (DV-787), and the repo watch's heads map (DV-796), written onto the
+  // row copy inside the same stamp patch as the marker — the shape
+  // commits only when the write commits, so a failed write leaves the
+  // row and the word exactly as they were. The memory side of the word
+  // moves in the committed hook, never here — a word that moved inside
+  // the patch would outrun the failed write and kill the next pass's
+  // retry. The heads map keeps its wake-only rule — a baseline event
+  // that reaches the hook (the pending spend's sightings) stays
+  // row-blind, exactly as before the hook served spends; the mergeable
+  // word and the read's floor have their own branches and ride their
+  // baseline events (the pending spend's word, the read watermark's
+  // floor drop) ahead of that guard.
   annotate(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
     if (event.type === MERGEABLE_TYPE) {
       row.mergeableLast = eventValue(event, "mergeable") === "mergeable";
       return;
     }
+    if (event.type === SCHEDULED_TYPE) {
+      const at = eventValue(event, "scheduled-at");
+      if (typeof at !== "string" || !at) return;
+      const floor = scheduledFloorMarkerOf(at);
+      const delivered = row.delivered ?? {};
+      for (const key of Object.keys(delivered)) {
+        if (key.startsWith("scheduled-since-") && key !== floor) {
+          delete delivered[key];
+        }
+      }
+      delivered[floor] = true;
+      row.delivered = delivered;
+      return;
+    }
     if (event.baseline === true) return;
     const pr = Number(eventValue(event, "pr"));
     const sha = eventValue(event, "sha");
-    if (!Number.isInteger(pr) || pr <= 0 || typeof sha !== "string" || !sha) {
-      return;
+    if (Number.isInteger(pr) && pr > 0 && typeof sha === "string" && sha) {
+      watch.heads = { ...watch.heads, [String(pr)]: sha };
+      row.heads = {
+        ...(isRecord(row.heads) ? row.heads : {}),
+        [String(pr)]: sha,
+      };
     }
-    watch.heads = { ...watch.heads, [String(pr)]: sha };
-    row.heads = {
-      ...(isRecord(row.heads) ? row.heads : {}),
-      [String(pr)]: sha,
-    };
   }
 
   // The delivered event's committed state (DV-812): the word moves onto
@@ -512,25 +568,7 @@ export class ForgejoSource extends WatchSource {
     event: WatchEvent,
   ) {
     if (event.terminal) {
-      if (checkpoint === "unstamped") {
-        return {
-          op: "lifecycle.unstamped",
-          attrs: {
-            id: watch.id,
-            ...(event.silent === true ? { silent: true } : {}),
-          },
-        };
-      }
-      if (event.silent === true) {
-        return {
-          op: "lifecycle.silent",
-          attrs: { id: watch.id, how: eventValue(event, "how") },
-        };
-      }
-      return {
-        op: `lifecycle.${checkpoint}`,
-        attrs: { id: watch.id, how: eventValue(event, "how") },
-      };
+      return this.lifecycleOp(checkpoint, watch, event);
     }
     if (event.type === PR_OPEN_TYPE || event.type === PR_HEAD_TYPE) {
       const stem = event.type === PR_OPEN_TYPE ? "open" : "push";
@@ -544,13 +582,56 @@ export class ForgejoSource extends WatchSource {
         ? "verdict"
         : event.type === "base"
           ? "base"
-          : "review";
+          : event.type === SCHEDULED_TYPE
+            ? "scheduled"
+            : "review";
     const attrs =
       event.type === "run"
         ? { id: watch.id, run: event.id }
         : event.type === "base"
           ? { id: watch.id, base: eventValue(event, "base") }
-          : { id: watch.id, review: event.id };
+          : event.type === SCHEDULED_TYPE
+            ? { id: watch.id, scheduled: event.id }
+            : { id: watch.id, review: event.id };
     return { op: `${stem}.${checkpoint}`, attrs };
+  }
+
+  // The close's ops: the unstamped pass's own op, the silent dissolve's
+  // own op, and the stamped close's lifecycle op — the lifecycle word
+  // carries the checkpoint.
+  private lifecycleOp(
+    checkpoint: DeliverCheckpoint,
+    watch: AdoptedWatch,
+    event: WatchEvent,
+  ) {
+    if (checkpoint === "unstamped") {
+      return {
+        op: "lifecycle.unstamped",
+        attrs: {
+          id: watch.id,
+          ...(event.silent === true ? { silent: true } : {}),
+        },
+      };
+    }
+    if (event.silent === true) {
+      return {
+        op: "lifecycle.silent",
+        attrs: { id: watch.id, how: eventValue(event, "how") },
+      };
+    }
+    return {
+      op: `lifecycle.${checkpoint}`,
+      attrs: { id: watch.id, how: eventValue(event, "how") },
+    };
+  }
+
+  // The lane's scheduled-merge dedup rides the settled record too (DV-787): the
+  // scheduled merge is the event whose lane-mate may dissolve with its markers (the
+  // close dissolves both watches of the lane), so the delivery records
+  // the scheduled merge into the lane's settled map and a later lane-mate reads it
+  // silent — one scheduled-merge wake per session, the one-wake rule
+  // the close follows.
+  laneSettles(event: WatchEvent): boolean {
+    return event.type === SCHEDULED_TYPE;
   }
 }

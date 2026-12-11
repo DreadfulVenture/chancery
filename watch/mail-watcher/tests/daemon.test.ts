@@ -115,6 +115,15 @@ async function startForgejo() {
         answer(reviews);
         return;
       }
+      // The issue timeline's route (DV-787): the scheduled-merge read's surface; the
+      // scenarios here never schedule a merge, so it answers an empty page.
+      const timeline = route.match(
+        /^\/repos\/acme\/widgets\/issues\/(\d+)\/timeline$/,
+      );
+      if (request.method === "GET" && timeline) {
+        answer([]);
+        return;
+      }
       const statuses = route.match(
         /^\/repos\/acme\/widgets\/commits\/[^/]+\/statuses$/,
       );

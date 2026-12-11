@@ -156,6 +156,54 @@ export function mergeableMail(watch, url, mergeable) {
   return mailEnvelope(lines);
 }
 
+// The scheduled-merge wake (DV-787): the operator scheduled the pull request
+// to auto merge when checks succeed — one wake per timeline row the
+// watch has not spent, carrying the scheduler's login and the row's
+// timestamp when the surface named them. The marker keys are prefixed
+// (`scheduled-…`): a bare numeric timeline id could collide with a bare
+// numeric run id in the same delivered map and falsely mark a run
+// spent.
+export const SCHEDULED_TYPE = "scheduled";
+export const scheduledMarkerOf = (id: number) => `scheduled-${id}`;
+
+// The scheduled-merge read's floor marker (DV-787): the timeline pages ascending
+// from its oldest row, so the read bounds itself with `since` — the
+// floor is the newest row time the watch has bounded, written at the
+// register baseline, at the pending spend, and at each scheduled-merge delivery
+// (the source's annotate). One floor marker per watch: the write drops
+// the previous one.
+export const scheduledFloorMarkerOf = (at: string) => `scheduled-since-${at}`;
+
+export const scheduledEventOf = (scheduled) => ({
+  id: scheduledMarkerOf(scheduled.id),
+  type: SCHEDULED_TYPE,
+  fields: [
+    {
+      kind: "status",
+      name: "scheduled",
+      value: "auto merge when checks succeed",
+    },
+    ...(scheduled.scheduler
+      ? [{ kind: "ref", name: "scheduler", value: scheduled.scheduler }]
+      : []),
+    ...(scheduled.at
+      ? [{ kind: "measure", name: "scheduled-at", value: scheduled.at }]
+      : []),
+  ],
+});
+
+export function scheduledMail(watch, scheduler, at) {
+  const lines = [
+    "Forgejo mail — watch merge scheduled",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    `PR ${watch.repo}#${watch.ref} scheduled to auto merge when checks succeed${
+      scheduler ? ` by ${scheduler}` : ""
+    }${at ? ` at ${at}` : ""}`,
+  ];
+  return mailEnvelope(lines);
+}
+
 export function baseMail(watch, sha) {
   const lines = [
     "Forgejo mail — watch base move",

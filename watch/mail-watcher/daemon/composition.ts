@@ -191,6 +191,24 @@ const watcherOptionsOf = (ctx: unknown): Record<string, unknown> =>
       >)
     : {};
 
+// The issue timeline's read (DV-787): the scheduled-merge wake's
+// surface, paged ascending with an optional since floor.
+const timelineRead =
+  (forgejo: ReturnType<typeof forgejoClient>) =>
+  (
+    owner: string,
+    name: string,
+    index: number,
+    limit: number,
+    page: number,
+    since?: string,
+  ) =>
+    forgejo.get(`/repos/${owner}/${name}/issues/${index}/timeline`, {
+      limit,
+      page,
+      ...(since !== undefined ? { since } : {}),
+    });
+
 // The REST reads, one per Forgejo surface. Each answers through zod at
 // the boundary (parsePullList and the entities' schemas in the
 // projection's modules; parseRunRows here) and throws named on a
@@ -213,6 +231,7 @@ const forgejoReads = (forgejo: ReturnType<typeof forgejoClient>) => ({
     forgejo.get(`/repos/${owner}/${name}/commits/${sha}/statuses`, { limit }),
   branchesOf: (owner: string, name: string, page: number, limit: number) =>
     forgejo.get(`/repos/${owner}/${name}/branches`, { page, limit }),
+  timelineOf: timelineRead(forgejo),
   runsOfHead: (owner: string, name: string, headSha: string, limit: number) =>
     forgejo.get(`/repos/${owner}/${name}/actions/runs`, {
       head_sha: headSha,
@@ -291,6 +310,7 @@ const forgejoSourceFor = (
       jobLog: reads.jobLog,
       branchesOf: reads.branchesOf,
       settingsApi: reads.settingsApi,
+      timelineOf: reads.timelineOf,
     },
     debug,
     ingest as never,

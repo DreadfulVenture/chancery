@@ -125,6 +125,83 @@ export const parseReviews = (data) => {
   return reviews;
 };
 
+// The issue timeline's read budget (DV-787): one paged read family per
+// pr or pr-ci watch per pass, walked to an empty page — the forge
+// serves short pages as its ordinary shape, so a short page is never
+// an end.
+export const TIMELINE_PER_READ = 50;
+
+// The scheduled-merge row's type word, as the deployed forge answers it
+// (verified live 2026-12-09): the scheduled row the wake rides, and the
+// cancel row the scheduled-merge read skips — it wakes nobody, and
+// nothing spends it.
+export const SCHEDULED_MERGE = "pull_scheduled_merge";
+export const CANCELLED_MERGE = "pull_cancel_scheduled_merge";
+
+// The timeline row's parsed shape: the fields the scheduled-merge read uses — the
+// row's id and type, the scheduler's login (an identity pointer, when
+// the row carries one), and the row's timestamp.
+export type TimelineRow = {
+  id: number;
+  type: string;
+  scheduler?: string;
+  at?: string;
+};
+
+// The timeline rows' boundary parser: the rows of every event type
+// share the array, so a row that drifts here fails the whole read — the
+// pass retries, and a mid-window scheduled row is never silently
+// buried behind a floor that later advances past it (the wake is late,
+// never lost). The timestamp is the one degrading leaf: a created_at
+// that is not a date drops alone, its row carrying no split point and
+// no floor sight.
+const ZTimelineRow = z.looseObject({
+  id: z.number().int(),
+  type: z.string().min(1),
+  user: z
+    .looseObject({ login: z.string().min(1) })
+    .optional()
+    .catch(undefined),
+  created_at: z.string().min(1).optional().catch(undefined),
+});
+
+export const parseTimelineRows = (data): TimelineRow[] | null => {
+  // The deployed forge answers an empty page as 200 with the body null
+  // — the handler's nil slice marshals as null, never [] (verified live
+  // 2026-12-10 on past-end pages): zero rows, the walk's end. Every
+  // other non-array stays a failed read.
+  if (data === null) return [];
+  if (!Array.isArray(data)) return null;
+  const rows: TimelineRow[] = [];
+  for (const raw of data) {
+    const row = ZTimelineRow.safeParse(raw);
+    // A row the boundary cannot name fails the read family: no event,
+    // no marker, no floor sight — a silent per-row drop would bury a
+    // scheduled merge once the floor advanced past it, and hold the
+    // watermark behind it forever when it is the newest row. The
+    // shape-drift contract the run family holds: the pass retries.
+    if (!row.success) return null;
+    const parsed = row.data;
+    // The timestamp carries the pending split's boundary and the read's
+    // floor: a created_at that does not parse as a date drops alone (the
+    // drift contract above) — a garbage word would neither split the
+    // backlog honestly nor pin a floor, and a non-date floor commits a
+    // malformed `since` the read can never recover from.
+    const at =
+      parsed.created_at !== undefined &&
+      Number.isFinite(Date.parse(parsed.created_at))
+        ? parsed.created_at
+        : undefined;
+    rows.push({
+      id: parsed.id,
+      type: parsed.type,
+      ...(parsed.user ? { scheduler: parsed.user.login } : {}),
+      ...(at !== undefined ? { at } : {}),
+    });
+  }
+  return rows;
+};
+
 // The pull-request record's boundary shape: the pr watch's lifecycle
 // read and the sweep's direct word both read it, and a shape that drifts
 // parses to null — no watch is ended, no row written, by a state that

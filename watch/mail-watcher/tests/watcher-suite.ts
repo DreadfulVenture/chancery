@@ -67,6 +67,16 @@ type ReviewSpec = {
   submittedAt?: string;
 };
 
+// One issue-timeline fixture row (DV-787), in the fields the live route
+// carries: the row's type word, the acting user's login, and the row's
+// timestamp the scheduled-merge read's since filter compares.
+export type TimelineFixture = {
+  id: number;
+  type: string;
+  user?: string;
+  createdAt?: string;
+};
+
 // The pull request's own state fields a test wants the PR read to carry;
 // absent ones answer as an open, unmerged pull request.
 type PullState = {
@@ -211,6 +221,15 @@ type ForgejoState = {
   // route names 100.
   branchClamp?: number;
   reviews: Map<string, ReviewSpec[]>;
+  // The issue timeline's rows, per PR index (DV-787): the scheduled-merge
+  // read's fixture. Rows answer in the order listed (the live route
+  // pages ascending); `since` filters them by their created_at.
+  timeline: Map<string, TimelineFixture[]>;
+  // The timeline route's per-page clamp (DV-787): the live forge pages
+  // over a join-superset and drops rows past its cap, so a page yields
+  // fewer rows than the ask without being the end. Set per test to make
+  // short pages ordinary; unset serves the ask's exact window.
+  timelineClamp?: number;
   calls: Array<{ method: string; path: string; query: Record<string, string> }>;
   auth: string[];
   outage: boolean;
@@ -224,6 +243,10 @@ type ForgejoState = {
   // A route's answer waits on its gate (matched by a path fragment).
   gates: Map<string, Promise<void>>;
   held: string[];
+  // The timeline route's verbatim answer: set per test, the route
+  // answers it instead of the fixture rows — the unparsed branch's
+  // non-array shape.
+  timelineAnswer?: unknown;
   // The status text the failures carry — a body a redaction test fills.
   echo: string;
 };
@@ -239,6 +262,7 @@ export function forgejoState(): ForgejoState {
     prStates: new Map(),
     branches: [],
     reviews: new Map(),
+    timeline: new Map(),
     calls: [],
     auth: [],
     outage: false,
@@ -364,6 +388,45 @@ export async function startForgejo(state: ForgejoState) {
             : {}),
           html_url: `https://forge.example.invalid/${owner}/${name}/pulls/${index}`,
         });
+        return;
+      }
+      // The issue timeline's route (DV-787): the rows in fixture order
+      // (the live route pages ascending), the since filter comparing
+      // the rows' created_at, and the deployed forge's paging shape —
+      // pages run over a join-superset and drop rows past its cap, so
+      // the timelineClamp makes a page yield fewer rows than the ask
+      // without being the end, and a past-end page answers 200 with the
+      // body null (the nil slice marshals as null, never []; verified
+      // live 2026-12-10). The clamp is the fixture knob the tests set;
+      // unset, the route serves the ask's exact window.
+      const timeline = /^issues\/(\d+)\/timeline$/.exec(rest);
+      if (timeline) {
+        if (state.timelineAnswer !== undefined) {
+          answerJson(state.timelineAnswer);
+          return;
+        }
+        const since = route.searchParams.get("since");
+        const rows = (state.timeline.get(timeline[1]) ?? []).filter(
+          (row) =>
+            since === null ||
+            row.createdAt === undefined ||
+            Date.parse(row.createdAt) >= Date.parse(since),
+        );
+        const clamp = state.timelineClamp;
+        const served =
+          clamp !== undefined
+            ? rows.slice((page - 1) * clamp, page * clamp)
+            : window(rows);
+        answerJson(
+          served.length > 0
+            ? served.map((row) => ({
+                id: row.id,
+                type: row.type,
+                ...(row.user ? { user: { login: row.user } } : {}),
+                ...(row.createdAt ? { created_at: row.createdAt } : {}),
+              }))
+            : null,
+        );
         return;
       }
       if (rest === "branches") {

@@ -81,12 +81,24 @@ test("a pr-ci register spends the reviews the PR carries and the head's terminal
         assert.equal(reply.existing, false);
 
         // The backlog never wakes: the spent reviews and the terminal
-        // run sit in the delivered map.
+        // run sit in the delivered map, beside the leg's floor — the
+        // register stamps it whatever the timeline carried.
         await settle(60);
         assert.equal(fixture.mails.length, 0);
         const rows = stampedWatches(fixture, "ses-1");
         const row = rows.find((candidate) => candidate.kind === "pr-ci")!;
-        assert.deepEqual(Object.keys(row.delivered).sort(), ["163", "18197"]);
+        assert.deepEqual(
+          Object.keys(row.delivered)
+            .filter((key) => !key.startsWith("scheduled-since-"))
+            .sort(),
+          ["163", "18197"],
+        );
+        assert.ok(
+          Object.keys(row.delivered).some((key) =>
+            key.startsWith("scheduled-since-"),
+          ),
+          "the register stamped the leg's floor even on an empty timeline",
+        );
 
         // The in-flight run reaches its verdict: one wake.
         state.runs.set(
@@ -275,20 +287,21 @@ test("a session holding both a pr watch and a pr-ci watch on the same pull reque
         );
         await settle(80);
         assert.equal(fixture.mails.length, 1, "one wake per event");
+        // The pr watch's pending baseline spends the scheduled-merge read's floor
+        // marker too (DV-787) — the marker family the assertions skip.
         const rows = stampedWatches(fixture, "ses-1");
-        assert.deepEqual(
+        const deliveredKeys = (kind: string) =>
           Object.keys(
-            rows.find((candidate) => candidate.kind === "pr-ci")!.delivered,
-          ).sort(),
+            rows.find((candidate) => candidate.kind === kind)!.delivered,
+          )
+            .filter((key) => !key.startsWith("scheduled-since-"))
+            .sort();
+        assert.deepEqual(
+          deliveredKeys("pr-ci"),
           ["18197"],
           "the composite's marker rode silently beside the pr watch's mail",
         );
-        assert.deepEqual(
-          Object.keys(
-            rows.find((candidate) => candidate.kind === "pr")!.delivered,
-          ).sort(),
-          ["18197"],
-        );
+        assert.deepEqual(deliveredKeys("pr"), ["18197"]);
 
         // A review: the composite's leg alone wakes it (the pr watch
         // carries no review leg), still one wake.

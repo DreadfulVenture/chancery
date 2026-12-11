@@ -116,7 +116,12 @@ import { forgetOf, registerOf } from "./access.ts";
 import { waitReviewsOf } from "./wait.ts";
 // The lane dedup (DV-674, review 23627): the per-session event match
 // across the families' two id forms.
-import { ownedDelivered, twinDelivered } from "./lane.ts";
+import {
+  laneSettledEvent,
+  ownedDelivered,
+  recordLaneSettled,
+  twinDelivered,
+} from "./lane.ts";
 // The terminal path's machinery (the settle, the debug-op shim, the
 // mail leg) lives in terminal.ts beside this module's other arms.
 import { opsOf, sendVerdictMail, settleTerminal } from "./terminal.ts";
@@ -289,15 +294,17 @@ const refuseEvent = (
 // stop between prepare and the write: no stamp write starts, and the
 // caller says the unstamped op instead of the write's own outcomes.
 // The mark's answer: whether the event was already spent, the write's
-// own outcome, the prepared detail, and the row the patch shaped — the
-// committed state the delivery moves onto the watch after the write
-// commits.
+// own outcome, the prepared detail, the row the patch's annotate
+// shaped — the caller adopts it into the in-memory watch only after
+// the write commits — and the found row, the committed state the
+// delivery moves onto the watch after the write commits.
 type MarkAnswer = {
   spent: boolean;
   next: unknown;
   detail: unknown;
   stopped: boolean;
   row: StampRow | null;
+  shaped?: StampRow;
 };
 
 const markDelivered = async (
@@ -319,6 +326,7 @@ const markDelivered = async (
   const attempt = `${watch.id} ${event.id}`;
   let spent = false;
   let markRow: StampRow | null = null;
+  let shaped: StampRow | undefined;
   const next = await patchStamps(
     state.ctx,
     state.debug,
@@ -340,12 +348,14 @@ const markDelivered = async (
       // stays the kernel's, the source only shapes its row (the
       // PagerDuty source's marker ages and their window prune). The
       // shape commits only when the write commits — a failed write
-      // leaves the row exactly as it was.
+      // leaves the row exactly as it was — and the shaped row rides
+      // back out for the caller's post-write adoption.
       source.annotate?.(watch, event, row);
+      shaped = row;
       return rows;
     },
   );
-  return { spent, next, detail, stopped: false, row: markRow };
+  return { spent, next, detail, stopped: false, row: markRow, shaped };
 };
 
 // The stamp write's four answers, the delivery's shared front half:
@@ -386,14 +396,22 @@ const stampAnswerOf = (
 // Mark first, deliver second: a verdict is delivered once, ever — the
 // stamp write makes the event's verdict spent even if the mail leg then
 // fails, and that miss is said, not retried (the module's mail rule).
+// The answer: true when the delivery's stamp answer ended this watch's
+// tail — a failed write, a forgotten or inert row — so the caller stops
+// the burst. A later successful write in the same pass could otherwise
+// shape its row past an event this pass failed to mark, and a source
+// whose annotate moves a cursor (the scheduled-merge read's floor)
+// would commit that cursor past the undelivered row — the retry's
+// re-derivation gone, the wake buried. The unmarked tail re-reads and
+// re-derives next pass.
 const deliver = async (
   state: KernelState,
   source: WatchSource,
   watch: AdoptedWatch,
   event: WatchEvent,
-) => {
-  if (state.stopped) return;
-  const { spent, next, detail, stopped, row } = await markDelivered(
+): Promise<boolean> => {
+  if (state.stopped) return false;
+  const { spent, next, detail, stopped, row, shaped } = await markDelivered(
     state,
     source,
     watch,
@@ -401,7 +419,7 @@ const deliver = async (
   );
   if (stopped) {
     opsOf(state, source, watch, event, "unstamped");
-    return;
+    return false;
   }
   if (spent) {
     watch.delivered[event.id] = true;
@@ -413,22 +431,97 @@ const deliver = async (
     if (row) source.committed?.(watch, event, row);
     storePut(state, watch);
     opsOf(state, source, watch, event, "already");
-    return;
+    return false;
   }
-  if (stampAnswerOf(state, source, watch, event, next)) return;
+  if (stampAnswerOf(state, source, watch, event, next)) return true;
   state.failedWrites.delete(`${watch.id} ${event.id}`);
-  watch.delivered[event.id] = true;
-  if (row) source.committed?.(watch, event, row);
+  commitAfterWrite(state, source, watch, event, row, shaped);
   storePut(state, watch);
-  // One wake per event per session: a same-session watch that already
-  // carried this event's mail ends the delivery here, its own marker
-  // spent (the dedup's mark, never a second mail).
-  if (twinDelivered(state, watch, event)) {
+  // A baseline event's commit is the whole delivery: the marker write
+  // above is its mail — the read watermark's floor ride wakes nobody,
+  // records no lane word, and the twin's own floor marker is the
+  // twin's own state, never deduped away.
+  if (event.baseline === true) {
+    opsOf(state, source, watch, event, "delivered");
+    return false;
+  }
+  await deliverMail(state, source, watch, event, detail);
+  return false;
+};
+
+// The shaped row's adoption: the in-memory watch takes the durable
+// row's markers in place, so the poll's floor read and every
+// cursor's alias see exactly what the write committed. A row whose
+// delivered map is not a record adopts nothing — the same guard the
+// file's other stamp reads hold.
+const adoptShaped = (watch: AdoptedWatch, shaped: StampRow): void => {
+  if (!isRecord(shaped.delivered)) return;
+  const durable = shaped.delivered;
+  for (const key of Object.keys(watch.delivered)) {
+    if (!Object.prototype.hasOwnProperty.call(durable, key)) {
+      delete watch.delivered[key];
+    }
+  }
+  for (const key of Object.keys(durable)) watch.delivered[key] = true;
+};
+
+// The post-write commit: the in-memory side moves only after the write
+// commits, never before — the shaped row's markers adopt (the floor's
+// drops included), and the found row's committed state moves onto the
+// watch (the mergeable leg's last seen value). A failed write reaches
+// neither: the caller returns at the stamp answer.
+const commitAfterWrite = (
+  state: KernelState,
+  source: WatchSource,
+  watch: AdoptedWatch,
+  event: WatchEvent,
+  row: StampRow | null,
+  shaped?: StampRow,
+): void => {
+  if (shaped) {
+    // The in-memory commit rides the write's success: the row the
+    // patch shaped is what the write persisted, and the in-memory
+    // watch adopts it — additions and the annotate's drops alike.
+    // State advances after the write commits, never before: an
+    // advance made inside the patch would survive a failed write,
+    // and a floor marker is a read bound — the retry's re-attempt
+    // re-derives its event from the read, which the advanced floor
+    // would exclude, and the next successful stamp bakes the advance
+    // in by reference.
+    adoptShaped(watch, shaped);
+  } else {
+    watch.delivered[event.id] = true;
+  }
+  if (row) source.committed?.(watch, event, row);
+};
+
+// The mail leg, after the marker write commits. One wake per event per
+// session: a same-session watch that already carried this event's mail
+// ends the delivery here, its own marker spent (the dedup's mark, never
+// a second mail). The lane's settled record answers for the events
+// whose lane-mate may dissolve with its markers before this watch
+// polls — the close's own rule, and the scheduled merge rides it
+// (DV-787): the close ends both watches of the lane, and whichever took
+// the scheduled merge's mail first leaves the record the other reads
+// silent.
+const deliverMail = async (
+  state: KernelState,
+  source: WatchSource,
+  watch: AdoptedWatch,
+  event: WatchEvent,
+  detail: unknown,
+) => {
+  const laneSettles = source.laneSettles?.(event) === true;
+  if (
+    twinDelivered(state, watch, event) ||
+    (laneSettles && laneSettledEvent(state, watch, event))
+  ) {
     opsOf(state, source, watch, event, "deduped");
     return;
   }
   const mail = source.render(watch, event, detail);
   await sendVerdictMail(state, watch, mail);
+  if (laneSettles) recordLaneSettled(state, watch, event);
   opsOf(state, source, watch, event, "delivered");
 };
 
@@ -515,9 +608,10 @@ const spendBaseline = async (
     for (const event of spendable) source.committed?.(watch, event, spendRow);
   }
   storePut(state, watch);
-  // The family's historical op name for the spend — the Forgejo source's
-  // pr-reviews is the spender this slice — kept so the MEMORY_SPAN_LOG
-  // debug surface reads exactly as before.
+  // The family's historical op name for this spend — the Forgejo
+  // source's pr-reviews is the spender, and the pending pass's baseline
+  // spend is this function's one route. A settled pass's baseline
+  // events ride deliver instead and carry their own op names.
   state.debug("review.baseline.spent", { id: watch.id, count: ids.length });
   return true;
 };
@@ -551,17 +645,13 @@ const deliverEvents = async (
       continue;
     }
     if (ownedDelivered(watch.delivered, event.id)) continue;
-    // A baseline event on a row the pending pass did not spend: the same
-    // backlog discipline — spent, waking nobody. The mergeable leg's
-    // first trusted word on a row with no recorded value rides it
-    // (DV-812): a register that answered null and a row stamped before
-    // the leg shipped both baseline silently, and the first mail only
-    // ever fires on a real flip.
-    if (event.baseline === true) {
-      await spendBaseline(state, source, watch, [event]);
-      continue;
-    }
-    await deliver(state, source, watch, event);
+    // A stamp answer that stops the delivery ends the burst here: the
+    // unmarked tail stays unspent for the next pass's re-read, never
+    // delivered behind a write the pass failed (a later write's
+    // annotate could plant a cursor past the failed row — the
+    // scheduled-merge read's floor — and bury the wake).
+    const halted = await deliver(state, source, watch, event);
+    if (halted) break;
   }
 };
 

@@ -403,6 +403,16 @@ export interface WatchSource {
     delivered: Record<string, boolean>,
   ): boolean;
   /**
+   * Whether the event's lane dedup consults and writes the lane's
+   * settled record (DV-787): an event whose lane-mate may dissolve with
+   * its delivered markers — the close settles the record today; the
+   * scheduled merge joins it, since the same close can end the lane-mate that
+   * carried the scheduled merge's marker before the other watch of the lane polls.
+   * Absent for events whose lane dedup needs only the lane-mate's own
+   * row (the run and review families).
+   */
+  laneSettles?(event: WatchEvent): boolean;
+  /**
    * The source's row hygiene, run inside the mark's stamp patch, after
    * the event's delivered marker is set and before the write commits.
    * The kernel owns every stamp write; the hook shapes the source's own

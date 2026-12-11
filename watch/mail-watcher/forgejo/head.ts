@@ -30,6 +30,12 @@ import {
   mergeableEventOf,
 } from "./mail.ts";
 import {
+  scheduledMergeEventsOf,
+  scheduledFloorOf,
+  timelineRowsOf,
+  type TimelineRead,
+} from "./scheduled-merge.ts";
+import {
   webhookPrMarkerKey,
   webhookRunSpent,
   type IngestEntry,
@@ -56,6 +62,9 @@ export type HeadPollHost = {
   ingest: ForgejoIngest | null;
   branchAbsences?: Map<string, number>;
   branchPageSize?: number;
+  // The timeline walk's cap journal: once per watch, the repo walk's
+  // cap-refusal precedent.
+  journalTimelineCap: () => void;
 };
 
 // The runs listing's page: the composite's baseline spends the same
@@ -364,6 +373,125 @@ const mergeableEventsOf = (
   return [event];
 };
 
+// The read's bound: the pending pass reads the window from the register
+// time; a settled pass reads from the watch's floor — undefined when
+// the watch carries none, the upgrade's first read, the whole timeline.
+const scheduledSinceOf = (cursor: WatchCursor): string | undefined =>
+  cursor.baselinePending && cursor.baselineAt !== null
+    ? new Date(cursor.baselineAt).toISOString()
+    : (scheduledFloorOf(cursor.delivered) ?? undefined);
+
+// The scheduled-merge read's failure answer, said here: a read that
+// cannot run or does not parse. A pending pass throws — the row holds
+// baseline-pending, the reviews family's own shape: the pass never
+// spends a baseline it did not read beside. A settled pass answers
+// null — said, and the other legs carry on (the reviews leg's
+// isolation, this leg's own).
+const timelineReadOf = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  owner: string,
+  repo: string,
+): Promise<TimelineRead | null> => {
+  let read;
+  try {
+    read = await timelineRowsOf(
+      host.reads,
+      owner,
+      repo,
+      Number(watch.ref),
+      scheduledSinceOf(cursor),
+    );
+  } catch (error) {
+    host.debug("pr.timeline.unread", {
+      id: watch.id,
+      pr: watch.ref,
+      error: String(error),
+    });
+    if (cursor.baselinePending) throw error;
+    return null;
+  }
+  if (!read) {
+    host.debug("pr.timeline.unparsed", { id: watch.id, pr: watch.ref });
+    if (cursor.baselinePending) {
+      throw new Error("the timeline read did not parse");
+    }
+  }
+  return read;
+};
+
+// The scheduled-merge read (DV-787): the timeline read behind the
+// watch's own floor, the fresh scheduled rows as events. The walk's
+// cap journals once per watch, and the floor's presence picks the
+// settled read's shape — a watch carrying no floor at all is the
+// upgrade's first pass (adopted before this leg shipped: neither floor
+// nor scheduled markers), and its read spends the backlog silently the
+// register's own way.
+const readScheduledMerges = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  owner: string,
+  repo: string,
+): Promise<WatchEvent[]> => {
+  const read = await timelineReadOf(host, watch, cursor, owner, repo);
+  if (read === null) return [];
+  if (read.capped) {
+    // The window outgrew the walk's safety cap: said once per watch,
+    // and the pass's floor commit (the watermark, or a delivery's own
+    // annotate) never sits past the rows this walk read — the next
+    // pass resumes from there.
+    host.journalTimelineCap();
+  }
+  return scheduledMergeEventsOf(
+    read.rows,
+    cursor,
+    scheduledFloorOf(cursor.delivered) !== null,
+  );
+};
+
+// The open pull request's half: the lifecycle (a closed pull request
+// ends it, before any run is read), the base move (a wake that ends the
+// pass — the runs' reads answer on the next one, the head sha
+// unchanged), the scheduled-merge read, the mergeable leg, and the head
+// sha the run reads follow.
+const openPullHead = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  drainedCloses: WatchEvent[],
+  owner: string,
+  repo: string,
+  pull: NonNullable<ReturnType<typeof parsePullRecord>>,
+  baseMoves: boolean,
+  mergeableMoves: boolean,
+): Promise<PrHeadAnswer> => {
+  const life = prLifecycle(pull, host.debug);
+  if (life) return { events: closeEvents(watch, cursor, drainedCloses, life) };
+  const wake = baseMoves ? baseEventsOf(cursor, pull) : [];
+  if (wake.length > 0 && wake[0].baseline !== true) return { events: wake };
+  const baseline = wake.filter((event) => event.baseline === true);
+  const scheduled = await readScheduledMerges(host, watch, cursor, owner, repo);
+  const mergeable = mergeableMoves
+    ? mergeableEventsOf(watch, cursor, pull)
+    : [];
+  const sha = pull.head?.sha;
+  if (typeof sha !== "string" || !sha) {
+    host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+    if (drainedCloses.length > 0) return { events: drainedCloses };
+    const tail = [...baseline, ...scheduled];
+    if (tail.length > 0) return { events: tail };
+    return { events: null };
+  }
+  return {
+    sha,
+    baseline: baseline.length > 0 ? baseline : undefined,
+    scheduled: scheduled.length > 0 ? scheduled : undefined,
+    mergeable: mergeable.length > 0 ? mergeable : undefined,
+  };
+};
+
 // The pr watch's head read: the pull-request read decides three things
 // every pass — the watch's lifecycle (a closed pull request ends it,
 // before any run is read), the base move (a wake that ends the pass —
@@ -374,42 +502,30 @@ const mergeableEventsOf = (
 // unresolved head.
 // The pr watch's head read's answer: the pass's events (the close's,
 // the base move's wake, a failure's queue-only answer, or null for an
-// unresolved head), or the resolved sha with the baseline and
-// mergeable legs' events riding beside it (the extras the poll
-// returns with the runs read). The mergeable leg rides the resolved
-// path only: a failed runs read drops the events the pass computed,
-// and the leg re-emits on the next pass with a fresh id — the word
-// moves only when a delivery commits, so the deferral is one pass of
-// latency, never a loss.
+// unresolved head), or the resolved sha with the baseline, mergeable,
+// and scheduled-merge legs' events riding beside it (the extras the
+// poll returns with the runs read). The mergeable leg rides the
+// resolved path only: a failed runs read drops the events the pass
+// computed, and the leg re-emits on the next pass with a fresh id —
+// the word moves only when a delivery commits, so the deferral is one
+// pass of latency, never a loss.
 type PrHeadAnswer =
   | {
       events: WatchEvent[] | null;
       sha?: undefined;
       baseline?: undefined;
       mergeable?: undefined;
+      scheduled?: undefined;
     }
   | {
       events?: undefined;
       sha: string;
       baseline?: WatchEvent[];
       mergeable?: WatchEvent[];
+      scheduled?: WatchEvent[];
     };
 
 type PrHeadOptions = { baseMoves?: boolean; mergeableMoves?: boolean };
-
-// The unresolved head's answer: the drained closes, the baseline legs'
-// events, or null — said, and the pass skips.
-const unresolvedHeadAnswer = (
-  host: HeadPollHost,
-  watch: AdoptedWatch,
-  drainedCloses: WatchEvent[],
-  baseline: WatchEvent[],
-): WatchEvent[] | null => {
-  host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
-  if (drainedCloses.length > 0) return drainedCloses;
-  if (baseline.length > 0) return baseline;
-  return null;
-};
 
 const prHead = async (
   host: HeadPollHost,
@@ -441,25 +557,17 @@ const prHead = async (
     host.debug("pr.record.unparsed", { id: watch.id, pr: watch.ref });
     return { events: drainedCloses };
   }
-  const life = prLifecycle(pull, host.debug);
-  if (life) return { events: closeEvents(watch, cursor, drainedCloses, life) };
-  const wake = baseMoves ? baseEventsOf(cursor, pull) : [];
-  if (wake.length > 0 && wake[0].baseline !== true) return { events: wake };
-  const baseline = wake.filter((event) => event.baseline === true);
-  const mergeable = mergeableMoves
-    ? mergeableEventsOf(watch, cursor, pull)
-    : [];
-  const sha = pull?.head?.sha;
-  if (typeof sha !== "string" || !sha) {
-    return {
-      events: unresolvedHeadAnswer(host, watch, drainedCloses, baseline),
-    };
-  }
-  return {
-    sha,
-    baseline: baseline.length > 0 ? baseline : undefined,
-    mergeable: mergeable.length > 0 ? mergeable : undefined,
-  };
+  return openPullHead(
+    host,
+    watch,
+    cursor,
+    drainedCloses,
+    owner,
+    repo,
+    pull,
+    baseMoves,
+    mergeableMoves,
+  );
 };
 
 // The close, twice named (the queue's delivery and the read's word):
@@ -656,7 +764,11 @@ export const pollHead = async (
     });
     if (head.events !== undefined) return head.events;
     sha = head.sha;
-    extra = [...(head.baseline ?? []), ...(head.mergeable ?? [])];
+    extra = [
+      ...(head.baseline ?? []),
+      ...(head.mergeable ?? []),
+      ...(head.scheduled ?? []),
+    ];
   } else {
     const branch = await pollBranchHead(host, watch, owner, repo);
     if (branch.events !== undefined) return branch.events;
@@ -665,10 +777,25 @@ export const pollHead = async (
   if (typeof sha !== "string" || !sha) {
     return extra.length > 0 ? extra : null;
   }
-  // The head's run deliveries: taken inside headRunEvents, after the
-  // sha resolved here — the payload's head sha is the match — and
-  // before the runs read, so the queue's entries answer first and the
-  // REST page absorbs what they spent (the prefix read, own keys only).
+  return headRunAnswerOf(host, watch, cursor, owner, repo, sha, extra);
+};
+
+// The head's run deliveries: taken inside headRunEvents, after the
+// caller resolved the sha — the payload's head sha is the match — and
+// before the runs read, so the queue's entries answer first and the
+// REST page absorbs what they spent (the prefix read, own keys only).
+// A queue-only answer (the listing unparsed, the drain empty) carries
+// no events: the extras ride alone rather than spreading null — the
+// base markers the pass owes are delivered, not thrown away.
+const headRunAnswerOf = async (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  owner: string,
+  repo: string,
+  sha: string,
+  extra: WatchEvent[],
+): Promise<WatchEvent[] | null> => {
   const wantHeadRun = (entry: IngestEntry) =>
     entry.family === "run" && entry.headSha === sha;
   const read = await headRunEvents(
@@ -681,9 +808,6 @@ export const pollHead = async (
     sha,
   );
   if (read.kind === "failed") throw read.error;
-  // A queue-only answer (the listing unparsed, the drain empty) carries
-  // no events: the extras ride alone rather than spreading null — the
-  // base markers the pass owes are delivered, not thrown away.
   return read.events === null
     ? extra.length > 0
       ? extra
@@ -748,6 +872,6 @@ export const pollComposite = async (
       error: String(error),
     });
   }
-  const events = [...ci, ...(reviews ?? [])];
+  const events = [...(head.scheduled ?? []), ...ci, ...(reviews ?? [])];
   return events.length > 0 ? events : null;
 };

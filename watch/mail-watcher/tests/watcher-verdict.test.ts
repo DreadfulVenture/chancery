@@ -296,7 +296,14 @@ test("a pr watch follows its head across pushes; every run of the head delivers 
         );
         await waitFor(() => fixture.mails.length === 3);
         const row = stampedWatches(fixture, "ses-1").at(0)!;
-        assert.deepEqual(row.delivered, {
+        // The pending baseline's timeline read carries a floor marker too
+        // (DV-787); the assertions read the run markers' own shape.
+        const runMarkers = Object.fromEntries(
+          Object.entries(row.delivered).filter(
+            ([key]) => !key.startsWith("scheduled-since-"),
+          ),
+        );
+        assert.deepEqual(runMarkers, {
           18197: true,
           18198: true,
           18199: true,

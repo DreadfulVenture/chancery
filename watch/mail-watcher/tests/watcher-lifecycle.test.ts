@@ -200,7 +200,14 @@ test("a pull request that never closes keeps the CI deliveries flowing with no l
           "no lifecycle event",
         );
         const row = stampedWatches(fixture, "ses-1").at(0)!;
-        assert.deepEqual(row.delivered, { 18197: true, 18199: true });
+        // The pending baseline's timeline read carries a floor marker too
+        // (DV-787); the assertions read the run markers' own shape.
+        const runMarkers = Object.fromEntries(
+          Object.entries(row.delivered).filter(
+            ([key]) => !key.startsWith("scheduled-since-"),
+          ),
+        );
+        assert.deepEqual(runMarkers, { 18197: true, 18199: true });
         assert.equal(stampedWatches(fixture, "ses-1").length, 1);
         await settle(60);
         assert.equal(fixture.mails.length, 2);

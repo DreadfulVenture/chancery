@@ -23,6 +23,7 @@ import {
 import { COMPOSITE_KIND, RUNS_PER_HEAD } from "./head.ts";
 import { reviewDedupeId, type IngestEntry } from "./webhook.ts";
 import { reviewEventOf, baseMarkerOf } from "./mail.ts";
+import { scheduledMergeBaselineOf } from "./scheduled-merge.ts";
 import {
   takeIngest,
   takeAfterRead,
@@ -122,6 +123,14 @@ const compositeBaselineOf = async (
   if (reviews) {
     for (const review of reviews) spent[String(review.id)] = true;
   }
+  // The scheduled merges the timeline already carries and the scheduled-merge read's
+  // floor (DV-787): the same throw-through — a read that cannot run
+  // stamps the row baseline-pending, the first pass spends the backlog
+  // instead.
+  Object.assign(
+    spent,
+    await scheduledMergeBaselineOf(reads, owner, repo, Number(seed.ref)),
+  );
   return spent;
 };
 
@@ -134,11 +143,19 @@ const backlogOf = async (
   // later sha with no marker is the base move. The mergeable word's
   // state the register read answered rides beside it as the row's last
   // seen value (DV-812): a PR registered already conflicted never wakes
-  // on that state. A null field is no state at all — nothing recorded,
-  // never a value, never a wake; the first trusted word the poll reads
-  // wakes with the neutral copy.
+  // on that state, and a null field is no state at all — the first
+  // trusted word the poll reads wakes with the neutral copy. The
+  // scheduled merges the timeline already carries and the read's floor
+  // (DV-787) ride beside them: the timeline read's failure throws — the
+  // row stamps baseline-pending, the first pass spends the backlog.
   if (seed.kind === "pr") {
     const [owner, repo] = seed.repo.split("/");
+    const scheduled = await scheduledMergeBaselineOf(
+      reads,
+      owner,
+      repo,
+      Number(seed.ref),
+    );
     const pull = parsePullRecord(
       await reads.prRecord(owner, repo, Number(seed.ref)),
     );
@@ -146,7 +163,7 @@ const backlogOf = async (
     const sha = pull.base?.sha;
     if (typeof sha !== "string" || !sha) return null;
     const answer: BaselineAnswer = {
-      spent: { [baseMarkerOf(sha)]: true },
+      spent: { [baseMarkerOf(sha)]: true, ...scheduled },
     };
     if (typeof pull.mergeable === "boolean") {
       answer.mergeableLast = pull.mergeable;

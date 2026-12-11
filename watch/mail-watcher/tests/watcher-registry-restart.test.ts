@@ -103,6 +103,15 @@ async function startForgejo() {
         answer(reviews);
         return;
       }
+      // The issue timeline's route (DV-787): the scheduled-merge read's surface; the
+      // scenarios here never schedule a merge, so it answers an empty page.
+      const timeline = route.match(
+        new RegExp(`^/repos/${REPO}/issues/(\\d+)/timeline$`),
+      );
+      if (request.method === "GET" && timeline) {
+        answer([]);
+        return;
+      }
       const runsList = route.match(new RegExp(`^/repos/${REPO}/actions/runs$`));
       if (request.method === "GET" && runsList) {
         const sha = url.searchParams.get("head_sha") ?? "";
