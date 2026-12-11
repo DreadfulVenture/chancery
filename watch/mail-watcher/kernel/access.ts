@@ -53,14 +53,24 @@ const claimedOutcome = (
 const baselineOf = async (
   source: WatchSource,
   seed: WatchRowSeed,
-): Promise<{ spentMap: Record<string, boolean>; pending: boolean }> => {
+): Promise<{
+  spentMap: Record<string, boolean>;
+  pending: boolean;
+  mergeableLast?: boolean;
+}> => {
   let spentMap: Record<string, boolean> = {};
   let pending = false;
+  let mergeableLast: boolean | undefined;
   if (source.baseline) {
     try {
       const spent = await source.baseline(seed);
       if (spent === null) pending = true;
-      else spentMap = spent;
+      else if ("spent" in spent && typeof spent.spent === "object") {
+        spentMap = spent.spent;
+        if (typeof spent.mergeableLast === "boolean") {
+          mergeableLast = spent.mergeableLast;
+        }
+      } else spentMap = spent as Record<string, boolean>;
     } catch (error) {
       // A terminal answer at register — the watched thing is absent for
       // this credential — refuses the register named; only a read that
@@ -69,7 +79,11 @@ const baselineOf = async (
       pending = true;
     }
   }
-  return { spentMap, pending };
+  return {
+    spentMap,
+    pending,
+    ...(mergeableLast !== undefined ? { mergeableLast } : {}),
+  };
 };
 
 // The register's stamp write: the new watch rides its session's stamp,
@@ -82,6 +96,7 @@ const stampRegister = async (
   spentMap: Record<string, boolean>,
   pending: boolean,
   caller: string,
+  mergeableLast?: boolean,
 ): Promise<RegisterOutcome> => {
   const watch: AdoptedWatch = {
     source: source.id,
@@ -97,6 +112,7 @@ const stampRegister = async (
     ...(seed.note ? { note: seed.note } : {}),
     ...(seed.login ? { login: seed.login } : {}),
     ...(seed.teams ? { teams: seed.teams } : {}),
+    ...(mergeableLast !== undefined ? { mergeableLast } : {}),
     delivered: spentMap,
   };
   const stamped = await patchStamps(state.ctx, state.debug, caller, (rows) => [
@@ -178,7 +194,7 @@ export const registerOf = (state: KernelState) => {
     if (claimed) return claimed;
     const own = ownWatchOf(state, seed, caller);
     if (own) return { outcome: "existing", id: own.id };
-    const { spentMap, pending } = await baselineOf(source, seed);
+    const { spentMap, pending, mergeableLast } = await baselineOf(source, seed);
     const claimGroup = source.claimGroupOf(seed.kind);
     const outcome = await stampRegister(
       state,
@@ -188,6 +204,7 @@ export const registerOf = (state: KernelState) => {
       spentMap,
       pending,
       caller,
+      mergeableLast,
     );
     return outcome;
   };

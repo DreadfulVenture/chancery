@@ -128,5 +128,8 @@ export const stampRowOf = (watch: AdoptedWatch): StampRow => ({
   ...(watch.login ? { login: watch.login } : {}),
   ...(watch.teams ? { teams: watch.teams } : {}),
   ...(watch.heads ? { heads: watch.heads } : {}),
+  ...(typeof watch.mergeableLast === "boolean"
+    ? { mergeableLast: watch.mergeableLast }
+    : {}),
   delivered: watch.delivered,
 });

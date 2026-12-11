@@ -462,6 +462,10 @@ export class PagerDutySource extends WatchSource {
   // mutations are the source's own row only; the stamp write is the
   // kernel's, as the contract holds.
   annotate(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
+    // A baseline event's spend stays row-blind here: the hook served
+    // only the mark patch before the spend called it, and a pending
+    // spend's age write would change the prune's boundary.
+    if (event.baseline === true) return;
     const markedAt: Record<string, string> = isRecord(row.markedAt)
       ? ({ ...row.markedAt } as Record<string, string>)
       : {};

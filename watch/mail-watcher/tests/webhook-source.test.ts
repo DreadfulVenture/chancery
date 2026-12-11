@@ -513,3 +513,97 @@ test("a pr watch's head deliveries match the resolved sha, and prepare reads the
   const detail = await source.prepare(watch("pr", "7"), events![0]);
   assert.deepEqual(detail, { jobsText: null, tail: null });
 });
+
+test("the mergeable leg: a pending row spends the first trusted word, and the row's last seen value carries the dedupe", async () => {
+  const record = (mergeable: boolean | null) => ({
+    state: "open",
+    head: { sha: "sha-7" },
+    base: { sha: "base-1" },
+    mergeable,
+    html_url: "https://forge.example.invalid/acme/widgets/pulls/43",
+  });
+  const pendingReads = reads({
+    prRecord: async () => record(false),
+    runsOfHead: async () => [],
+  });
+  const source = new ForgejoSource(pendingReads, debug);
+  const watchOf = (mergeableLast?: boolean) => ({
+    ...watch("pr", "43"),
+    ...(mergeableLast !== undefined ? { mergeableLast } : {}),
+  });
+
+  // The register read could not run: the row is baseline-pending, and
+  // the first pass's word is the backlog — one baseline event, spent
+  // silently by the kernel (the spend's patch shapes the row word and
+  // the committed hook moves the memory side), never a direction the
+  // watch never saw.
+  const pending: WatchCursor = {
+    delivered: {},
+    baselinePending: true,
+    baselineAt: 1,
+  };
+  const first = await source.poll(watchOf(), pending, { memo: new Map() });
+  const mergeableBaseline = (first ?? []).find((event) =>
+    event.id.startsWith("mergeable-"),
+  );
+  assert.ok(mergeableBaseline, "the first trusted word rides the baseline");
+  assert.equal(mergeableBaseline.baseline, true);
+  assert.deepEqual(
+    mergeableBaseline.fields.find((field) => field.name === "mergeable"),
+    { kind: "status", name: "mergeable", value: "conflicts" },
+  );
+  assert.deepEqual(
+    mergeableBaseline.fields.find((field) => field.name === "pr-url"),
+    {
+      kind: "url",
+      name: "pr-url",
+      value: "https://forge.example.invalid/acme/widgets/pulls/43",
+    },
+  );
+
+  // The word recorded on the row (what the spend's committed write does),
+  // the same state wakes nothing. The base marker is spent — the
+  // register's own baseline carried it — so the base leg stays silent
+  // and the pass reaches the mergeable leg.
+  const spent = cursor({ "base-base-1": true });
+  const settled = await source.poll(watchOf(false), spent, {
+    memo: new Map(),
+  });
+  assert.deepEqual(
+    (settled ?? []).filter((event) => event.id.startsWith("mergeable-")),
+    [],
+    "the recorded word never wakes twice",
+  );
+
+  // No recorded value (a null register read, a row stamped before the
+  // leg shipped), the row not pending: the first trusted word is the
+  // silent baseline — an event the kernel spends without a mail.
+  const firstWord = await source.poll(watchOf(), spent, { memo: new Map() });
+  const word = (firstWord ?? []).filter((event) =>
+    event.id.startsWith("mergeable-"),
+  );
+  assert.equal(word.length, 1, "the first trusted word is the baseline");
+  assert.equal(word[0]?.baseline, true);
+
+  // The flip to mergeable wakes with the transition copy, no baseline
+  // flag, and an id that names the observation's time — never the
+  // value — so no delivered marker can absorb it.
+  const flippedReads = reads({
+    prRecord: async () => record(true),
+    runsOfHead: async () => [],
+  });
+  const awake = await new ForgejoSource(flippedReads, debug).poll(
+    watchOf(false),
+    spent,
+    { memo: new Map() },
+  );
+  const wake = (awake ?? []).filter((event) =>
+    event.id.startsWith("mergeable-"),
+  );
+  assert.equal(wake.length, 1, "the flip to mergeable wakes again");
+  assert.notEqual(wake[0]?.baseline, true);
+  assert.deepEqual(
+    wake[0]?.fields.find((field) => field.name === "mergeable"),
+    { kind: "status", name: "mergeable", value: "mergeable" },
+  );
+});

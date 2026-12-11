@@ -195,6 +195,10 @@ type ForgejoState = {
   // The PR record's base sha, served when named: the base-move wake's
   // lever (the test moves it to wake the pr watch).
   prBases: Map<string, string>;
+  // The PR record's mergeable word, served when named: the mergeable
+  // wake's lever (DV-812). Null is the forge's not-yet-computed word;
+  // absent from the map is the field's absence.
+  prMergeable: Map<string, boolean | null>;
   // When set, the runs listing answers this raw value instead of the
   // fixture rows — an answer the parser must refuse.
   runsAnswer?: unknown;
@@ -231,6 +235,7 @@ export function forgejoState(): ForgejoState {
     logs: new Map(),
     prHeads: new Map(),
     prBases: new Map(),
+    prMergeable: new Map(),
     prStates: new Map(),
     branches: [],
     reviews: new Map(),
@@ -305,7 +310,7 @@ export async function startForgejo(state: ForgejoState) {
         reject(404, "no such route");
         return;
       }
-      const [, , , rest] = repoMatch;
+      const [, owner, name, rest] = repoMatch;
       if (rest === "pulls") {
         // The projection's list route: deliberately absent in this
         // file's fake — the watches alone are exercised here.
@@ -352,6 +357,12 @@ export async function startForgejo(state: ForgejoState) {
                 },
               }
             : {}),
+          // The mergeable word the test set, and the record's own url:
+          // the wake's mail reads both (DV-812).
+          ...(state.prMergeable.has(index)
+            ? { mergeable: state.prMergeable.get(index) }
+            : {}),
+          html_url: `https://forge.example.invalid/${owner}/${name}/pulls/${index}`,
         });
         return;
       }

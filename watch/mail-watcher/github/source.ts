@@ -743,6 +743,11 @@ export class GitHubSource extends WatchSource {
   // stamps; this hook is the one source-to-stamp channel). A row that
   // carries its own frozen set is left exactly as registered.
   annotate(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
+    // A baseline event's spend stays row-blind here: the hook served
+    // only the mark patch before the spend called it, and a pending
+    // spend's lazy-identity heal would freeze a cache the register
+    // never answered.
+    if (event.baseline === true) return;
     if (watch.kind !== GH_KIND_REVIEWER) return;
     if (!watch.login && this.identity.login) {
       row.login = this.identity.login;

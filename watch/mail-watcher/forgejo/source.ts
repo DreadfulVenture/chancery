@@ -38,6 +38,7 @@ import {
   type WatchCursor,
   type WatchEvent,
   type WatchRowSeed,
+  type BaselineAnswer,
 } from "../kernel/kernel.ts";
 import { isRecord } from "../kernel/contract.ts";
 import { WatchSource } from "../kernel/source.ts";
@@ -59,6 +60,8 @@ import {
   verdictMail,
   lifecycleMail,
   baseMail,
+  MERGEABLE_TYPE,
+  mergeableMail,
   LIFECYCLE,
 } from "./mail.ts";
 import {
@@ -79,6 +82,15 @@ import { repoPollOf, repoBaselineOf } from "./repo.ts";
 import { PR_LIST_PAGES, PRS_PER_READ } from "./projection/sync.ts";
 import { prepareOf } from "./prepare.ts";
 import type { ForgejoIngest, ForgejoReads } from "./reads.ts";
+
+// The mergeable wake's render: the event's flip word and url laid back
+// out under the mail builder's own names (DV-812).
+const mergeableRender = (watch: AdoptedWatch, event: WatchEvent): string =>
+  mergeableMail(
+    watch,
+    eventValue(event, "pr-url"),
+    eventValue(event, "mergeable") === "mergeable",
+  );
 
 const WATCH_KINDS = new Set([
   "run",
@@ -251,7 +263,7 @@ export class ForgejoSource extends WatchSource {
 
   protected async readBaseline(
     seed: WatchRowSeed,
-  ): Promise<Record<string, boolean> | null> {
+  ): Promise<Record<string, boolean> | BaselineAnswer | null> {
     if (seed.kind === "repo") return repoBaselineOf(this.reads, seed);
     if (seed.kind === "branch") {
       await this.ensureBranchPageSize();
@@ -373,6 +385,9 @@ export class ForgejoSource extends WatchSource {
         jobs?.tail ?? null,
       );
     }
+    if (event.type === MERGEABLE_TYPE) {
+      return mergeableRender(watch, event);
+    }
     if (event.type === "review") {
       return reviewMail(watch, {
         id: event.id,
@@ -406,20 +421,24 @@ export class ForgejoSource extends WatchSource {
     );
   }
 
-  // The repo watch's row hygiene (DV-796): the head sha each PR's wake
-  // names is the before-value the next push's mail reads. Written in
-  // both homes inside the same stamp patch — the patch's row (the
-  // durable copy the stamp and the registry store carry) and the
-  // in-memory watch the poll reads from, because the store write stamps
-  // `stampRowOf(watch)`: a heads-less in-memory watch would overwrite
-  // the row's heads at the next mark, and the store row the restart
-  // loads would lose them (the review's blocker). A failed write leaves
-  // the in-memory map ahead of the markers by one sha, and the next
-  // pass's re-mark lands the same values — the map's only reader treats
-  // a stale-before value the same as an absent one. Only the repo
-  // events carry the pr and sha fields together; every other family's
-  // marks leave the row alone.
+  // The row hygiene inside the kernel's mark patch (and, since the
+  // baseline spend calls the hook, inside the pending spend's patch):
+  // the mergeable leg's word (DV-812) and the repo watch's heads map
+  // (DV-796), written onto the row copy inside the same stamp patch as
+  // the marker — the shape commits only when the write commits, so a
+  // failed write leaves the row and the word exactly as they were. The
+  // memory side of the word moves in the committed hook, never here —
+  // a word that moved inside the patch would outrun the failed write
+  // and kill the next pass's retry. The heads map keeps its wake-only
+  // rule — a baseline event that reaches the hook (the pending spend's
+  // sightings) stays row-blind, exactly as before the hook served
+  // spends.
   annotate(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
+    if (event.type === MERGEABLE_TYPE) {
+      row.mergeableLast = eventValue(event, "mergeable") === "mergeable";
+      return;
+    }
+    if (event.baseline === true) return;
     const pr = Number(eventValue(event, "pr"));
     const sha = eventValue(event, "sha");
     if (!Number.isInteger(pr) || pr <= 0 || typeof sha !== "string" || !sha) {
@@ -430,6 +449,19 @@ export class ForgejoSource extends WatchSource {
       ...(isRecord(row.heads) ? row.heads : {}),
       [String(pr)]: sha,
     };
+  }
+
+  // The delivered event's committed state (DV-812): the word moves onto
+  // the watch only after the stamp write committed — the row the write
+  // carried is the truth, and the event's own word backs the row's
+  // absence. A failed write never reaches here: the word stays stale,
+  // the next pass compares against it and re-emits.
+  committed(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void {
+    if (event.type !== MERGEABLE_TYPE) return;
+    const rowWord =
+      typeof row.mergeableLast === "boolean" ? row.mergeableLast : undefined;
+    watch.mergeableLast =
+      rowWord ?? eventValue(event, "mergeable") === "mergeable";
   }
 
   // The lane's second id form (reviews 23627, 23642): the run family's

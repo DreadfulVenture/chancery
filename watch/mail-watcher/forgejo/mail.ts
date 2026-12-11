@@ -118,6 +118,44 @@ export const baseEventOf = (sha) => ({
   fields: [{ kind: "ref", name: "base", value: sha }],
 });
 
+// The pr watch's mergeable wake (DV-812): one per flip of the record's
+// mergeable field, deduped on the row's last seen value — the wake
+// condition is the fresh boolean differing from the field, and the
+// field's rewrite rides the delivery's own stamp write, moving only
+// when the write commits. The event id carries the observation's time
+// and nothing derived from the value: a delivered marker can never
+// absorb a later legitimate wake, and a retried delivery re-emits a
+// fresh id that marks and mails on its own.
+export const MERGEABLE_TYPE = "mergeable";
+export const mergeableEventOf = (mergeable: boolean, url?: string) => ({
+  id: `mergeable-${Date.now()}`,
+  type: MERGEABLE_TYPE,
+  fields: [
+    {
+      kind: "status",
+      name: "mergeable",
+      value: mergeable ? "mergeable" : "conflicts",
+    },
+    ...(url ? [{ kind: "url", name: "pr-url", value: url }] : []),
+  ],
+});
+
+// The copy names the transition the row's own last seen value backs:
+// every wake renders only when the row carried a value, and the flip
+// the mail describes is the row's own observation.
+export function mergeableMail(watch, url, mergeable) {
+  const lines = [
+    "Forgejo mail — watch mergeable",
+    `watch ${watch.id} — ${describeWatch(watch)}`,
+    "",
+    mergeable
+      ? `PR ${watch.repo}#${watch.ref} is mergeable again — the conflicts resolved`
+      : `PR ${watch.repo}#${watch.ref} no longer mergeable — the merge now conflicts`,
+  ];
+  if (url) lines.push(`url ${url}`);
+  return mailEnvelope(lines);
+}
+
 export function baseMail(watch, sha) {
   const lines = [
     "Forgejo mail — watch base move",

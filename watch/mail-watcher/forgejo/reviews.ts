@@ -5,6 +5,7 @@
 
 import type {
   AdoptedWatch,
+  BaselineAnswer,
   Debug,
   PassContext,
   WatchCursor,
@@ -61,7 +62,7 @@ export type ReviewsPollHost = {
 export const readBaselineOf = async (
   reads: ForgejoReads,
   seed: WatchRowSeed,
-): Promise<Record<string, boolean> | null> => {
+): Promise<Record<string, boolean> | BaselineAnswer | null> => {
   try {
     return await backlogOf(reads, seed);
   } catch (error) {
@@ -127,10 +128,15 @@ const compositeBaselineOf = async (
 const backlogOf = async (
   reads: ForgejoReads,
   seed: WatchRowSeed,
-): Promise<Record<string, boolean> | null> => {
+): Promise<Record<string, boolean> | BaselineAnswer | null> => {
   // The pr watch's register baseline: the base sha the watch starts
   // on, one spent marker (DV-665) — the poll treats it as seen, and a
-  // later sha with no marker is the base move.
+  // later sha with no marker is the base move. The mergeable word's
+  // state the register read answered rides beside it as the row's last
+  // seen value (DV-812): a PR registered already conflicted never wakes
+  // on that state. A null field is no state at all — nothing recorded,
+  // never a value, never a wake; the first trusted word the poll reads
+  // wakes with the neutral copy.
   if (seed.kind === "pr") {
     const [owner, repo] = seed.repo.split("/");
     const pull = parsePullRecord(
@@ -139,7 +145,13 @@ const backlogOf = async (
     if (!pull) return null;
     const sha = pull.base?.sha;
     if (typeof sha !== "string" || !sha) return null;
-    return { [baseMarkerOf(sha)]: true };
+    const answer: BaselineAnswer = {
+      spent: { [baseMarkerOf(sha)]: true },
+    };
+    if (typeof pull.mergeable === "boolean") {
+      answer.mergeableLast = pull.mergeable;
+    }
+    return answer;
   }
   if (seed.kind === COMPOSITE_KIND) {
     return compositeBaselineOf(reads, seed);

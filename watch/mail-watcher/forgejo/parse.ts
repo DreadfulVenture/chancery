@@ -128,12 +128,17 @@ export const parseReviews = (data) => {
 // The pull-request record's boundary shape: the pr watch's lifecycle
 // read and the sweep's direct word both read it, and a shape that drifts
 // parses to null — no watch is ended, no row written, by a state that
-// did not parse.
+// did not parse. `mergeable` is the record's own mergeability word
+// (DV-812): the forge computes it lazily, so the answer carries null
+// until the recompute lands — null degrades to unknown, and any other
+// shape degrades to the field's absence rather than vetoing the record.
 const ZPullRecord = z.looseObject({
   state: z.string().optional(),
   merged: z.boolean().optional(),
   merged_at: z.string().nullish(),
   closed_at: z.string().nullish(),
+  mergeable: z.boolean().nullish().catch(undefined),
+  html_url: z.string().min(1).optional().catch(undefined),
   head: z.looseObject({ sha: z.string() }).optional(),
   base: z.looseObject({ sha: z.string().optional() }).optional(),
 });

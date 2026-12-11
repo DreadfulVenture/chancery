@@ -465,6 +465,362 @@ test("a pr watch wakes when the base moves under the PR and never on an unchange
   }
 });
 
+test("a pr watch wakes when its PR falls out of mergeable and again when it returns, one wake per flip", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", "2".repeat(40));
+    state.prMergeable.set("43", true);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // The register baseline spends the state it answered: no mail.
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The PR falls out of mergeable: one wake, naming the flip and
+        // the PR's url.
+        state.prMergeable.set("43", false);
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("watch mergeable"));
+        assert.ok(fixture.mails[0].text.includes("no longer mergeable"));
+        assert.ok(
+          fixture.mails[0].text.includes(
+            "url https://forge.example.invalid/acme/widgets/pulls/43",
+          ),
+        );
+
+        // Delivered once, ever: repeat looks at the same state wake
+        // nothing.
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+
+        // The rebase lands — a new head sha, the base unchanged — and
+        // the PR is mergeable again: one more wake.
+        state.prHeads.set("43", "3".repeat(40));
+        state.prMergeable.set("43", true);
+        await waitFor(() => fixture.mails.length === 2);
+        assert.ok(fixture.mails[1].text.includes("mergeable again"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 2);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a pr watch registered on a PR that is already unmergeable wakes on the return to mergeable, never on the registered state", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", "2".repeat(40));
+    state.prMergeable.set("43", false);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // The register read answered the conflict itself: the state it
+        // saw is the spent baseline, and no wake rides it.
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The rebase lands — a new head sha — and the PR is mergeable
+        // again: the first flip after the register wakes.
+        state.prHeads.set("43", "3".repeat(40));
+        state.prMergeable.set("43", true);
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("mergeable again"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a not-yet-computed mergeable field is never a flip or a value; the first trusted word is the silent baseline", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", "2".repeat(40));
+    state.prMergeable.set("43", null);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // Null answered nothing the watch could record, and no wake
+        // rides it.
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The first trusted word is the baseline, spent silently — the
+        // watch never mails a state it never saw, and the first mail
+        // only ever fires on a real flip.
+        state.prMergeable.set("43", false);
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The rebase lands — a new head sha — and the PR is mergeable
+        // again: the flip wake names the transition.
+        state.prHeads.set("43", "3".repeat(40));
+        state.prMergeable.set("43", true);
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("mergeable again"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a push to a still-mergeable PR mails nothing — the leg wakes on the flip, not the sha", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", "2".repeat(40));
+    state.prMergeable.set("43", true);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // The register baseline spends the state it answered: no mail.
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // A push moves the head with the PR still mergeable: no wake —
+        // the fresh word equals the row's last seen value, whatever the
+        // sha does.
+        state.prHeads.set("43", "4".repeat(40));
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The flip the push eventually causes wakes once.
+        state.prMergeable.set("43", false);
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("no longer mergeable"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a revisited base sha still wakes the return — the last seen value carries the dedupe", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    const HEAD_ONE = "1".repeat(40);
+    const BASE_ONE = "2".repeat(40);
+    const BASE_TWO = "3".repeat(40);
+    state.prHeads.set("43", HEAD_ONE);
+    state.prBases.set("43", BASE_ONE);
+    state.prMergeable.set("43", true);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // The register read answered mergeable at (H1, B1).
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The base force-pushes to B2 and the PR conflicts: the base
+        // move's wake rides this pass and ends it, the mergeable wake
+        // answers on the next one — two mails.
+        state.prBases.set("43", BASE_TWO);
+        state.prMergeable.set("43", false);
+        await waitFor(() => fixture.mails.length === 2);
+        assert.ok(fixture.mails[0].text.includes("watch base move"));
+        assert.ok(fixture.mails[1].text.includes("no longer mergeable"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 2);
+
+        // The base force-pushes back to B1 — a sha the watch already
+        // carried at register — and the PR is mergeable again: the
+        // return wake fires, never swallowed by the register-time sha.
+        // The base leg stays silent on the revisit (its own register
+        // marker carries B1); the mergeable wake is the third mail.
+        state.prBases.set("43", BASE_ONE);
+        state.prMergeable.set("43", true);
+        await waitFor(() => fixture.mails.length === 3);
+        assert.ok(fixture.mails[2].text.includes("mergeable again"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 3);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a pair whose word moves twice wakes both times — the id names the observation, never the value", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", "2".repeat(40));
+    state.prMergeable.set("43", true);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // The register read answered mergeable.
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The word moves twice at the same head/base pair: conflict,
+        // mergeable again, conflict — every flip wakes, and no id the
+        // earlier wake delivered absorbs the third.
+        state.prMergeable.set("43", false);
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("no longer mergeable"));
+        state.prMergeable.set("43", true);
+        await waitFor(() => fixture.mails.length === 2);
+        assert.ok(fixture.mails[1].text.includes("mergeable again"));
+        state.prMergeable.set("43", false);
+        await waitFor(() => fixture.mails.length === 3);
+        assert.ok(fixture.mails[2].text.includes("no longer mergeable"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 3);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
+test("a failed stamp write leaves the word stale and the next pass retries the wake", async () => {
+  const state = forgejoState();
+  const forgejo = await startForgejo(state);
+  try {
+    state.prHeads.set("43", "1".repeat(40));
+    state.prBases.set("43", "2".repeat(40));
+    state.prMergeable.set("43", true);
+    const fixture = fakeContext(
+      [{ id: "ses-1", metadata: {} }],
+      NAMED(forgejo.url),
+    );
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await tool(fixture, "watcher_register").execute(
+          { kind: "pr", repo: "acme/widgets", ref: "43" },
+          { sessionID: "ses-1" },
+        );
+
+        // The register read answered mergeable.
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+
+        // The stamp writes fail until the test releases them: the wake's
+        // mark cannot commit, the word stays what the register spent,
+        // and no mail rides the failed passes.
+        const original = fixture.ctx.session.update;
+        let released = false;
+        fixture.ctx.session.update = async (input: unknown) => {
+          if (!released) throw new Error("stamp write failed");
+          return original(input);
+        };
+        state.prMergeable.set("43", false);
+        await settle(60);
+        assert.equal(fixture.mails.length, 0);
+        assert.equal(
+          stampedWatches(fixture, "ses-1").at(0)?.mergeableLast,
+          true,
+          "the failed write left the row's word stale",
+        );
+
+        // The writes work again: the next pass re-emits against the
+        // stale word and the wake lands, once.
+        released = true;
+        await waitFor(() => fixture.mails.length === 1);
+        assert.ok(fixture.mails[0].text.includes("no longer mergeable"));
+        await settle(60);
+        assert.equal(fixture.mails.length, 1);
+        assert.equal(
+          stampedWatches(fixture, "ses-1").at(0)?.mergeableLast,
+          false,
+          "the committed retry moved the row's word",
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await forgejo.close();
+  }
+});
+
 test("a run row's duration arrives as int64 nanoseconds, parses, and wakes", async () => {
   const state = forgejoState();
   const forgejo = await startForgejo(state);

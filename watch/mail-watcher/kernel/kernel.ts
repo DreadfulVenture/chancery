@@ -59,6 +59,7 @@ import {
   isRecord,
   RegisterRefusalError,
   type AdoptedWatch,
+  type BaselineAnswer,
   type Debug,
   type DeliverCheckpoint,
   type KernelContext,
@@ -77,6 +78,7 @@ export {
   isRecord,
   RegisterRefusalError,
   type AdoptedWatch,
+  type BaselineAnswer,
   type Debug,
   type DeliverCheckpoint,
   type KernelContext,
@@ -286,22 +288,29 @@ const refuseEvent = (
 // nothing but the mail follows the write. The stopped flag reports the
 // stop between prepare and the write: no stamp write starts, and the
 // caller says the unstamped op instead of the write's own outcomes.
+// The mark's answer: whether the event was already spent, the write's
+// own outcome, the prepared detail, and the row the patch shaped — the
+// committed state the delivery moves onto the watch after the write
+// commits.
+type MarkAnswer = {
+  spent: boolean;
+  next: unknown;
+  detail: unknown;
+  stopped: boolean;
+  row: StampRow | null;
+};
+
 const markDelivered = async (
   state: KernelState,
   source: WatchSource,
   watch: AdoptedWatch,
   event: WatchEvent,
-): Promise<{
-  spent: boolean;
-  next: unknown;
-  detail: unknown;
-  stopped: boolean;
-}> => {
+): Promise<MarkAnswer> => {
   const detail = source.prepare
     ? await source.prepare(watch, event)
     : undefined;
   if (state.stopped) {
-    return { spent: false, next: undefined, detail, stopped: true };
+    return { spent: false, next: undefined, detail, stopped: true, row: null };
   }
   // A fresh stamp already marking this event was written either by this
   // instance, in a write that threw after it was applied (this instance
@@ -309,6 +318,7 @@ const markDelivered = async (
   // after this one adopted the watch (that instance mails it).
   const attempt = `${watch.id} ${event.id}`;
   let spent = false;
+  let markRow: StampRow | null = null;
   const next = await patchStamps(
     state.ctx,
     state.debug,
@@ -316,6 +326,7 @@ const markDelivered = async (
     (rows) => {
       const row = rows.find((candidate) => candidate?.id === watch.id);
       if (!row) return null;
+      markRow = row;
       if (ownedDelivered(row.delivered, event.id)) {
         if (state.failedWrites.has(attempt)) return rows;
         spent = true;
@@ -327,12 +338,14 @@ const markDelivered = async (
       };
       // The source's own row hygiene, inside this patch: the write
       // stays the kernel's, the source only shapes its row (the
-      // PagerDuty source's marker ages and their window prune).
+      // PagerDuty source's marker ages and their window prune). The
+      // shape commits only when the write commits — a failed write
+      // leaves the row exactly as it was.
       source.annotate?.(watch, event, row);
       return rows;
     },
   );
-  return { spent, next, detail, stopped: false };
+  return { spent, next, detail, stopped: false, row: markRow };
 };
 
 // The stamp write's four answers, the delivery's shared front half:
@@ -380,7 +393,7 @@ const deliver = async (
   event: WatchEvent,
 ) => {
   if (state.stopped) return;
-  const { spent, next, detail, stopped } = await markDelivered(
+  const { spent, next, detail, stopped, row } = await markDelivered(
     state,
     source,
     watch,
@@ -392,6 +405,12 @@ const deliver = async (
   }
   if (spent) {
     watch.delivered[event.id] = true;
+    // The committed row's own state moves onto the watch here, after
+    // the write it rode has committed (the mergeable leg's last seen
+    // value — the mark's patch shaped the row copy, this moves the
+    // memory side, and a spent path that skipped the patch reconciles
+    // from the row that already carries the word).
+    if (row) source.committed?.(watch, event, row);
     storePut(state, watch);
     opsOf(state, source, watch, event, "already");
     return;
@@ -399,6 +418,7 @@ const deliver = async (
   if (stampAnswerOf(state, source, watch, event, next)) return;
   state.failedWrites.delete(`${watch.id} ${event.id}`);
   watch.delivered[event.id] = true;
+  if (row) source.committed?.(watch, event, row);
   storePut(state, watch);
   // One wake per event per session: a same-session watch that already
   // carried this event's mail ends the delivery here, its own marker
@@ -410,6 +430,42 @@ const deliver = async (
   const mail = source.render(watch, event, detail);
   await sendVerdictMail(state, watch, mail);
   opsOf(state, source, watch, event, "delivered");
+};
+
+// The spent events' row fields ride the same patch (the mergeable
+// leg's pending-row word, DV-812): the sources whose baseline events
+// must stay row-blind guard on the event's baseline flag.
+const spendAnnotates = (
+  source: WatchSource,
+  watch: AdoptedWatch,
+  events: WatchEvent[],
+  row: StampRow,
+): void => {
+  for (const event of events) source.annotate?.(watch, event, row);
+};
+
+// The spend's failure answers: the forgotten row and the inert stamp
+// dissolve the watch here; a write that failed keeps the row and the
+// pending word for the next pass. Answers whether the spend stops
+// before its commit side.
+const spendFailedOf = (
+  state: KernelState,
+  watch: AdoptedWatch,
+  spent: StampRow[] | null | false | undefined,
+): boolean => {
+  if (spent === null) {
+    state.registry.delete(watch.id);
+    storeDel(state, watch.id);
+    state.debug("watch.forgotten", { id: watch.id });
+    return true;
+  }
+  if (spent === undefined) {
+    state.registry.delete(watch.id);
+    storeDel(state, watch.id);
+    state.debug("watch.inert", { id: watch.id });
+    return true;
+  }
+  return spent === false;
 };
 
 // The baseline spend: a register whose own baseline read could not run
@@ -425,9 +481,11 @@ const spendBaseline = async (
   watch: AdoptedWatch,
   events: WatchEvent[],
 ): Promise<boolean> => {
-  const ids = events
-    .filter((event) => event.baseline === true)
-    .map((event) => event.id);
+  // The list the helper shapes carries its own invariant: only the
+  // events the spend marks are baseline events.
+  const spendable = events.filter((event) => event.baseline === true);
+  const ids = spendable.map((event) => event.id);
+  let spendRow: StampRow | null = null;
   const spent = await patchStamps(
     state.ctx,
     state.debug,
@@ -435,31 +493,27 @@ const spendBaseline = async (
     (rows) => {
       const row = rows.find((candidate) => candidate?.id === watch.id);
       if (!row) return null;
+      spendRow = row;
       row.delivered = {
         ...(isRecord(row.delivered) ? row.delivered : {}),
         ...Object.fromEntries(ids.map((id) => [id, true])),
       };
+      spendAnnotates(source, watch, spendable, row);
       delete row.baseline;
       delete row.baselineAt;
       return rows;
     },
   );
-  if (spent === null) {
-    state.registry.delete(watch.id);
-    storeDel(state, watch.id);
-    state.debug("watch.forgotten", { id: watch.id });
-    return false;
-  }
-  if (spent === undefined) {
-    state.registry.delete(watch.id);
-    storeDel(state, watch.id);
-    state.debug("watch.inert", { id: watch.id });
-    return false;
-  }
-  if (spent === false) return false;
+  if (spendFailedOf(state, watch, spent)) return false;
   watch.baseline = undefined;
   watch.baselineAt = undefined;
   for (const id of ids) watch.delivered[id] = true;
+  // The word the spend's patch shaped onto the row copy has committed:
+  // the memory side moves now (the mergeable leg's pending-row word),
+  // and a failed write left both stale for the next pass.
+  if (spendRow) {
+    for (const event of spendable) source.committed?.(watch, event, spendRow);
+  }
   storePut(state, watch);
   // The family's historical op name for the spend — the Forgejo source's
   // pr-reviews is the spender this slice — kept so the MEMORY_SPAN_LOG
@@ -497,6 +551,16 @@ const deliverEvents = async (
       continue;
     }
     if (ownedDelivered(watch.delivered, event.id)) continue;
+    // A baseline event on a row the pending pass did not spend: the same
+    // backlog discipline — spent, waking nobody. The mergeable leg's
+    // first trusted word on a row with no recorded value rides it
+    // (DV-812): a register that answered null and a row stamped before
+    // the leg shipped both baseline silently, and the first mail only
+    // ever fires on a real flip.
+    if (event.baseline === true) {
+      await spendBaseline(state, source, watch, [event]);
+      continue;
+    }
     await deliver(state, source, watch, event);
   }
 };

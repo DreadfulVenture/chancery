@@ -105,6 +105,15 @@ export type WatchCursor = {
 export type PassMemo = Map<string, unknown>;
 export type PassContext = { memo: PassMemo };
 
+// The register-time baseline's answer beside the spent map (DV-812): a
+// read that answers row fields too returns this shape; a plain map stays
+// the template's own answer. The pr watch's mergeable word rides it —
+// the state the register read answered, spent onto the row at creation.
+export type BaselineAnswer = {
+  spent: Record<string, boolean>;
+  mergeableLast?: boolean;
+};
+
 export type RegisterRequest = {
   kind?: unknown;
   repo?: unknown;
@@ -206,6 +215,18 @@ export type AdoptedWatch = {
    * the delivered markers answer for it until then.
    */
   heads?: Record<string, string>;
+  /**
+   * The pr watch's mergeable word, last seen (DV-812): the boolean the
+   * watch last observed on the record read, the value the next pass's
+   * fresh word is compared against. The register read spends the state
+   * it answered here; the source's annotate hook rewrites it inside
+   * the same stamp patch as the wake's marker (and the pending row's
+   * baseline spend carries it the same way). Undefined: the field is
+   * unknown — the register read answered null, and no trusted word has
+   * been read since. Null itself is never written as a value and
+   * never wakes. Restored on adoption.
+   */
+  mergeableLast?: boolean;
 };
 
 // The kernel's shared mutable state: the fields the factory's closures
@@ -318,7 +339,9 @@ export interface WatchSource {
    * with the register time, and the first successful poll pass spends
    * the backlog instead. A throw reads the same.
    */
-  baseline?(seed: WatchRowSeed): Promise<Record<string, boolean> | null>;
+  baseline?(
+    seed: WatchRowSeed,
+  ): Promise<Record<string, boolean> | BaselineAnswer | null>;
   /**
    * The pure read: one watch's pass, answering normalized events.
    * cursor === null semantics live in the cursor's fields, not in
@@ -388,10 +411,29 @@ export interface WatchSource {
    * inside the very patch that grows the map — and may keep the
    * source's own in-memory watch record current in the same call (the
    * repo watch's heads map, the before-value the next push's mail
-   * reads). Absent for sources whose rows carry nothing beyond the
-   * markers.
+   * reads) — the mergeable word's memory side rides the committed hook
+   * instead, never the patch (DV-812). The baseline spend's patch calls
+   * the hook for the events it spends too (the mergeable leg's
+   * pending-row word rides it), so a baseline event can reach the hook
+   * where none did before; sources whose baseline events must stay
+   * row-blind guard on the event's baseline flag. Absent for sources
+   * whose rows carry nothing beyond the markers.
    */
   annotate?(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void;
+  /**
+   * The delivered event's committed state (DV-812): run once the mark's
+   * stamp write has committed, with the row the write carried, before
+   * the store row is put. The mark's in-patch annotate shapes only the
+   * row copy — a failed write leaves it discarded and the row exactly
+   * as it was — and this hook moves the memory side, so the source's
+   * in-memory watch record agrees with the committed row on every path
+   * through the mark (the mergeable leg's last seen value; the spent
+   * path reconciles from the row that already carries the word). A
+   * failed write never reaches it, and the stale word rides the next
+   * pass's re-attempt. Absent for sources whose watches carry nothing
+   * to reconcile.
+   */
+  committed?(watch: AdoptedWatch, event: WatchEvent, row: StampRow): void;
   /** The verdict: the wake text the kernel delivers verbatim. */
   render(watch: AdoptedWatch, event: WatchEvent, detail: unknown): string;
   /** The checkpoints' debug ops, source-named. Optional. */

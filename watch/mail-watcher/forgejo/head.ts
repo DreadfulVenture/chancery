@@ -27,6 +27,7 @@ import {
   runEventOf,
   baseEventOf,
   branchGoneEventOf,
+  mergeableEventOf,
 } from "./mail.ts";
 import {
   webhookPrMarkerKey,
@@ -334,6 +335,33 @@ const baseEventsOf = (
   return [event];
 };
 
+// The pr watch's mergeable leg (DV-812): the record's mergeable field
+// read beside the base move, deduped on the row's last seen value.
+// Null or absent is unknown — the forge computes the field lazily, so a
+// not-yet-computed word is never a flip and never a value; the field
+// stays whatever it was. The wake condition is purely the fresh word
+// differing from the row's field; the field's rewrite rides the
+// delivery's stamp write, moving only when the write commits (the
+// source's annotate shapes the row, the committed hook moves the
+// memory), and register spends the state it answered into the field. A
+// row with no recorded value — a null register read, a row stamped
+// before the leg shipped — spends its first trusted word silently as
+// its baseline, the same rule register follows, so the first mail only
+// ever fires on a real flip.
+const mergeableEventsOf = (
+  watch: AdoptedWatch,
+  cursor: WatchCursor,
+  pull: ReturnType<typeof parsePullRecord>,
+): WatchEvent[] => {
+  if (typeof pull?.mergeable !== "boolean") return [];
+  const event = mergeableEventOf(pull.mergeable, pull.html_url);
+  if (cursor.baselinePending || watch.mergeableLast === undefined) {
+    return [{ ...event, baseline: true }];
+  }
+  if (watch.mergeableLast === pull.mergeable) return [];
+  return [event];
+};
+
 // The pr watch's head read: the pull-request read decides three things
 // every pass — the watch's lifecycle (a closed pull request ends it,
 // before any run is read), the base move (a wake that ends the pass —
@@ -342,6 +370,45 @@ const baseEventsOf = (
 // the pass ends here: the close's events, the base move's wake, a
 // failure's queue-only answer (or its rethrow), or null for an
 // unresolved head.
+// The pr watch's head read's answer: the pass's events (the close's,
+// the base move's wake, a failure's queue-only answer, or null for an
+// unresolved head), or the resolved sha with the baseline and
+// mergeable legs' events riding beside it (the extras the poll
+// returns with the runs read). The mergeable leg rides the resolved
+// path only: a failed runs read drops the events the pass computed,
+// and the leg re-emits on the next pass with a fresh id — the word
+// moves only when a delivery commits, so the deferral is one pass of
+// latency, never a loss.
+type PrHeadAnswer =
+  | {
+      events: WatchEvent[] | null;
+      sha?: undefined;
+      baseline?: undefined;
+      mergeable?: undefined;
+    }
+  | {
+      events?: undefined;
+      sha: string;
+      baseline?: WatchEvent[];
+      mergeable?: WatchEvent[];
+    };
+
+type PrHeadOptions = { baseMoves?: boolean; mergeableMoves?: boolean };
+
+// The unresolved head's answer: the drained closes, the baseline legs'
+// events, or null — said, and the pass skips.
+const unresolvedHeadAnswer = (
+  host: HeadPollHost,
+  watch: AdoptedWatch,
+  drainedCloses: WatchEvent[],
+  baseline: WatchEvent[],
+): WatchEvent[] | null => {
+  host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
+  if (drainedCloses.length > 0) return drainedCloses;
+  if (baseline.length > 0) return baseline;
+  return null;
+};
+
 const prHead = async (
   host: HeadPollHost,
   watch: AdoptedWatch,
@@ -349,11 +416,8 @@ const prHead = async (
   closed: IngestEntry[],
   owner: string,
   repo: string,
-  { baseMoves = true }: { baseMoves?: boolean } = {},
-): Promise<
-  | { events: WatchEvent[] | null; sha?: undefined; baseline?: undefined }
-  | { events?: undefined; sha: string; baseline?: WatchEvent[] }
-> => {
+  { baseMoves = true, mergeableMoves = false }: PrHeadOptions = {},
+): Promise<PrHeadAnswer> => {
   const drainedCloses = ingestEvents(cursor, closed, () =>
     ownSpent(cursor, LIFECYCLE),
   );
@@ -380,14 +444,20 @@ const prHead = async (
   const wake = baseMoves ? baseEventsOf(cursor, pull) : [];
   if (wake.length > 0 && wake[0].baseline !== true) return { events: wake };
   const baseline = wake.filter((event) => event.baseline === true);
+  const mergeable = mergeableMoves
+    ? mergeableEventsOf(watch, cursor, pull)
+    : [];
   const sha = pull?.head?.sha;
   if (typeof sha !== "string" || !sha) {
-    host.debug("watch.head.unresolved", { id: watch.id, kind: watch.kind });
-    if (drainedCloses.length > 0) return { events: drainedCloses };
-    if (baseline.length > 0) return { events: baseline };
-    return { events: null };
+    return {
+      events: unresolvedHeadAnswer(host, watch, drainedCloses, baseline),
+    };
   }
-  return { sha, baseline: baseline.length > 0 ? baseline : undefined };
+  return {
+    sha,
+    baseline: baseline.length > 0 ? baseline : undefined,
+    mergeable: mergeable.length > 0 ? mergeable : undefined,
+  };
 };
 
 // The close, twice named (the queue's delivery and the read's word):
@@ -579,10 +649,12 @@ export const pollHead = async (
   let sha;
   let extra: WatchEvent[] = [];
   if (watch.kind === "pr") {
-    const head = await prHead(host, watch, cursor, closed, owner, repo);
+    const head = await prHead(host, watch, cursor, closed, owner, repo, {
+      mergeableMoves: true,
+    });
     if (head.events !== undefined) return head.events;
     sha = head.sha;
-    extra = head.baseline ?? [];
+    extra = [...(head.baseline ?? []), ...(head.mergeable ?? [])];
   } else {
     const branch = await pollBranchHead(host, watch, owner, repo);
     if (branch.events !== undefined) return branch.events;

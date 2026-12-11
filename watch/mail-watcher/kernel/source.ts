@@ -24,6 +24,7 @@
 
 import type {
   AdoptedWatch,
+  BaselineAnswer,
   Debug,
   PassContext,
   ReadyResult,
@@ -116,14 +117,15 @@ export abstract class WatchSource implements WatchSourceContract {
 
   /**
    * The register-time baseline read for a baseline kind: the items the
-   * source already carries at register are the spent backlog. Answers the
-   * spent ids; null means the read could not run — the row is stamped
+   * source already carries at register are the spent backlog. Answers
+   * the spent ids, or a BaselineAnswer carrying row fields beside them
+   * (DV-812); null means the read could not run — the row is stamped
    * baseline-pending and the first poll pass spends its page instead. A
    * throw reads the same.
    */
   protected abstract readBaseline(
     seed: WatchRowSeed,
-  ): Promise<Record<string, boolean> | null>;
+  ): Promise<Record<string, boolean> | BaselineAnswer | null>;
 
   // The named line when the register-time baseline read cannot run. The
   // default op is the Forgejo source's; a source with its own op overrides this.
@@ -134,11 +136,19 @@ export abstract class WatchSource implements WatchSourceContract {
   // The baseline template: the kind guard, the read, the unread-to-pending
   // mapping — the kernel stamps the watch baseline-pending on null, and
   // the first poll pass spends its page instead — the backlog never wakes,
-  // whatever the timing.
-  async baseline(seed: WatchRowSeed): Promise<Record<string, boolean> | null> {
+  // whatever the timing. A read that answers row fields beside the spent
+  // map (BaselineAnswer) passes through whole; a plain map wraps.
+  async baseline(
+    seed: WatchRowSeed,
+  ): Promise<Record<string, boolean> | BaselineAnswer | null> {
     if (!this.baselineKinds().includes(seed.kind)) return {};
     try {
-      return await this.readBaseline(seed);
+      const answer = await this.readBaseline(seed);
+      if (answer === null) return null;
+      const spent = (answer as BaselineAnswer).spent;
+      return spent !== null && typeof spent === "object"
+        ? (answer as BaselineAnswer)
+        : { spent: answer as Record<string, boolean> };
     } catch (error) {
       // A refusal (the watched thing absent for this credential) is not
       // an unread page: it rides to the register path, which refuses

@@ -169,6 +169,9 @@ export const adoptedWatchOf = (
           ),
         }
       : {}),
+    ...(typeof row.mergeableLast === "boolean"
+      ? { mergeableLast: row.mergeableLast }
+      : {}),
   };
 };
 
