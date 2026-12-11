@@ -791,21 +791,21 @@ test("a github-branch watch validates its ref and claims per branch; a pull requ
 
     // The branch exists, with no CI surfaces yet: the watch registers,
     // keeps its row, and wakes nothing.
-    state.branches["gone"] = SHA_A;
+    state.branches["feat/dead-end"] = SHA_A;
     const first = await register(fixture, "ses-1", {
       kind: "github-branch",
       repo: REPO,
-      ref: "gone",
+      ref: "feat/dead-end",
     });
     assert.equal(first.existing, false);
-    await passesOver(state, "/branches/gone", 3);
+    await passesOver(state, "/branches/feat/dead-end", 3);
     assert.equal(fixture.mails.length, 0);
     assert.ok(ghRow(fixture, "ses-1", "github-branch"), "the row stays");
 
     const second = await register(fixture, "ses-2", {
       kind: "github-branch",
       repo: REPO,
-      ref: "gone",
+      ref: "feat/dead-end",
     });
     assert.equal(second.id, first.id);
     assert.equal(second.claimedBy, "ses-1");

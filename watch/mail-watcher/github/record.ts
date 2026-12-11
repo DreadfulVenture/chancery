@@ -321,8 +321,11 @@ const prCiEvents = async (
 // counts and never resets (the pass holds, the count stands). The
 // absence evidence is the branch read's 404 — the client's null, the
 // api's own "no such ref" answer for the exact route on an authenticated
-// read that reached it; a read that fails any other way (an outage, a
-// timeout, a rate limit) throws. The dissolve rides the silent terminal,
+// read that reached it — and that answer is also the api's reply for a
+// private repo the credential cannot see, so a token whose scope
+// narrows mid-watch strikes out the same way; the held and dissolving
+// debug lines are the diagnosis trail. A read that fails any other way
+// (an outage, a timeout, a rate limit) throws. The dissolve rides the silent terminal,
 // the reviewer watch's dissolve shape: no mail, the row leaves the
 // registry and the stamp, no forget owed — and it exists for branches
 // that existed at register (the register probe's word, or the dispatch's

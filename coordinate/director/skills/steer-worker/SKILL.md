@@ -72,12 +72,14 @@ not leave debris or ask the operator to clean it up. Dispose on close when the s
 superseded. The slice's auto-watches dispose beside the worktree: each dispatch's reply carried the watch ids it
 registered (`watch.id`, and `watch.prReviews.id` when one landed), and `watcher_forget` takes them down when the slice's
 outcome is final, so a merged, abandoned, or superseded branch stops polling. The watcher's own dissolves cover a branch
-deleted on the forge; an abandoned branch that still exists polls until it is forgotten, so the forget is the
-coordinator's close-out step, not an optional one. A worktree with an open PR stays until its pull request is ready to
-merge, per the ready-to-merge definition the repo-root AGENTS.md carries. A steered fixup counts as a push, so don't
-steer one while a review request is pending on the branch. If the head moves mid-review, the reviewer's run dies and the
-wait starts over. Disposing a worktree does not replace verification; verify what exists and what ran before reporting
-done, and keep the worktree in place while its PR remains open.
+deleted on the forge; a forget that answers no such watch, or refuses named because another session claims the row,
+means the watch is already down or not yours — dispose the worktree either way. An abandoned branch that still exists
+polls until it is forgotten, so the forget is the coordinator's close-out step, not an optional one. A worktree with an
+open PR stays until its pull request is ready to merge, per the ready-to-merge definition the repo-root AGENTS.md
+carries. A steered fixup counts as a push, so don't steer one while a review request is pending on the branch. If the
+head moves mid-review, the reviewer's run dies and the wait starts over. Disposing a worktree does not replace
+verification; verify what exists and what ran before reporting done, and keep the worktree in place while its PR remains
+open.
 
 ## Status vocabulary
 

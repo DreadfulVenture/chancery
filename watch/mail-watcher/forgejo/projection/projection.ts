@@ -7,8 +7,11 @@
 // and its failure starts the kernel degraded — the reason is named
 // once, registration and the list refuse, and the projection's
 // per-pass retry carries on beside it. The three entities (pr-state,
-// review-log, ci-log) plus the registry share the drizzle handle; the
-// per-repo transaction wraps the entities' applies. The file's schema
+// review-log, ci-log), the event buffer, and the registry share the
+// drizzle handle; the per-repo transaction wraps the entities' applies,
+// while the buffer's eventAppend appends outside it on purpose — the
+// row is durable before any sink runs, not anchored to a repo sync's
+// transaction. The file's schema
 // is the migration chain's (migrations/, generated from schema.ts):
 // the chain runs on every open, so a fresh file is full-shape before
 // its first write and a file born under the hand-rolled DDL is brought
@@ -35,7 +38,8 @@ const migrationsFolder = fileURLToPath(
 /**
  * Opens the projection's SQLite file (created when missing, parent
  * directory included), runs the migration chain and the repair leg,
- * and returns its sync, stale, board and close. Throws to the caller
+ * and returns its sync, stale, board, events, eventAppend and close.
+ * Throws to the caller
  * when the file cannot be opened — the sync treats that as a per-pass
  * failure and retries, the forgejo_state tool says the projection is
  * unavailable, and the watch registry's store (which opens the same

@@ -243,20 +243,32 @@ function forgejoHostsOf(ctx: HostContext): Set<string> | undefined {
 // A probe that cannot run (an unreachable remote, an auth refusal) says
 // nothing either way: the register proceeds — the forge register's own
 // probe and the sources' branch dissolves carry the absent case from
-// here — and the next dispatch probes again. The probe runs before the
+// here — and the next dispatch probes again. The unread answer rides
+// the debug surface with the failure's text, so a remote that fails
+// every dispatch is diagnosable rather than silent. GIT_TERMINAL_PROMPT
+// is off for the probe: a remote that wants credentials must fail fast
+// (the unread path), not hang the dispatch to the full timeout waiting
+// for a prompt nobody can answer. The probe runs before the
 // repo resolution: the absence answer is the branch's, not the repo's.
 const upstreamProbeOf = async (
   directory: string,
   branch: string,
+  debug: DebugLog,
 ): Promise<"present" | "absent" | "unread"> => {
   try {
     const answer = await gitRun(
       directory,
       ["ls-remote", "origin", `refs/heads/${branch}`],
       10_000,
+      { GIT_TERMINAL_PROMPT: "0" },
     );
     return answer.trim() === "" ? "absent" : "present";
-  } catch {
+  } catch (error) {
+    debug("watch.upstream.unread", {
+      branch,
+      directory,
+      error: errorText(error),
+    });
     return "unread";
   }
 };
@@ -274,7 +286,8 @@ const upstreamSkipOf = async (
   sessionID: string,
   debug: DebugLog,
 ): Promise<Extract<WatchCore, { registered: false }> | null> => {
-  if ((await upstreamProbeOf(directory, branch)) !== "absent") return null;
+  if ((await upstreamProbeOf(directory, branch, debug)) !== "absent")
+    return null;
   debug("watch.upstream.absent", { session: sessionID, branch, directory });
   return {
     registered: false,

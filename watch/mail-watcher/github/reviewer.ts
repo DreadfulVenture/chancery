@@ -62,6 +62,7 @@ import type {
 import type { GithubPassDeps, GitHubReads } from "./reads.ts";
 import {
   arrivedAfter,
+  foldOf,
   parseAuthedUser,
   parseRecord,
   parseReviewRows,
@@ -201,10 +202,14 @@ const reviewerAimOf = (
   if (row.team && identity.teams) {
     const keys = teamKeysOf(row.team);
     if (keys.some((key) => identity.teams!.includes(key))) {
-      const team =
+      // The team string prints onto the mail line (org-set text off the
+      // timeline row), so it takes the control-character fold the url
+      // fields take; the match keys above read the raw row.
+      const team = foldOf(
         row.team.slug?.trim() ||
-        row.team.name?.trim() ||
-        (typeof row.team.id === "number" ? String(row.team.id) : "");
+          row.team.name?.trim() ||
+          (typeof row.team.id === "number" ? String(row.team.id) : ""),
+      );
       return { how: "team", team };
     }
   }

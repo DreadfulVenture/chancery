@@ -62,7 +62,11 @@
 //   watcher still never marks a thread read: the user's unread state
 //   stays theirs. The delivered marker is the thread id and the
 //   updated_at together, so an unchanged row never re-wakes and a
-//   bumped one is a new wake. The register-time
+//   bumped one is a new wake. The read takes one page — the feed's own
+//   50-row ceiling — so the page is the newest window, and the window
+//   has a miss: a request bumped while 50 other threads updated more
+//   recently is invisible that pass and never wakes unless the thread
+//   bumps again. The register-time
 //   baseline spends the feed's waking rows as the backlog; a feed
 //   the register read could not see splits at the register time on its
 //   first successful read, by the rows' updated_at. The subject's PR
@@ -218,6 +222,17 @@ const GH_KIND_REVIEWER = "github-reviewer";
 // further than fifteen minutes out (a bad clock must not park the
 // source past a plausible window).
 const GH_RATE_LIMIT_CAP_MS = 15 * 60_000;
+// The github leg's per-pass budget, the pagerduty leg's shape
+// (PD_LEG_BUDGET_MS): every github read in a pass shares one deadline —
+// the first fresh read of the pass sets it on the pass memo, the rest
+// read it. A read past the deadline refuses named and the watch's pass
+// holds (a thrown read never counts toward the strike rules), so a slow
+// read set — a wide feed, a queue of lane-mates — narrows the pass
+// instead of widening it past every other source's cadence, the failure
+// mode the dead-watch quota incident ran out.
+const GH_LEG_BUDGET_MS = 60_000;
+const GH_BUDGET_KEY = "github pass deadline";
+const GH_BUDGET_NOTED_KEY = "github pass budget noted";
 
 class FailedRead {
   readonly error: unknown;
@@ -338,8 +353,13 @@ export class GitHubSource extends WatchSource {
   // reads and fills it; the annotate hook persists it onto the row.
   private identity: { login?: string; teams?: string[] } = {};
 
-  constructor(deps: { debug: Debug }) {
+  // The leg budget's size, the pagerduty leg's injection shape: the
+  // composition passes none (tests do, to keep the budget observable).
+  private readonly legBudgetMs: number;
+
+  constructor(deps: { debug: Debug; legBudgetMs?: number }) {
     super(deps.debug);
+    this.legBudgetMs = deps.legBudgetMs ?? GH_LEG_BUDGET_MS;
   }
 
   // The config read, as the Forgejo source's: thrown messages are the ready
@@ -389,6 +409,7 @@ export class GitHubSource extends WatchSource {
     let held = memo.get(key);
     if (held instanceof FailedRead) throw held.error;
     if (held === undefined) {
+      this.checkLegBudget(memo, key);
       try {
         held = await read();
         memo.set(key, held);
@@ -400,6 +421,36 @@ export class GitHubSource extends WatchSource {
       }
     }
     return held;
+  }
+
+  // The leg's budget check, run before a fresh read fires — a memo hit
+  // costs nothing and reads past it free. The first fresh read of the
+  // pass sets the deadline on the pass memo; a read past it refuses
+  // named. The check runs before the read's try, so the refusal never
+  // enters the memo — every later fresh read re-runs the check and
+  // refuses its own error (the kernel prints a line per watch) — the
+  // debug note is the once-per-pass word.
+  private checkLegBudget(memo: Map<string, unknown>, key: string): void {
+    let deadline = memo.get(GH_BUDGET_KEY);
+    if (typeof deadline !== "number") {
+      deadline = Date.now() + this.legBudgetMs;
+      memo.set(GH_BUDGET_KEY, deadline);
+      return;
+    }
+    if (Date.now() < deadline) return;
+    if (memo.get(GH_BUDGET_NOTED_KEY) !== true) {
+      memo.set(GH_BUDGET_NOTED_KEY, true);
+      const label =
+        this.legBudgetMs >= 1000
+          ? `${Math.round(this.legBudgetMs / 1000)}s`
+          : `${this.legBudgetMs}ms`;
+      this.debug("github.leg.budget", {
+        why: `the github leg ran out its ${label} pass budget reading ${key}; the leg reads no further this pass`,
+      });
+    }
+    throw new Error(
+      `the github read for ${key} keeps its pass: the github leg ran out its pass budget; the leg reads no further this pass`,
+    );
   }
 
   kinds(): readonly string[] {
@@ -560,7 +611,7 @@ export class GitHubSource extends WatchSource {
     }
     if (answer === null) {
       throw new RegisterRefusalError(
-        `watcher_register: ${seed.kind} ${seed.repo}@${seed.ref} — the branch read answered HTTP 404: the branch is absent on the remote — it was never pushed, or it was deleted. No watch was registered.`,
+        `watcher_register: ${seed.kind} ${seed.repo}@${seed.ref} — the branch read answered HTTP 404: the branch is absent on the remote — it was never pushed, or it was deleted, or the token cannot see it. No watch was registered.`,
       );
     }
     return {};

@@ -227,7 +227,13 @@ type RowFires = {
 type SweepFireHearings = Map<string, Map<string, RowFires>>;
 
 // The request row a sweep-fire event id carries: the id's own tail, the
-// head-keyed refire's row before the `@`.
+// head-keyed refire's row before the `@`. The split trusts the row id
+// to never carry `@` itself — today's adapter mints numeric ids — so a
+// row id spelling that admitted `@` would group a row-only fire's
+// records under the truncated row and the boot would miss them; bind a
+// new adapter to the alphabet at its id mint. The alphabet is
+// documented here, not enforced — no test drives an id carrying `@`
+// through the split.
 const sweepFireRowOf = (eventId: string): string => {
   const rest = eventId.slice(SWEEP_EVENT_PREFIX.length);
   const at = rest.indexOf("@");

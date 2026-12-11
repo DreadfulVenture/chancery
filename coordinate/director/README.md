@@ -16,11 +16,12 @@ never a fork. The files it reads at load time resolve beside itself, so the pack
 `director_dispatch` also registers the mail-watcher's branch watch for the dispatched worktree's branch (PRJ-581), when
 the watcher family is reachable in the host's tool registry: every CI run of that branch's head then mails the
 coordinator unasked. The reply's `watch` field carries the registration — the watch id to forget with `watcher_forget`
-when the slice closes; a watch another session already owns carries `claimed: true, claimedBy` (its verdict rides mail
-to that session, not here), a self-owned one `existing: true` — or a named `{registered: false, reason}` degrade; the
-watcher family is not enrolled on every host's daemon, and the degrade is that gap's record. The dispatch never fails on
-the watch. An origin on GitHub gets the watcher's `github-branch` watch. Which other origins get the Forgejo branch
-watch depends on the `forgejoHosts` option (see Configure).
+when the slice closes (a branch watch the watcher's own dissolve already took — the branch gone from the forge — answers
+no such watch; dispose either way); a watch another session already owns carries `claimed: true, claimedBy` (its verdict
+rides mail to that session, not here), a self-owned one `existing: true` — or a named `{registered: false, reason}`
+degrade; the watcher family is not enrolled on every host's daemon, and the degrade is that gap's record. The dispatch
+never fails on the watch. An origin on GitHub gets the watcher's `github-branch` watch. Which other origins get the
+Forgejo branch watch depends on the `forgejoHosts` option (see Configure).
 
 The entry's setup also registers the per-turn delegation reminder (PRJ-519), inline in the entry so the folder ships no
 second module file. The mechanism is the built-in plan plugin's: the reminder is stored as a host synthetic with

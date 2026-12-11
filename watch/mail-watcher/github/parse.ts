@@ -243,9 +243,15 @@ export const parseRecord = (raw: unknown, pr: boolean): ParsedRecord | null => {
   ) {
     return null;
   }
+  // The record's url prints onto one mail line, so it takes the CI
+  // labels' control-character fold at parse. The guard reads the raw
+  // trim — whitespace only — so an all-control url passes it: the fold
+  // empties the value and the spread below drops the key. The review
+  // and comment spreads land url: "" the same way; the builders' guards
+  // never render it.
   const url =
     typeof data.html_url === "string" && data.html_url.trim()
-      ? data.html_url.trim()
+      ? foldOf(data.html_url)
       : undefined;
   if (pr) {
     return {
@@ -304,7 +310,7 @@ export const parseReviewRows = (raw: unknown): ParsedReview[] | null => {
         : {}),
       ...(typeof parsed.data.html_url === "string" &&
       parsed.data.html_url.trim()
-        ? { url: parsed.data.html_url.trim() }
+        ? { url: foldOf(parsed.data.html_url) }
         : {}),
     });
   }
@@ -334,7 +340,7 @@ export const parseCommentRows = (raw: unknown): ParsedComment[] | null => {
         : {}),
       ...(typeof parsed.data.html_url === "string" &&
       parsed.data.html_url.trim()
-        ? { url: parsed.data.html_url.trim() }
+        ? { url: foldOf(parsed.data.html_url) }
         : {}),
     });
   }
@@ -633,7 +639,7 @@ export const parseWorkflowRunPage = (
     if (!status) continue;
     const name = labelOf(parsed.data.name);
     const conclusion = parsed.data.conclusion?.trim().toLowerCase();
-    const url = parsed.data.html_url?.trim();
+    const url = parsed.data.html_url ? foldOf(parsed.data.html_url) : undefined;
     const workflowId = parsed.data.workflow_id;
     const event = parsed.data.event?.trim();
     const createdAt = Date.parse(parsed.data.created_at ?? "");
@@ -682,7 +688,7 @@ export const parseCheckRunPage = (
     if (!status) continue;
     const name = labelOf(parsed.data.name);
     const conclusion = parsed.data.conclusion?.trim().toLowerCase();
-    const url = parsed.data.html_url?.trim();
+    const url = parsed.data.html_url ? foldOf(parsed.data.html_url) : undefined;
     const app = parsed.data.app?.slug?.trim();
     const startedAt = Date.parse(parsed.data.started_at ?? "");
     runs.push({
@@ -726,7 +732,9 @@ export const parseCombinedStatus = (
     const status = ZStatusRow.safeParse(row);
     if (!status.success) continue;
     const context = labelOf(status.data.context);
-    const url = status.data.target_url?.trim();
+    const url = status.data.target_url
+      ? foldOf(status.data.target_url)
+      : undefined;
     statuses.push({
       state: status.data.state.trim().toLowerCase(),
       ...(context ? { context } : {}),

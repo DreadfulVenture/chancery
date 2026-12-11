@@ -118,6 +118,54 @@ test("a post-registration review wakes its registering session exactly once, wit
     await forgejo.close();
   }
 });
+
+test("a review url carrying a control or format character prints folded — one clean mail line", async () => {
+  const state = ghState();
+  state.pull = mkPull();
+  const gh = await startGithub(state);
+  const forgejo = await startForgejoFake();
+  try {
+    const fixture = fakeContext([{ id: "ses-1", metadata: {} }]);
+    fixture.ctx.options = optionsWith(forgejo.url, githubOptions(gh));
+    await withEnv({ WATCHER_POLL_SECONDS: "0.05" }, async () => {
+      const cleanup = await boot(fixture);
+      try {
+        await register(fixture, "ses-1", {
+          kind: "github-pr",
+          repo: REPO,
+          ref: "12",
+        });
+        await settle(40);
+        assert.equal(fixture.mails.length, 0);
+
+        state.reviews = [
+          mkReview(102, {
+            submitted_at: new Date().toISOString(),
+            html_url: `https://github.example.invalid/acme/widgets/pull/12${"\u202E"}#review-102`,
+          }),
+        ];
+        await waitFor(() => fixture.mails.length === 1);
+        const text = envelope(fixture.mails[0].text);
+        assert.ok(
+          text.includes(
+            "url https://github.example.invalid/acme/widgets/pull/12 #review-102",
+          ),
+          text,
+        );
+        assert.equal(
+          /[\p{Cc}\p{Cf}]/u.test(text.replaceAll("\n", "")),
+          false,
+          "the mail carries no control or format character beyond the envelope's newlines",
+        );
+      } finally {
+        await cleanup?.();
+      }
+    });
+  } finally {
+    await gh.close();
+    await forgejo.close();
+  }
+});
 test("a new comment wakes once by its own id, and the comment body never rides the mail", async () => {
   const state = ghState();
   state.pull = mkPull();

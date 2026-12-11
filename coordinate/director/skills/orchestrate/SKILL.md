@@ -77,26 +77,27 @@ restart it.
    re-register claims the existing watch instead of adding a second owner, and the dispatch reply's `watch` field
    carries the watch id to forget. The watcher mails this session when a run of the watched head reaches a terminal
    state — the outcome, the job states, and the failing job's log tail — so the event arrives as mail and this session
-   never waits on CI in a shell. A `pr` watch dissolves itself when the pull request closes; a `branch` watch is
-   forgotten when the slice closes. When a review lands on a lane pull request — approved or not — the session reads the
-   full review body and its threads, then dispositions each substantive note in the same turn: fold the fix into a fix
-   round on the branch, open a follow-up ticket with the why, or drop the note with the why. The dispositions are
-   recorded in the run manifest (and on the ticket, when one opens work), and a merge-ready report names what the
-   review's notes became. An approval with no notes still gets the one-line disposition: read, nothing to act on.
+   never waits on CI in a shell. A `pr` watch dissolves itself when the pull request closes; a `branch` watch dissolves
+   itself when the forge no longer serves the branch, and is forgotten when the slice closes. When a review lands on a
+   lane pull request — approved or not — the session reads the full review body and its threads, then dispositions each
+   substantive note in the same turn: fold the fix into a fix round on the branch, open a follow-up ticket with the why,
+   or drop the note with the why. The dispositions are recorded in the run manifest (and on the ticket, when one opens
+   work), and a merge-ready report names what the review's notes became. An approval with no notes still gets the
+   one-line disposition: read, nothing to act on.
 5. **Steer** with steer-worker: probe, unblock, or close out. A steer to an archived session refuses named — an archived
    session is a closed lane (the operator archives finished sessions); its workers' reports keep filing for whoever
    inherits the lane, but nothing steers or wakes it. When a slice closes (merged, abandoned, or superseded), verify the
    work and dispose its worktree as steer-worker describes; keep a worktree with an open PR until its pull request is
-   ready to merge: every review owed has landed or the operator waives one, CI is green on the current head, and no
-   worker is cooking on the branch. A repo's own AGENTS.md may state its own bar, which wins where it exists. When the
-   run's last slice closes, the session retires its own entry in the orchestration registry with `manifest_drop`. A
-   session can end before its close-out and leave its row behind; a coordinator reading the registry retires that row on
-   observation with a superseding write, since `manifest_drop` reaches only rows the session owns. The superseding fact
-   states the session ended before its close-out, retired by the observing session — a row renders as current until a
-   writer prunes it. If the slice's ticket is closed by hand, add a closing comment stating the outcome, what delivered
-   or superseded it, and links. Defects in the coordinator's own tools ride the same ticket path: a defect found in a
-   live tool becomes a ticket — exact inputs, the errors, the repro steps, and the evidence held — rather than a chat
-   aside narrated and dispatched in its place.
+   ready to merge: every review owed has landed and every landed review is addressed or the operator waives one, CI is
+   green on the current head, and no worker is cooking on the branch. A repo's own AGENTS.md may state its own bar,
+   which wins where it exists. When the run's last slice closes, the session retires its own entry in the orchestration
+   registry with `manifest_drop`. A session can end before its close-out and leave its row behind; a coordinator reading
+   the registry retires that row on observation with a superseding write, since `manifest_drop` reaches only rows the
+   session owns. The superseding fact states the session ended before its close-out, retired by the observing session —
+   a row renders as current until a writer prunes it. If the slice's ticket is closed by hand, add a closing comment
+   stating the outcome, what delivered or superseded it, and links. Defects in the coordinator's own tools ride the same
+   ticket path: a defect found in a live tool becomes a ticket — exact inputs, the errors, the repro steps, and the
+   evidence held — rather than a chat aside narrated and dispatched in its place.
 6. **Report** to the operator between workers. Every communication raised to the operator is self-contained: it names
    the thing, states where it came from (which ticket, which ruling, and/or which session, as applicable), states what
    is being asked or reported and why now, and never assumes the operator read an earlier message. A ticket number is
@@ -153,9 +154,10 @@ provenance on its own.
   run, and the whole wait starts over. At the slice branch's first push, register the branch's auto-watch then — the
   dispatch's reply carried `registered: false` with `designed: true` while the branch was still local-only, and the
   pushed head is the first thing a watch can watch: call the watcher family's `watcher_register` (kind `github-branch`
-  or `branch` per the origin, repo and ref as the dispatch's skipped reply named them) so the first pushed head's CI
-  verdicts mail this session. Nothing polls a branch the remote does not have: the dispatch's probe skipped the
-  local-only branch, the push moment arms the watch, and a branch that never pushed never registers one.
+  or `branch` per the origin; the skipped reply names the branch alone — the origin host and repo come from this
+  session's own dispatch context) so the first pushed head's CI verdicts mail this session. Nothing polls a branch the
+  remote does not have: the dispatch's probe skipped the local-only branch, the push moment arms the watch, and a branch
+  that never pushed never registers one.
 - A worker's self-report is a claim. Facts come from the worktree.
 - Live-system state changes are never made by this session's hands: host and service config, daemon and service state,
   host-side files, and git state on live hosts and live clones. The lane's main checkout is the one exception: keeping

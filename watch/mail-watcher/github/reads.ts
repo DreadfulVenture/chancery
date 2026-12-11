@@ -293,7 +293,9 @@ const userTeamsReadOf = (client: ReturnType<typeof githubClient>) => {
 // stay in the answer. The watcher never marks a thread read; the
 // user's unread state stays theirs. The user feed's own page ceiling
 // is 50 (docs.github.com, REST activity notifications), and the api
-// answers it sorted by most recently updated — the single page is the
+// answers it sorted by most recently updated — unverified against the
+// docs; the page states no order, and the newest-window reading leans
+// on it. The single page is the
 // newest window, and the window has a miss cost: a burst past 50 can
 // push the oldest row past it before a poll sees that row, and it
 // never wakes.

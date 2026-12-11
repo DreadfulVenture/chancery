@@ -220,7 +220,9 @@ const statedWebhookUrl = (
 // The route the daemon serves: the tool surface over the composition's
 // kernel and stamps, plus the projection's board read. A database that
 // cannot open is the tool's ok:false answer today, not a thrown tool
-// error — the unavailable marker keeps that shape through the route.
+// error — the unavailable marker keeps that shape through the route,
+// and for /state alone: the two event legs reach the same accessor and
+// refuse with the thrown 400 their own pins assert.
 const routeKernelOf = (kernel: Record<string, unknown>) => ({
   register: kernel.register as (r: unknown, c: string) => Promise<unknown>,
   forget: kernel.forget as (i: string, c: string) => Promise<void>,

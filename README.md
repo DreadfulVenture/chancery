@@ -69,9 +69,11 @@ once and freezes them on the watch — a team joined later takes a re-register �
 dissolves the watch silently: no terminal mail, no forget. A `github-pr` or `github-branch` watch wakes once when its
 head commit's CI reaches a verdict, reading the GitHub Actions workflow runs, the check runs that other apps post (a
 review bot, a security scanner), and the combined commit status, and holding while a workflow run or check run is still
-unfinished or a workflow run is awaiting a maintainer's approval. A new head pushed arms a fresh verdict. The director
-registers a `github-branch` watch at dispatch when a worktree's origin is on github.com, and the Forgejo `branch` watch
-for a Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each requested pull request's
+unfinished or a workflow run is awaiting a maintainer's approval. A new head pushed arms a fresh verdict. A `branch` or
+`github-branch` watch ends itself when the forge no longer serves the branch — two consecutive absences dissolve it
+silently, no forget needed — and the register refuses named when the branch is absent already. The director registers a
+`github-branch` watch at dispatch when a worktree's origin is on github.com, and the Forgejo `branch` watch for a
+Forgejo origin. The batched reviewer's wait (`watcher_wait_reviews`, PRJ-403) reads each requested pull request's
 reviews once and answers per request immediately: a review request Forgejo still owes a verdict on — an unanswered
 REQUEST_REVIEW marker with no verdict after it — arms its own watch row that mails once when the requested reviewer's
 verdict lands and dissolves, while a pull request whose latest interaction is already a verdict (or that carries no

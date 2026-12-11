@@ -131,14 +131,16 @@ const branchResolutionOf = async (
 // count to zero; and a read that throws never counts and never resets
 // (the pass holds, the count stands). The dissolve rides the silent
 // terminal, the pr watch's shape: no mail, the row leaves the registry
-// and the stamp, no forget owed. This is the wrong-forge rows' exit (a
-// Forgejo-kind watch on a repo the configured host does not have read
-// 404 every pass until now — 24k log lines) and the genuinely-dead
-// branch's — a watch whose branch existed at register (the register
-// probe's word, or the dispatch's ls-remote) and is gone on the forge.
-// The counter rides the source instance's map, per watch id; a host
-// built without one (a direct-call test) holds the branch as the old
-// shape did, and a restart re-counts.
+// and the stamp, no forget owed. This is the branch-kind rows' exit —
+// the wrong-forge branch watch (a Forgejo-kind branch watch on a repo
+// the configured host does not have read 404 every pass until now —
+// 24k log lines) and the genuinely-dead branch's — a watch whose branch
+// existed at register (the register probe's word, or the dispatch's
+// ls-remote) and is gone on the forge. A wrong-forge pr or run watch
+// has no walk here and still throws per pass; the strike rule dissolves
+// branch-kind rows only. The counter rides the source instance's map,
+// per watch id; a host built without one (a direct-call test) holds the
+// branch as the old shape did, and a restart re-counts.
 const BRANCH_ABSENCE_STRIKES = 2;
 
 const branchAbsenceEvents = (
@@ -236,7 +238,7 @@ export const probeBranch = async (
 };
 
 const branchAbsentRefusal = (seed: WatchRowSeed, detail: string): string =>
-  `watcher_register: ${seed.kind} ${seed.repo}@${seed.ref} — ${detail}: the branch is absent on the configured forge host — it was never pushed, or the repo is not the configured forge's. No watch was registered.`;
+  `watcher_register: ${seed.kind} ${seed.repo}@${seed.ref} — ${detail}: the branch is absent on the configured forge host — it was never pushed, or the repo is not the configured forge's, or the token cannot see it. No watch was registered.`;
 
 // The run watch's poll read: the queue's deliveries for this run id,
 // ahead of the record read. The REST side absorbs a run a webhook

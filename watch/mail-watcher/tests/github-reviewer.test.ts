@@ -167,6 +167,52 @@ test("a review request aimed at a team the token user belongs to wakes and names
   );
 });
 
+test("the reviewer mail's team name and url take the control-character fold", async () => {
+  await reviewerWatcher(
+    async (fixture, state) => {
+      // The pull's url carries a format character and the team name a
+      // vertical tab — org-set text off the timeline row and an
+      // api-served pointer, both printed onto one mail line.
+      state.pull = mkPull({
+        html_url: `https://github.example.invalid/ac${"\u202E"}me/widgets/pull/12`,
+      });
+      await register(fixture, "ses-1", REGISTER);
+      await settle(40);
+      assert.equal(fixture.mails.length, 0);
+
+      state.timeline = [
+        mkRequestRow(9001, {
+          requested_reviewer: undefined,
+          // No slug: the name is the leg that renders, and it carries
+          // the control character the mail must fold.
+          requested_team: { id: 42, name: `core${"\u000B"}team` },
+          created_at: new Date().toISOString(),
+        }),
+      ];
+      await waitFor(() => fixture.mails.length === 1);
+      const text = envelope(fixture.mails[0].text);
+      assert.ok(
+        text.includes(
+          "review request for your team core team on acme/widgets#12",
+        ),
+        text,
+      );
+      assert.ok(
+        text.includes(
+          "url https://github.example.invalid/ac me/widgets/pull/12",
+        ),
+        text,
+      );
+      assert.equal(
+        /[\p{Cc}\p{Cf}]/u.test(text.replaceAll("\n", "")),
+        false,
+        "the mail carries no control or format character beyond the envelope's newlines",
+      );
+    },
+    { userTeams: [mkTeam(42, { name: "core team", slug: "core" })] },
+  );
+});
+
 test("a request aimed at someone else stays silent and takes no marker", async () => {
   await reviewerWatcher(async (fixture, state) => {
     await register(fixture, "ses-1", REGISTER);

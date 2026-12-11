@@ -37,12 +37,18 @@ export function gitRun(
   cwd: string,
   args: string[],
   timeoutMs = 30000,
+  env?: Record<string, string>,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       "git",
       args,
-      { cwd, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        ...(env ? { env: { ...process.env, ...env } } : {}),
+      },
       (error, stdout, stderr) => {
         if (error) {
           const detail = String(stderr || "").trim() || error.message;

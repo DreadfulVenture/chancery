@@ -103,6 +103,10 @@ type GhState = {
   // refusal and the source's hold end at the same wall-clock instant.
   rateLimit: boolean;
   rateLimitReset: number;
+  // When set, every answer the rate-limit gate passes sleeps this long
+  // first — the leg budget's slow-read shape, the pagerduty suite's
+  // per-response delay precedent.
+  delayMs?: number;
   calls: string[];
   auth: string[];
 };
@@ -135,7 +139,7 @@ export function ghState(): GhState {
 }
 
 export async function startGithub(state: GhState) {
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
     // The method rides the record: a call is "GET /path?query" — the
     // never-marks-read promise is assertable against it.
@@ -168,6 +172,9 @@ export async function startGithub(state: GhState) {
       });
       res.end(JSON.stringify({ message: "API rate limit exceeded" }));
       return;
+    }
+    if (state.delayMs) {
+      await new Promise((resolve) => setTimeout(resolve, state.delayMs));
     }
     if (state.outage) {
       reject(500, "github outage");

@@ -25,6 +25,8 @@ import {
   waitFor,
   withEnv,
 } from "./github-suite.ts";
+import { GitHubSource } from "../github/source.ts";
+
 test("the reviews read walks to the Link header's last page, and a tail review wakes", async () => {
   const state = ghState();
   state.pull = mkPull();
@@ -809,5 +811,44 @@ test("a github pending row stamped without a register time holds: nothing spends
     console.error = original;
     await gh.close();
     await forgejo.close();
+  }
+});
+
+test("the github leg's pass budget refuses a fresh read once the deadline is spent — named, said once per pass", async () => {
+  const state = ghState();
+  state.pull = mkPull();
+  // Every answer sleeps past the budget: the pass's first fresh read
+  // starts inside it and settles, the second trips.
+  state.delayMs = 40;
+  const gh = await startGithub(state);
+  const debugLines: Array<Record<string, unknown>> = [];
+  const source = new GitHubSource({
+    debug: (op, attrs) => debugLines.push({ op, ...attrs }),
+    legBudgetMs: 30,
+  });
+  try {
+    assert.equal(source.ready({ github: githubOptions(gh) }).ok, true);
+    const row = {
+      source: "github",
+      id: "w-budget",
+      session: "ses-budget",
+      kind: "github-pr",
+      repo: REPO,
+      ref: "12",
+      delivered: {},
+    } as unknown as Parameters<GitHubSource["poll"]>[0];
+    const cursor = { delivered: {}, baselinePending: false, baselineAt: null };
+    await assert.rejects(
+      source.poll(row, cursor as never, { memo: new Map() }),
+      /the github leg ran out its pass budget/,
+    );
+    const notes = debugLines.filter((line) => line.op === "github.leg.budget");
+    assert.equal(notes.length, 1, "the trip is said once per pass");
+    assert.ok(
+      String(notes[0]?.why).includes("ran out its 30ms pass budget"),
+      JSON.stringify(notes),
+    );
+  } finally {
+    await gh.close();
   }
 });
