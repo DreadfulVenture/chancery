@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import sandbox  # noqa: E402,F401 -- scratch-root guard, precedes the module constants below
+from memory_store import capture
 from memory_store.capture import (
     capture_source,
     classify_capture,
@@ -195,6 +196,11 @@ class DetectProjectTests(unittest.TestCase):
         # reports no step, so the session row reads unknown — matching
         # project_type_of's promise, never the made-up 'directory' stamp
         # an empty name on the basename step used to carry.
+        # The resolution parks '/' in the module-level memo; clear it
+        # around the window so the entry never outlives this test and
+        # answers a future patched-chain test first.
+        capture._project_cache.clear()
+        self.addCleanup(capture._project_cache.clear)
         self.assertEqual(detect_project_resolution("/"), ("", ""))
         self.assertEqual(resolve_project_with_type("/"), ("", ""))
 

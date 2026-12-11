@@ -1336,13 +1336,15 @@ class CatalogNameTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "ok")
 
-    def test_the_pre_rename_doubled_names_still_resolve(self):
-        """A session still running the pre-rename client catalog sends the
-        doubled wire name (`memory_memory_remember`): the daemon restarts
-        before the client hosts restart, and the alias keeps those
-        sessions' tools landing until they do (DV-792)."""
+    def test_the_pre_rename_bare_names_still_resolve(self):
+        """A pre-rename opencode client sends the server's own bare name
+        (`memory_remember`) — its tool execution calls the server with the
+        server's bare tool name, so no doubled form ever rides the wire.
+        The daemon restarts before the client hosts restart, and the old
+        name keeps landing on the new canonical until those hosts do
+        (DV-792)."""
         result = self.state.call_tool_unshimmed(
-            "memory_memory_remember",
+            "memory_remember",
             {"content": "a mid-flight session's fact", "source": "fact"},
             app="opencode",
             authorized=True,

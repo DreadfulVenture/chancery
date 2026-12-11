@@ -132,15 +132,12 @@ class CanonicalNameTests(unittest.TestCase):
 
     def test_pre_rename_aliases_resolve(self):
         # The memory family's old canonical names (DV-792) stay resolvable:
-        # verbatim from a client with no known decoration, and behind every
-        # client's decoration — the doubled opencode wire name a
-        # pre-rename session still sends, and the old Cursor prose name.
+        # verbatim from a client with no known decoration, and behind
+        # cursor's decoration — the hook delivers cursor's raw decorated
+        # name, so a mid-flight pre-rename session's `MCP:memory_recall`
+        # needs the strip and the alias together.
         self.assertEqual(
             toolmatch.canonical_mcp_name("test", "memory_remember", self.KNOWN), "remember"
-        )
-        self.assertEqual(
-            toolmatch.canonical_mcp_name("opencode", "memory_memory_remember", self.KNOWN),
-            "remember",
         )
         self.assertEqual(
             toolmatch.canonical_mcp_name("cursor", "MCP:memory_recall", frozenset({"recall"})),
